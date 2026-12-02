@@ -1,4 +1,6 @@
 //! Resolve the change in Ultra Stick VLM1 damping by matrix block and receiving surface.
+#[path = "ultrastick_damping/avl.rs"]
+mod avl;
 use foiley_app::Project;
 use foiley_core::linalg::{DenseMatrix, Lu};
 use foiley_core::{Progress, Vec3};
@@ -12,10 +14,17 @@ fn main() {
         .expect("matched Ultra Stick Foiley project");
     let project = Project::load(Path::new(&path)).unwrap();
     let experiment = std::env::args().nth(2);
+    let trial = (experiment.as_deref() == Some("avl-trial")).then(|| {
+        avl::Treatments::parse(
+            &std::env::args()
+                .nth(5)
+                .expect("expected treatment names or current"),
+        )
+    });
     let mut plane = project.planes[0].clone();
     let ground = match experiment.as_deref() {
         None | Some("aircraft-parallel") => None,
-        Some("junction-trial") => {
+        Some("junction-trial" | "avl-trial") => {
             let offset_mm: f64 = std::env::args()
                 .nth(3)
                 .unwrap_or_else(|| "0".into())
@@ -44,7 +53,7 @@ fn main() {
                 None
             }
         }
-        _ => panic!("optional experiment must be fin-free, fin-wall or aircraft-parallel"),
+        _ => panic!("expected fin-free, fin-wall, aircraft-parallel, junction-trial or avl-trial"),
     };
     let polar = project.plane_polars.last().unwrap();
     let def = polar.def.as_ref().unwrap();
@@ -63,7 +72,8 @@ fn main() {
     };
     let inflow = -stability::axes(alpha, 0.0).0 * trim.u0;
     let (roll, side, yaw) = stability::axes(0.0, 0.0);
-    let mesh = mesh::build(&plane, &project.foil_db(), &mesh::MeshOptions::default()).unwrap();
+    let mut mesh = mesh::build(&plane, &project.foil_db(), &mesh::MeshOptions::default()).unwrap();
+    let force_stations = trial.as_ref().map(|t| t.prepare(&plane, &mut mesh));
     let system = VlmSystem::build(&mesh, false, cg, ground, &Progress::none()).unwrap();
     let n = mesh.panels.len();
     // Three independent switches: H-tail -> fin, fin -> H-tail, and all
@@ -77,7 +87,11 @@ fn main() {
         (7, 2.0, "bound"),
         (7, 0.0, "receiver-average"),
     ]) {
-        if experiment.as_deref() == Some("junction-trial") {
+        if trial.is_some() {
+            if (mask, factor, part) != (7, 2.0, "both") {
+                continue;
+            }
+        } else if experiment.as_deref() == Some("junction-trial") {
             if !((part == "both" && factor == 2.0 && (mask == 0 || mask == 7))
                 || part == "receiver-average")
             {
@@ -93,6 +107,12 @@ fn main() {
             let mut regularized = system.lat.clone();
             regularized.rc = regularized.rc.max(factor * span.y.hypot(span.z));
             for (i, target) in mesh.panels.iter().enumerate() {
+                if let Some(treatment) = &trial {
+                    column[i] = treatment
+                        .velocity(&system.lat, j, i, target.ctrl, false)
+                        .dot(target.normal);
+                    continue;
+                }
                 let block = match (plane.wings[source.wing].kind, plane.wings[target.wing].kind) {
                     (WingKind::Elevator, WingKind::Fin) => 1,
                     (WingKind::Fin, WingKind::Elevator) => 2,
@@ -141,11 +161,22 @@ fn main() {
                 .map(|p| -(velocity - omega.cross(p.ctrl - cg)).dot(p.normal))
                 .collect();
             lu.solve(&mut gamma);
-            let raw = system.loads(&gamma, velocity, omega);
+            let (force, panel_force) = match (&trial, &force_stations) {
+                (Some(treatment), Some(stations)) => {
+                    treatment.loads(&system, stations, &gamma, velocity, omega)
+                }
+                _ => {
+                    let raw = system.loads(&gamma, velocity, omega);
+                    (raw.force + raw.induced_force, raw.panel_force)
+                }
+            };
             let mut moments = vec![Vec3::ZERO; plane.wings.len()];
             let mut fin_quarters = [0.0; 4];
-            for (p, f) in mesh.panels.iter().zip(&raw.panel_force) {
-                let moment = ((p.va + p.vb) * 0.5 - cg).cross(*f) * def.fluid.rho;
+            for (i, (p, f)) in mesh.panels.iter().zip(&panel_force).enumerate() {
+                let pos = force_stations
+                    .as_ref()
+                    .map_or_else(|| (p.va + p.vb) * 0.5, |s| s[i]);
+                let moment = (pos - cg).cross(*f) * def.fluid.rho;
                 moments[p.wing] += moment;
                 let wing = &plane.wings[p.wing];
                 if wing.kind == WingKind::Fin {
@@ -154,11 +185,7 @@ fn main() {
                     fin_quarters[((4.0 * fraction) as usize).min(3)] += moment.dot(yaw);
                 }
             }
-            (
-                (raw.force + raw.induced_force) * def.fluid.rho,
-                moments,
-                fin_quarters,
-            )
+            (force * def.fluid.rho, moments, fin_quarters)
         };
         let mut derivatives = [[0.0; 3]; 3];
         let mut surface_yaw = vec![[0.0; 3]; plane.wings.len()];
@@ -182,6 +209,14 @@ fn main() {
                 surface_yaw[i][j] = moment.dot(yaw) / inertia.izz;
                 derivatives[2][j] += surface_yaw[i][j];
             }
+        }
+        if trial.is_some() {
+            println!(
+                "{}",
+                json!({"treatment":std::env::args().nth(5), "derivatives":derivatives,
+                                   "surface_yaw":surface_yaw, "fin_nr_quarters":fin_nr})
+            );
+            break;
         }
         println!(
             "{}",

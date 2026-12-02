@@ -40,7 +40,7 @@ def decay_fit(yaw):
     return dict(decay_per_s=decay, period_s=2*np.pi/frequency, bound_active=bool(np.any(fit.active_mask)))
 
 
-def replay(log, projects):
+def replay(log, projects, *, body_matrices=None):
     case = json.loads(CASE.read_text())["matched"]
     baseline = body_axes(case["Foiley"]["a_lat"], case["alpha"])
     mass = np.eye(4)
@@ -64,6 +64,8 @@ def replay(log, projects):
         moments[2, 2] = -3.09
         models[f"{path} + measured Nr"] = np.linalg.solve(mass, moments)
 
+    if body_matrices:
+        models.update(body_matrices)
     data = loadmat(log, simplify_cells=True)
     mode_changes = np.diff(data["mode"].astype(int))
     results = []

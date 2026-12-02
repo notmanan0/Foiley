@@ -26,6 +26,23 @@ mod junction_tests {
     use crate::{foildb::FoilDb, geom::Plane, mesh::{build, MeshOptions}};
 
     #[test]
+    fn leishman_wake_retains_the_analytic_velocity_at_one_core_radius() {
+        let a = -Vec3::Y;
+        let b = Vec3::Y;
+        let far_downstream = Vec3::X * 1e6;
+        let velocity = leishman_horseshoe(far_downstream, a, b, 1.0);
+        // Two opposite trailing legs each contribute 1/(2*pi*sqrt(2)).
+        assert!((velocity.z + 1.0 / (PI * 2.0_f64.sqrt())).abs() < 1e-10);
+        assert!(leishman_horseshoe(a, a, b, 1.0).is_finite());
+        let p = Vec3::new(0.3, 0.1, -0.7);
+        let finite = leishman_horseshoe(p, a, b, 0.1);
+        assert!((finite + leishman_horseshoe(p, b, a, 0.1)).norm() < 1e-14);
+        let filament = segment(p, a, b, 0.0) + semi_infinite(p, b, Vec3::X, 0.0)
+            - semi_infinite(p, a, Vec3::X, 0.0);
+        assert!((leishman_horseshoe(p, a, b, 1e-8) - filament).norm() < 1e-14);
+    }
+
+    #[test]
     fn nearby_foreign_collocation_point_has_bounded_influence() {
         let plane = Plane::default_plane("flat", "flat");
         let options = MeshOptions { allow_missing_foils: true, ..Default::default() };
@@ -77,6 +94,38 @@ pub fn semi_infinite(p: Vec3, a: Vec3, d: Vec3, rc: f64) -> Vec3 {
     let cosb = r.dot(d) / r.norm().max(1e-30);
     // V = G/(4 pi h) (1 + cos b) e,  e = d x r / |d x r|
     c * ((1.0 + cosb) / (FOUR_PI * c2) * damp)
+}
+
+/// Unit-circulation horseshoe with a Leishman core and two straight +x wake legs.
+/// The R^4 law regularizes the line distance and the finite segment's endpoints.
+pub fn leishman_horseshoe(p: Vec3, start: Vec3, end: Vec3, radius: f64) -> Vec3 {
+    if radius <= 0.0 {
+        return segment(p, start, end, 0.0) + semi_infinite(p, end, Vec3::X, 0.0)
+            - semi_infinite(p, start, Vec3::X, 0.0);
+    }
+    let a = start - p;
+    let b = end - p;
+    let cross = a.cross(b);
+    let dot = a.dot(b);
+    let radius4 = radius.powi(4);
+    let end_term = |r: Vec3| {
+        let r2 = r.norm2();
+        (r2 - dot) / (r2 * r2 + radius4).sqrt().sqrt()
+    };
+    let line = cross.norm2().hypot((end - start).norm2() * radius * radius);
+    let bound = if line > 0.0 {
+        cross * ((end_term(a) + end_term(b)) / line)
+    } else {
+        Vec3::ZERO
+    };
+    let wake = |r: Vec3| {
+        if r.norm2() == 0.0 {
+            return Vec3::ZERO;
+        }
+        let transverse2 = r.y * r.y + r.z * r.z;
+        Vec3::new(0.0, r.z, -r.y) * ((1.0 - r.x / r.norm()) / transverse2.hypot(radius * radius))
+    };
+    (bound + wake(b) - wake(a)) / FOUR_PI
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
