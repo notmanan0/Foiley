@@ -20,6 +20,28 @@ use std::f64::consts::PI;
 
 pub const FOUR_PI: f64 = 4.0 * PI;
 
+#[cfg(test)]
+mod junction_tests {
+    use super::*;
+    use crate::{foildb::FoilDb, geom::Plane, mesh::{build, MeshOptions}};
+
+    #[test]
+    fn nearby_foreign_collocation_point_has_bounded_influence() {
+        let plane = Plane::default_plane("flat", "flat");
+        let options = MeshOptions { allow_missing_foils: true, ..Default::default() };
+        let mut mesh = build(&plane, &FoilDb::new(), &options).unwrap();
+        let source = &mesh.panels[0];
+        let i = mesh.panels.iter().position(|p| p.wing != source.wing).unwrap();
+        let probe = (source.va + source.vb) * 0.5 + Vec3::Z * 1e-6;
+        mesh.panels[i].ctrl = probe;
+        for rings in [false, true] {
+            let lattice = Lattice::new(&mesh, rings, None);
+            assert_eq!(lattice.control_velocity(0, 0), lattice.element_velocity(0, mesh.panels[0].ctrl, false));
+            assert!(lattice.control_velocity(0, i).norm() < 0.01 * lattice.element_velocity(0, probe, false).norm());
+        }
+    }
+}
+
 /// Velocity induced at `p` by a straight vortex segment a->b of unit
 /// circulation (Biot-Savart), with a small viscous core `rc`.
 #[inline]
@@ -91,22 +113,40 @@ impl<'a> Lattice<'a> {
     /// Velocity at `p` induced by element `j` with unit circulation.
     /// `wake_only` keeps only the trailing legs (Trefftz-type evaluations).
     pub fn element_velocity(&self, j: usize, p: Vec3, wake_only: bool) -> Vec3 {
-        let v = self.element_velocity_free(j, p, wake_only);
+        self.element_velocity_with_core(j, p, wake_only, self.rc)
+    }
+
+    fn collocation_core(&self, j: usize, i: usize) -> f64 {
+        let source = &self.mesh.panels[j];
+        let target = &self.mesh.panels[i];
+        // A different lifting surface can put a collocation point arbitrarily
+        // close to this filament. Use the source's transverse lattice spacing
+        // (the AVL 3.52 cross-component scale), preserving on-surface influence.
+        let width = source.vb - source.va;
+        if source.wing == target.wing { self.rc } else { self.rc.max(2.0 * width.y.hypot(width.z)) }
+    }
+
+    /// Unit influence at the specified panel's collocation point.
+    pub fn control_velocity(&self, j: usize, i: usize) -> Vec3 {
+        self.element_velocity_with_core(j, self.mesh.panels[i].ctrl, false, self.collocation_core(j, i))
+    }
+
+    fn element_velocity_with_core(&self, j: usize, p: Vec3, wake_only: bool, rc: f64) -> Vec3 {
+        let v = self.element_velocity_free(j, p, wake_only, rc);
         match self.ground {
             None => v,
             Some(h) => {
                 let pm = Vec3::new(p.x, p.y, -p.z - 2.0 * h);
-                let vm = self.element_velocity_free(j, pm, wake_only);
+                let vm = self.element_velocity_free(j, pm, wake_only, rc);
                 v + Vec3::new(vm.x, vm.y, -vm.z)
             }
         }
     }
 
-    fn element_velocity_free(&self, j: usize, p: Vec3, wake_only: bool) -> Vec3 {
+    fn element_velocity_free(&self, j: usize, p: Vec3, wake_only: bool, rc: f64) -> Vec3 {
         let pj = &self.mesh.panels[j];
         let (va, vb) = (pj.va, pj.vb);
         let d = Vec3::X;
-        let rc = self.rc;
         if !self.rings {
             let legs = semi_infinite(p, vb, d, rc) - semi_infinite(p, va, d, rc);
             return if wake_only { legs } else { legs + segment(p, va, vb, rc) };
@@ -219,7 +259,7 @@ impl<'a> VlmSystem<'a> {
             }
             for (i, v) in col.iter_mut().enumerate() {
                 let pi = &mesh.panels[i];
-                *v = lat.element_velocity(j, pi.ctrl, false).dot(pi.normal);
+                *v = lat.control_velocity(j, i).dot(pi.normal);
             }
             let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if d.is_multiple_of(64) {
@@ -246,7 +286,7 @@ impl<'a> VlmSystem<'a> {
                 fill: |i: usize, out: &mut [f64]| {
                     let pi = &mesh.panels[i];
                     for (j, o) in out.iter_mut().enumerate() {
-                        *o = lat.element_velocity(j, pi.ctrl, false).dot(pi.normal);
+                        *o = lat.control_velocity(j, i).dot(pi.normal);
                     }
                 },
             };
@@ -336,11 +376,10 @@ pub struct WakeSettings {
 
 impl<'a> VlmSystem<'a> {
     /// Velocity of element j without its trailing legs.
-    fn element_core(&self, j: usize, p: Vec3) -> Vec3 {
+    fn element_core(&self, j: usize, p: Vec3, rc: f64) -> Vec3 {
         let lat = &self.lat;
         let pj = &lat.mesh.panels[j];
         let (va, vb) = (pj.va, pj.vb);
-        let rc = lat.rc;
         if !lat.rings {
             return segment(p, va, vb, rc);
         }
@@ -367,8 +406,7 @@ impl<'a> VlmSystem<'a> {
         (ta + (ta - la) * 0.25, tb + (tb - lb) * 0.25)
     }
 
-    fn polyline(&self, line: &[Vec3], dir: Vec3, p: Vec3) -> Vec3 {
-        let rc = self.lat.rc;
+    fn polyline(&self, line: &[Vec3], dir: Vec3, p: Vec3, rc: f64) -> Vec3 {
         let mut v = Vec3::ZERO;
         for w in line.windows(2) {
             v += segment(p, w[0], w[1], rc);
@@ -443,10 +481,11 @@ impl<'a> VlmSystem<'a> {
         a.fill_columns_par(|j, col| {
             for (i, v) in col.iter_mut().enumerate() {
                 let p = &mesh.panels[i];
+                let rc = self.lat.collocation_core(j, i);
                 let vel = self.with_ground(p.ctrl, |x| {
-                    let mut w = self.element_core(j, x);
+                    let mut w = self.element_core(j, x, rc);
                     if let Some((la, lb)) = fw.legs[j] {
-                        w += self.polyline(&fw.lines[lb], fw.dir, x) - self.polyline(&fw.lines[la], fw.dir, x);
+                        w += self.polyline(&fw.lines[lb], fw.dir, x, rc) - self.polyline(&fw.lines[la], fw.dir, x, rc);
                     }
                     w
                 });
@@ -505,12 +544,12 @@ impl<'a> VlmSystem<'a> {
                     let mut v = Vec3::ZERO;
                     for (j, &gj) in gamma[..n].iter().enumerate() {
                         if gj != 0.0 {
-                            v += self.element_core(j, y) * gj;
+                            v += self.element_core(j, y, self.lat.rc) * gj;
                         }
                     }
                     for (l, g) in lines.iter().zip(&lg) {
                         if *g != 0.0 {
-                            v += self.polyline(l, dir, y) * *g;
+                            v += self.polyline(l, dir, y, self.lat.rc) * *g;
                         }
                     }
                     v

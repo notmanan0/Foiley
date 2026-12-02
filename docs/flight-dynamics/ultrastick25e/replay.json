@@ -1,0 +1,95 @@
+[
+  {
+    "start_s": 297.369995,
+    "speed_m_s": 18.411143759999998,
+    "free_yaw_fit": {
+      "decay_per_s": 0.9092701641740729,
+      "period_s": 1.6298476465413232,
+      "bound_active": false
+    },
+    "rmse_p_r_rad_s": {
+      "baseline": [
+        0.33044547478401154,
+        0.2059258620327804
+      ],
+      "two_identified_entries": [
+        0.3266777102897635,
+        0.16251005484445452
+      ],
+      "identified": [
+        0.29143832870796144,
+        0.1680719308330485
+      ],
+      "target\\ultrastick\\updated-trim\\run.foiley": [
+        0.3175799996759226,
+        0.16473196228913856
+      ],
+      "target\\ultrastick\\updated-trim\\run.foiley + measured Nr": [
+        0.3223010695142029,
+        0.17477314019052384
+      ]
+    }
+  },
+  {
+    "start_s": 480.329987,
+    "speed_m_s": 17.616326,
+    "free_yaw_fit": {
+      "decay_per_s": 2.318699936023258,
+      "period_s": 1.3134549927244539,
+      "bound_active": false
+    },
+    "rmse_p_r_rad_s": {
+      "baseline": [
+        0.19111121926477181,
+        0.203875743252339
+      ],
+      "two_identified_entries": [
+        0.18449342424509738,
+        0.16315856483295202
+      ],
+      "identified": [
+        0.13709966339952068,
+        0.17170438480221434
+      ],
+      "target\\ultrastick\\updated-trim\\run.foiley": [
+        0.1770311073953235,
+        0.1429004183929577
+      ],
+      "target\\ultrastick\\updated-trim\\run.foiley + measured Nr": [
+        0.17911097152843025,
+        0.17089309740047917
+      ]
+    }
+  },
+  {
+    "start_s": 561.72998,
+    "speed_m_s": 17.943386502857138,
+    "free_yaw_fit": {
+      "decay_per_s": 0.7354650390828347,
+      "period_s": 1.3442131805806996,
+      "bound_active": false
+    },
+    "rmse_p_r_rad_s": {
+      "baseline": [
+        0.27827307713925425,
+        0.23842017588026657
+      ],
+      "two_identified_entries": [
+        0.27419239554318053,
+        0.21088551746822218
+      ],
+      "identified": [
+        0.25217458606557264,
+        0.21469171085731523
+      ],
+      "target\\ultrastick\\updated-trim\\run.foiley": [
+        0.26767008332844133,
+        0.20356813364895762
+      ],
+      "target\\ultrastick\\updated-trim\\run.foiley + measured Nr": [
+        0.2703501090486633,
+        0.22035926582409698
+      ]
+    }
+  }
+]

@@ -551,16 +551,24 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         let c: Vec3 = (gr[i].iter().chain(gl[i].iter()).fold(Vec3::ZERO, |a, p| a + *p) + gr[i + 1].iter().chain(gl[i + 1].iter()).fold(Vec3::ZERO, |a, p| a + *p)) / (2.0 * (gr[i].len() + gl[i].len()) as f64);
                         for k in 0..g[i].len() - 1 {
                             let (p00, p01, p10, p11) = (g[i][k], g[i][k + 1], g[i + 1][k], g[i + 1][k + 1]);
-                            let mut p = Panel::new([p00, p10, p11, p01], PanelKind::Fuse, usize::MAX, None);
+                            let mut p = if (p00 - p01).norm() < 1e-12 {
+                                Panel::tri(p00, p10, p11, PanelKind::Fuse, usize::MAX, None)
+                            } else if (p10 - p11).norm() < 1e-12 {
+                                Panel::tri(p00, p10, p01, PanelKind::Fuse, usize::MAX, None)
+                            } else {
+                                Panel::new([p00, p10, p11, p01], PanelKind::Fuse, usize::MAX, None)
+                            };
                             if p.area < 1e-14 {
-                                // collapsed nose/tail: keep as a triangle if possible
-                                let t = if (p10 - p11).norm() < 1e-12 { Panel::tri(p00, p10, p01, PanelKind::Fuse, usize::MAX, None) } else { Panel::tri(p00, p11, p01, PanelKind::Fuse, usize::MAX, None) };
-                                if t.area < 1e-14 {
-                                    continue;
-                                }
-                                p = t;
+                                continue;
                             }
-                            if p.normal.dot(p.centre - c) < 0.0 {
+                            // A blunt cap lies in the section-centre plane.
+                            // Orient it away from the interior of the body.
+                            let outward = if (p00.x-p10.x).abs() < 1e-12 && p.normal.x.abs() > 0.999999 {
+                                Vec3::X * (p.centre.x - 0.5 * (g[0][0].x + g.last().unwrap()[0].x))
+                            } else {
+                                p.centre - c
+                            };
+                            if p.normal.dot(outward) < 0.0 {
                                 let [a, b, cc, d] = p.nodes;
                                 p = if p.is_tri() { Panel::tri(a, cc, b, PanelKind::Fuse, usize::MAX, None) } else { Panel::new([d, cc, b, a], PanelKind::Fuse, usize::MAX, None) };
                             }
