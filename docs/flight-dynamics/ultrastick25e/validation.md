@@ -2,6 +2,8 @@
 
 The revised Foiley model improves the Dutch-roll period and the predicted yaw and roll rate histories on three powered rudder doublets. Its free response decays even more slowly than before. These are distinct results. A good forced-response fit can coexist with excessive persistence after a disturbance.
 
+The [damping investigation](damping.md) traces the regression to the trailing vortices at the fin–horizontal-tail junction and quantifies the change in load on the fin.
+
 | At 19 m/s | Damped period (s) | Decay rate (1/s) | Damping ratio |
 |---|---:|---:|---:|
 | Powered flight identification | 1.342 | 1.637 | 0.330 |
