@@ -1,0 +1,29 @@
+<?xml version='1.0' encoding='utf-8'?>
+<xflPlanePolar version="1.0">
+  <Polar>
+    <Polar_Name>ratecheck</Polar_Name>
+    <Plane_Name>Plane</Plane_Name>
+    <Type>FIXEDSPEEDPOLAR</Type>
+    <Method>VLM1</Method>
+    <Reference_Dimensions>
+      <Reference_Dimensions>CUSTOM</Reference_Dimensions>
+      <Reference_Area>0.735</Reference_Area>
+      <Reference_Span_Length>3</Reference_Span_Length>
+      <Reference_Chord_Length>0.24911565</Reference_Chord_Length>
+    </Reference_Dimensions>
+    <Thin_Surfaces>true</Thin_Surfaces>
+    <Fixed_Velocity>5.63793983</Fixed_Velocity>
+    <Viscous_Analysis>
+      <Is_Viscous_Analysis>false</Is_Viscous_Analysis>
+    </Viscous_Analysis>
+    <Use_plane_inertia>false</Use_plane_inertia>
+    <Inertia>
+      <Mass>1.55</Mass>
+      <CoG>0.146223,0,0.007302</CoG>
+      <CoG_Ixx>0.473476</CoG_Ixx>
+      <CoG_Iyy>0.1576308</CoG_Iyy>
+      <CoG_Izz>0.6275286</CoG_Izz>
+      <CoG_Ixz>0.01031652</CoG_Ixz>
+    </Inertia>
+  </Polar>
+</xflPlanePolar>

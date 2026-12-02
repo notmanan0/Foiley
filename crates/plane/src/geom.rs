@@ -611,8 +611,18 @@ impl Fuse {
         if let Some(n) = &self.nurbs {
             let s = n.surface(left);
             let ((u0, u1), (v0, v1)) = s.domain();
-            let us = distribution(Spacing::Cosine, nx.max(2));
-            let g = us.iter().map(|&u| (0..=nh).map(|k| self.position + s.eval(u0 + u * (u1 - u0), v0 + (v1 - v0) * k as f64 / nh as f64)).collect()).collect();
+            let mut us = distribution(Spacing::Cosine, nx.max(2));
+            let mut vs = distribution(Spacing::Uniform, nh);
+            // A degree-one knot is a physical facet boundary. Sampling across
+            // it cuts off corners and rounds blunt end caps during refinement.
+            for (samples, knots, degree, lo, hi) in [(&mut us, &s.ku, s.pu, u0, u1), (&mut vs, &s.kv, s.pv, v0, v1)] {
+                if degree == 1 {
+                    samples.extend(knots.iter().map(|k| (k - lo) / (hi - lo)));
+                    samples.sort_by(f64::total_cmp);
+                    samples.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+                }
+            }
+            let g = us.iter().map(|&u| vs.iter().map(|&v| self.position + s.eval(u0 + u * (u1 - u0), v0 + v * (v1 - v0))).collect()).collect();
             return Some(g);
         }
         let mut f = self.clone();
@@ -632,8 +642,11 @@ impl Fuse {
                 for i in 0..g.len() - 1 {
                     for k in 0..g[i].len() - 1 {
                         let (a, b, c, d) = (g[i][k], g[i + 1][k], g[i + 1][k + 1], g[i][k + 1]);
-                        out.push([a, b, c]);
-                        out.push([a, c, d]);
+                        if left {
+                            out.extend([[a, c, b], [a, d, c]]);
+                        } else {
+                            out.extend([[a, b, c], [a, c, d]]);
+                        }
                     }
                 }
             }

@@ -1,0 +1,34 @@
+<?xml version='1.0' encoding='utf-8'?>
+<xflscript version="1.0">
+  <Metadata>
+    <Directories>
+      <output_dir>.</output_dir>
+      <plane_definition_xml_dir>.</plane_definition_xml_dir>
+      <plane_analysis_xml_dir>.</plane_analysis_xml_dir>
+      <foil_files_dir>.</foil_files_dir>
+    </Directories>
+    <make_project_file>false</make_project_file>
+  </Metadata>
+  <Plane_analysis>
+    <Foil_Dat_Files>
+      <Foil_File_Name>NACA 2412.dat</Foil_File_Name>
+      <Foil_File_Name>NACA 0009.dat</Foil_File_Name>
+      <Foil_File_Name>elevator 0009.dat</Foil_File_Name>
+    </Foil_Dat_Files>
+    <Plane_Definition_Files>
+      <Plane_File_Name>flow5-plane.xml</Plane_File_Name>
+    </Plane_Definition_Files>
+    <Plane_Analysis_Files>
+      <Analysis_File_Name>flow5-polar.xml</Analysis_File_Name>
+    </Plane_Analysis_Files>
+    <Plane_Analysis_Data>
+      <T12_Range>9.323718,9.323718,1</T12_Range>
+    </Plane_Analysis_Data>
+    <Plane_Analysis_Output>
+      <make_polars_text_file>true</make_polars_text_file>
+      <make_oppoints>true</make_oppoints>
+      <make_oppoints_text_file>true</make_oppoints_text_file>
+      <Compute_derivatives>true</Compute_derivatives>
+    </Plane_Analysis_Output>
+  </Plane_analysis>
+</xflscript>
