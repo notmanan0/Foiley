@@ -15,6 +15,26 @@ fn main() {
     let mut plane = project.planes[0].clone();
     let ground = match experiment.as_deref() {
         None | Some("aircraft-parallel") => None,
+        Some("junction-trial") => {
+            let offset_mm: f64 = std::env::args()
+                .nth(3)
+                .unwrap_or_else(|| "0".into())
+                .parse()
+                .unwrap();
+            for wing in &mut plane.wings {
+                if wing.kind == WingKind::Fin {
+                    wing.position.z += 0.001 * offset_mm;
+                }
+            }
+            match std::env::args().nth(4).as_deref() {
+                Some("wing") => plane.wings.retain(|w| w.kind == WingKind::Main),
+                Some("fin") => plane.wings.retain(|w| w.kind == WingKind::Fin),
+                Some("tail_pair") => plane.wings.retain(|w| w.kind != WingKind::Main),
+                None | Some("aircraft") => (),
+                _ => panic!("unknown surface selection"),
+            };
+            None
+        }
         Some("fin-free") | Some("fin-wall") => {
             plane.wings.retain(|w| w.kind == WingKind::Fin);
             assert_eq!(plane.wings.len(), 1);
@@ -33,7 +53,14 @@ fn main() {
     let trim = polar.points[0].stability.as_ref().unwrap();
     // The ideal slip-wall control requires an undisturbed stream parallel
     // to the wall. Use the same parallel stream for its isolated-fin control.
-    let alpha = if experiment.is_some() { 0.0 } else { trim.alpha };
+    let alpha = if matches!(
+        experiment.as_deref(),
+        Some("aircraft-parallel" | "fin-free" | "fin-wall")
+    ) {
+        0.0
+    } else {
+        trim.alpha
+    };
     let inflow = -stability::axes(alpha, 0.0).0 * trim.u0;
     let (roll, side, yaw) = stability::axes(0.0, 0.0);
     let mesh = mesh::build(&plane, &project.foil_db(), &mesh::MeshOptions::default()).unwrap();
@@ -48,7 +75,17 @@ fn main() {
         (7, 4.0, "both"),
         (7, 2.0, "legs"),
         (7, 2.0, "bound"),
+        (7, 0.0, "receiver-average"),
     ]) {
+        if experiment.as_deref() == Some("junction-trial") {
+            if !((part == "both" && factor == 2.0 && (mask == 0 || mask == 7))
+                || part == "receiver-average")
+            {
+                continue;
+            }
+        } else if part == "receiver-average" {
+            continue;
+        }
         let mut matrix = DenseMatrix::zeros(n, n);
         matrix.fill_columns_par(|j, column| {
             let source = &mesh.panels[j];
@@ -64,6 +101,22 @@ fn main() {
                 let p = target.ctrl;
                 let velocity = if source.wing == target.wing || mask & block == 0 {
                     system.lat.element_velocity(j, p, false)
+                } else if part == "receiver-average" {
+                    // Average incident normal flow along the receiving panel's
+                    // three-quarter-chord line. Four-point Gauss-Legendre
+                    // quadrature on the actual span needs no vortex-core fit.
+                    let [la, ta, tb, lb] = target.nodes;
+                    let half = (lb.lerp(tb, 0.75) - la.lerp(ta, 0.75)) * 0.5;
+                    let mut sum = Vec3::ZERO;
+                    for (node, weight) in [
+                        (0.3399810435848563, 0.6521451548625461),
+                        (0.8611363115940526, 0.3478548451374538),
+                    ] {
+                        sum += (system.lat.element_velocity(j, p + half * node, false)
+                            + system.lat.element_velocity(j, p - half * node, false))
+                            * (weight * 0.5);
+                    }
+                    sum
                 } else if part == "both" {
                     regularized.element_velocity(j, p, false)
                 } else {
@@ -101,7 +154,11 @@ fn main() {
                     fin_quarters[((4.0 * fraction) as usize).min(3)] += moment.dot(yaw);
                 }
             }
-            ((raw.force + raw.induced_force) * def.fluid.rho, moments, fin_quarters)
+            (
+                (raw.force + raw.induced_force) * def.fluid.rho,
+                moments,
+                fin_quarters,
+            )
         };
         let mut derivatives = [[0.0; 3]; 3];
         let mut surface_yaw = vec![[0.0; 3]; plane.wings.len()];
@@ -114,7 +171,9 @@ fn main() {
             let (fp, mp, plus_bins) = loads(inflow + dv * step, dw * step);
             let (fm, mm, minus_bins) = loads(inflow - dv * step, -dw * step);
             if j == 2 {
-                fin_nr = std::array::from_fn(|i| (plus_bins[i] - minus_bins[i]) / (2.0 * step * inertia.izz));
+                fin_nr = std::array::from_fn(|i| {
+                    (plus_bins[i] - minus_bins[i]) / (2.0 * step * inertia.izz)
+                });
             }
             derivatives[0][j] = (fp - fm).dot(side) / (2.0 * step * inertia.mass);
             for (i, (plus, minus)) in mp.iter().zip(&mm).enumerate() {
