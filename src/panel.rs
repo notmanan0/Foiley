@@ -95,6 +95,98 @@ pub fn baksub(n: usize, a: &Mat, indx: &[usize], b: &mut [f64]) {
     }
 }
 
+/// Blocked 4-column back-substitution for LUDCMP factors. Streams each row of
+/// `a` once for 4 contiguous columns while keeping exact per-column arithmetic
+/// order (bit-identical to 4 sequential calls to `baksub`).
+pub fn baksub_4(n: usize, a: &Mat, indx: &[usize], b0: &mut [f64], b1: &mut [f64], b2: &mut [f64], b3: &mut [f64]) {
+    let ld = a.ld;
+    let d = &a.d;
+    let (mut ii0, mut ii1, mut ii2, mut ii3) = (0usize, 0usize, 0usize, 0usize);
+    for i in 1..=n {
+        let ll = indx[i];
+        let (mut s0, mut s1, mut s2, mut s3) = (b0[ll], b1[ll], b2[ll], b3[ll]);
+        b0[ll] = b0[i];
+        b1[ll] = b1[i];
+        b2[ll] = b2[i];
+        b3[ll] = b3[i];
+        let row = &d[i * ld..];
+        if ii0 != 0 && ii1 != 0 && ii2 != 0 && ii3 != 0 {
+            let start = ii0.min(ii1).min(ii2).min(ii3);
+            if ii0 == start && ii1 == start && ii2 == start && ii3 == start {
+                for j in start..i {
+                    let aij = row[j];
+                    s0 -= aij * b0[j];
+                    s1 -= aij * b1[j];
+                    s2 -= aij * b2[j];
+                    s3 -= aij * b3[j];
+                }
+            } else {
+                for j in ii0..i { s0 -= row[j] * b0[j]; }
+                for j in ii1..i { s1 -= row[j] * b1[j]; }
+                for j in ii2..i { s2 -= row[j] * b2[j]; }
+                for j in ii3..i { s3 -= row[j] * b3[j]; }
+            }
+        } else {
+            if ii0 != 0 {
+                for j in ii0..i { s0 -= row[j] * b0[j]; }
+            } else if s0 != 0.0 {
+                ii0 = i;
+            }
+            if ii1 != 0 {
+                for j in ii1..i { s1 -= row[j] * b1[j]; }
+            } else if s1 != 0.0 {
+                ii1 = i;
+            }
+            if ii2 != 0 {
+                for j in ii2..i { s2 -= row[j] * b2[j]; }
+            } else if s2 != 0.0 {
+                ii2 = i;
+            }
+            if ii3 != 0 {
+                for j in ii3..i { s3 -= row[j] * b3[j]; }
+            } else if s3 != 0.0 {
+                ii3 = i;
+            }
+        }
+        b0[i] = s0;
+        b1[i] = s1;
+        b2[i] = s2;
+        b3[i] = s3;
+    }
+    for i in (1..=n).rev() {
+        let (mut s0, mut s1, mut s2, mut s3) = (b0[i], b1[i], b2[i], b3[i]);
+        let row = &d[i * ld..];
+        for j in i + 1..=n {
+            let aij = row[j];
+            s0 -= aij * b0[j];
+            s1 -= aij * b1[j];
+            s2 -= aij * b2[j];
+            s3 -= aij * b3[j];
+        }
+        let diag = row[i];
+        b0[i] = s0 / diag;
+        b1[i] = s1 / diag;
+        b2[i] = s2 / diag;
+        b3[i] = s3 / diag;
+    }
+}
+
+/// Apply `baksub` to a contiguous block of `ldb`-strided columns using 4-column blocking.
+fn baksub_cols(n: usize, a: &Mat, indx: &[usize], slice: &mut [f64], ldb: usize) {
+    let mut rest = slice;
+    while rest.len() >= 4 * ldb {
+        let (c0, r) = rest.split_at_mut(ldb);
+        let (c1, r) = r.split_at_mut(ldb);
+        let (c2, r) = r.split_at_mut(ldb);
+        let (c3, r) = r.split_at_mut(ldb);
+        baksub_4(n, a, indx, c0, c1, c2, c3);
+        rest = r;
+    }
+    for col in rest.chunks_mut(ldb) {
+        baksub(n, a, indx, col);
+    }
+}
+
 impl XFoil {
     /// Panel angles (APCALC).
     pub fn apcalc(&mut self) {
@@ -493,6 +585,8 @@ impl XFoil {
 
     /// Unit vorticity distributions for alpha = 0, 90 (GGCALC).
     pub fn ggcalc(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Geometry);
         const BWT: f64 = 0.1;
         let n = self.n;
         if self.verbose {
@@ -590,6 +684,8 @@ impl XFoil {
 
     /// Inviscid wake tangential velocities for alpha = 0, 90 (QWCALC).
     pub fn qwcalc(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::WakeVelocity);
         let n = self.n;
         self.qinvu[1][n + 1] = self.qinvu[1][n];
         self.qinvu[2][n + 1] = self.qinvu[2][n];
@@ -607,7 +703,51 @@ impl XFoil {
     }
 
     /// Source influence matrix DIJ (QDCALC).
+    /// Precompute the geometry-only inviscid panel factorization (`ggcalc`) AND
+    /// the invariant airfoil surface-source influence block (`ladij`) once, so
+    /// batches, multi-point solves, and recovery retries can clone a ready
+    /// baseline without repeating O(N^3) LU or N surface back-substitutions.
+    pub fn prepare_inviscid_surface(&mut self) {
+        if !self.lgamu || !self.lqaij {
+            self.ggcalc();
+        }
+        let n = self.n;
+        let nw = match self.solver_version {
+            crate::xfoil::SolverVersion::Xfoil697 => n / 8 + 2,
+            crate::xfoil::SolverVersion::Xfoil699 => n / 12 + 10 * self.waklen.trunc() as usize,
+        }
+        .min(crate::xfoil::IWX);
+        self.nw = nw;
+        let nt = n + nw;
+        self.ensure_bij();
+        let ldb = self.ldb;
+        if self.dij.nr != nt {
+            self.dij = Mat::new(nt, nt);
+            self.ladij = false;
+        }
+        if !self.ladij {
+            let aij = &self.aij;
+            let piv = &self.aijpiv;
+            if self.par_inner {
+                self.bijc[ldb..(n + 1) * ldb].par_chunks_mut(4 * ldb).for_each(|grp| {
+                    baksub_cols(n + 1, aij, piv, grp, ldb);
+                });
+            } else {
+                baksub_cols(n + 1, aij, piv, &mut self.bijc[ldb..(n + 1) * ldb], ldb);
+            }
+            for j in 1..=n {
+                for i in 1..=n {
+                    let v = self.bijc[j * ldb + i];
+                    self.dij.set(i, j, v);
+                }
+            }
+            self.ladij = true;
+        }
+    }
+
     pub fn qdcalc(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Influence);
         let n = self.n;
         let nw = self.nw;
         let nt = n + nw;
@@ -623,17 +763,15 @@ impl XFoil {
         self.cij.ensure(nw, n);
 
         if !self.ladij {
-            // dGam/dSig for airfoil sources: back-substitute each column (parallel)
+            // dGam/dSig for airfoil sources: back-substitute 4 columns at a time
             let aij = &self.aij;
             let piv = &self.aijpiv;
             if self.par_inner {
-                self.bijc[ldb..(n + 1) * ldb].par_chunks_mut(ldb).for_each(|col| {
-                    baksub(n + 1, aij, piv, col);
+                self.bijc[ldb..(n + 1) * ldb].par_chunks_mut(4 * ldb).for_each(|grp| {
+                    baksub_cols(n + 1, aij, piv, grp, ldb);
                 });
             } else {
-                self.bijc[ldb..(n + 1) * ldb].chunks_mut(ldb).for_each(|col| {
-                    baksub(n + 1, aij, piv, col);
-                });
+                baksub_cols(n + 1, aij, piv, &mut self.bijc[ldb..(n + 1) * ldb], ldb);
             }
             for j in 1..=n {
                 for i in 1..=n {
@@ -677,13 +815,11 @@ impl XFoil {
             let aij = &self.aij;
             let piv = &self.aijpiv;
             if self.par_inner {
-                self.bijc[(n + 1) * ldb..(nt + 1) * ldb].par_chunks_mut(ldb).for_each(|col| {
-                    baksub(n + 1, aij, piv, col);
+                self.bijc[(n + 1) * ldb..(nt + 1) * ldb].par_chunks_mut(4 * ldb).for_each(|grp| {
+                    baksub_cols(n + 1, aij, piv, grp, ldb);
                 });
             } else {
-                self.bijc[(n + 1) * ldb..(nt + 1) * ldb].chunks_mut(ldb).for_each(|col| {
-                    baksub(n + 1, aij, piv, col);
-                });
+                baksub_cols(n + 1, aij, piv, &mut self.bijc[(n + 1) * ldb..(nt + 1) * ldb], ldb);
             }
         }
         for i in 1..=n {
@@ -885,6 +1021,8 @@ impl XFoil {
     /// Wake trajectory (XYWAKE).  Also fills the wake QINVU values (what
     /// QWCALC would compute) in the same influence pass.
     pub fn xywake(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Wake);
         let n = self.n;
         if self.verbose {
             crate::outln!(" Calculating wake trajectory ...");

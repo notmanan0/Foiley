@@ -64,27 +64,31 @@ pub fn paint_cpu(
     for &(_, idx) in &order {
         let p = &mesh.panels[idx];
         let vcount = if p.is_tri() { 3 } else { 4 };
-        let eye_verts: Vec<Vec3> = p.nodes[..vcount]
-            .iter()
-            .map(|&n| cam.world_to_eye(n))
-            .collect();
-        let clipped = perspective.then(|| clip_poly_near(&eye_verts, near));
-        let polygon = clipped.as_deref().unwrap_or(&eye_verts);
-        if polygon.len() < 3 {
+        let mut eye_verts = [Vec3::ZERO; 4];
+        for i in 0..vcount {
+            eye_verts[i] = cam.world_to_eye(p.nodes[i]);
+        }
+        let mut clipped_buf = [Vec3::ZERO; 8];
+        let polygon: &[Vec3] = if perspective {
+            let n = clip_poly_near_stack(&eye_verts[..vcount], near, &mut clipped_buf);
+            &clipped_buf[..n]
+        } else {
+            &eye_verts[..vcount]
+        };
+        let plen = polygon.len();
+        if plen < 3 {
             continue;
         }
-        let pts: Vec<Pos2> = polygon
-            .iter()
-            .map(|&e| project_eye(cam, e, rect, perspective))
-            .collect();
-        let area = pts[1..]
-            .windows(2)
-            .map(|edge| {
-                let a = edge[0] - pts[0];
-                let b = edge[1] - pts[0];
-                a.x * b.y - a.y * b.x
-            })
-            .sum::<f32>();
+        let mut pts = [Pos2::ZERO; 8];
+        for i in 0..plen {
+            pts[i] = project_eye(cam, polygon[i], rect, perspective);
+        }
+        let mut area = 0.0f32;
+        for i in 1..(plen - 1) {
+            let a = pts[i] - pts[0];
+            let b = pts[i + 1] - pts[0];
+            area += a.x * b.y - a.y * b.x;
+        }
         if area.abs() < 1e-4 || !area.is_finite() {
             continue;
         }
@@ -98,15 +102,15 @@ pub fn paint_cpu(
         } else {
             draw_edges.then_some(edge_color)
         };
-        let needed = pts.len() + if outline.is_some() { vcount * LINE_VERTICES } else { 0 };
+        let needed = plen + if outline.is_some() { vcount * LINE_VERTICES } else { 0 };
         if emesh.vertices.len() + needed > 60_000 {
             shapes.push(Shape::mesh(std::mem::take(&mut emesh)));
         }
         let i0 = emesh.vertices.len() as u32;
-        for &q in &pts {
+        for &q in &pts[..plen] {
             emesh.colored_vertex(q, col);
         }
-        for k in 1..(pts.len() as u32 - 1) {
+        for k in 1..(plen as u32 - 1) {
             emesh.add_triangle(i0, i0 + k, i0 + k + 1);
         }
         if let Some(color) = outline {
@@ -225,7 +229,39 @@ fn project_eye(cam: &Camera, e: Vec3, rect: Rect, perspective: bool) -> Pos2 {
     )
 }
 
+/// Stack-allocated Sutherland-Hodgman polygon clip against `-e.z >= near`.
+#[inline]
+fn clip_poly_near_stack(verts: &[Vec3], near: f64, out: &mut [Vec3; 8]) -> usize {
+    if verts.is_empty() {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut prev = *verts.last().unwrap();
+    let mut prev_d = -prev.z - near;
+    for &cur in verts {
+        let cur_d = -cur.z - near;
+        let prev_in = prev_d >= 0.0;
+        let cur_in = cur_d >= 0.0;
+        if prev_in != cur_in {
+            let denom = prev_d - cur_d;
+            if denom.abs() > 1e-12 && n < 8 {
+                let t = (prev_d / denom).clamp(0.0, 1.0);
+                out[n] = prev + (cur - prev) * t;
+                n += 1;
+            }
+        }
+        if cur_in && n < 8 {
+            out[n] = cur;
+            n += 1;
+        }
+        prev = cur;
+        prev_d = cur_d;
+    }
+    n
+}
+
 /// Sutherland-Hodgman polygon clip against the eye-space near plane `-e.z >= near`.
+#[cfg(test)]
 pub fn clip_poly_near(verts: &[Vec3], near: f64) -> Vec<Vec3> {
     if verts.is_empty() {
         return Vec::new();

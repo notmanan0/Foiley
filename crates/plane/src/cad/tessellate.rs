@@ -260,13 +260,22 @@ pub fn face_mesh(model: &Model, fi: usize) -> Result<FaceMesh, String> {
         fm.boundary.push([of_handle[a.index()], of_handle[b.index()]]);
     }
     // refinement: insert centroids / edge midpoints of inside triangles that
-    // miss the chordal or length tolerance
+    // miss the chordal or length tolerance. Cache clean triangles by vertex
+    // triple so untouched triangles skip redundant 4x surface evaluations.
     let max_pts = 2_000_000;
+    let mut clean: std::collections::HashSet<[u32; 3]> = std::collections::HashSet::new();
     for _pass in 0..40 {
         let inside = classify(&cdt);
         let mut cand: Vec<[f64; 2]> = Vec::new();
         for f in cdt.inner_faces() {
             if !inside[f.fix().index()] {
+                continue;
+            }
+            let vs = f.vertices();
+            let l: [u32; 3] = [of_handle[vs[0].fix().index()], of_handle[vs[1].fix().index()], of_handle[vs[2].fix().index()]];
+            let mut key = l;
+            key.sort_unstable();
+            if clean.contains(&key) {
                 continue;
             }
             // never refine a sliver (nearly collinear boundary points): its
@@ -275,10 +284,9 @@ pub fn face_mesh(model: &Model, fi: usize) -> Result<FaceMesh, String> {
             let a2 = ((ps[1].x - ps[0].x) * (ps[2].y - ps[0].y) - (ps[2].x - ps[0].x) * (ps[1].y - ps[0].y)).abs();
             let l2 = (0..3).map(|k| (ps[(k + 1) % 3].x - ps[k].x).powi(2) + (ps[(k + 1) % 3].y - ps[k].y).powi(2)).fold(0.0, f64::max);
             if a2 <= 1e-9 * l2 {
+                clean.insert(key);
                 continue;
             }
-            let vs = f.vertices();
-            let l: [u32; 3] = [of_handle[vs[0].fix().index()], of_handle[vs[1].fix().index()], of_handle[vs[2].fix().index()]];
             // a triangle with two vertices at the same pole is dropped on
             // assembly and never refined; one spanning the two copies of a
             // seam (same ids, no pole) must still be refined until it no
@@ -289,6 +297,7 @@ pub fn face_mesh(model: &Model, fi: usize) -> Result<FaceMesh, String> {
                 let j = (k + 1) % 3;
                 ids[k] != u32::MAX && ids[k] == ids[j] && (sg[k] != [false; 2] || sg[j] != [false; 2])
             }) {
+                clean.insert(key);
                 continue;
             }
             let dv = deviations(s, &fm, l);
@@ -312,6 +321,8 @@ pub fn face_mesh(model: &Model, fi: usize) -> Result<FaceMesh, String> {
             consider(dv.centroid / tol.chord, [(q[0][0] + q[1][0] + q[2][0]) / 3.0, (q[0][1] + q[1][1] + q[2][1]) / 3.0]);
             if let Some((_, uv)) = worst {
                 cand.push(uv);
+            } else {
+                clean.insert(key);
             }
         }
         if cand.is_empty() {
@@ -360,9 +371,16 @@ pub fn effective_uv(fm: &FaceMesh, t: [u32; 3]) -> [[f64; 2]; 3] {
             if !sing[k][d] {
                 continue;
             }
-            let others: Vec<f64> = (0..3).filter(|&j| j != k && !sing[j][d]).map(|j| q[j][d]).collect();
-            if !others.is_empty() {
-                q[k][d] = others.iter().sum::<f64>() / others.len() as f64;
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for j in 0..3 {
+                if j != k && !sing[j][d] {
+                    sum += q[j][d];
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                q[k][d] = sum / cnt as f64;
             }
         }
     }

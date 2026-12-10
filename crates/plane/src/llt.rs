@@ -93,13 +93,15 @@ pub fn run(ctx: &Ctx, prog: &Progress, on_point: &(dyn Fn(&PlaneOpp) + Sync), fa
     }
     let m = st.len();
     let theta: Vec<f64> = (1..n).map(|k| k as f64 * PI / n as f64).collect();
-    // influence (degrees per unit Cl*c/b)
-    let mut beta = vec![vec![0.0; m]; m];
-    for (k, row) in beta.iter_mut().enumerate() {
+    // influence (degrees per unit Cl*c/b), stored flat row-major; entries with
+    // (mm + kk) even and mm != kk are structurally zero so the inner loop skips them.
+    let mut beta = vec![0.0; m * m];
+    for k in 0..m {
         let kk = k + 1;
-        for (j, v) in row.iter_mut().enumerate() {
+        let row = &mut beta[k * m..(k + 1) * m];
+        for j in 0..m {
             let mm = j + 1;
-            *v = if mm == kk {
+            row[j] = if mm == kk {
                 180.0 * n as f64 / (8.0 * PI * theta[k].sin())
             } else if (mm + kk) % 2 == 0 {
                 0.0
@@ -109,6 +111,7 @@ pub fn run(ctx: &Ctx, prog: &Progress, on_point: &(dyn Fn(&PlaneOpp) + Sync), fa
             };
         }
     }
+    let chord_over_b: Vec<f64> = st.iter().map(|s| s.chord / b).collect();
     let rho = def.fluid.rho;
     let nu = def.fluid.nu();
     let mass = ctx.inertia.mass;
@@ -132,7 +135,7 @@ pub fn run(ctx: &Ctx, prog: &Progress, on_point: &(dyn Fn(&PlaneOpp) + Sync), fa
         .map(|k| {
             let re = def.velocity.max(1.0) * st[k].chord / nu;
             let slope = st[k].fam_a.and_then(|f| ctx.db.linear_lift(f, re)).map(|v| v.1).unwrap_or(0.1).clamp(0.02, 0.2);
-            let lam = beta[k][k] * st[k].chord / b * slope;
+            let lam = beta[k * m + k] * chord_over_b[k] * slope;
             1.0 / (def.llt.relax.max(1.0) * (1.0 + lam))
         })
         .collect();
@@ -151,15 +154,22 @@ pub fn run(ctx: &Ctx, prog: &Progress, on_point: &(dyn Fn(&PlaneOpp) + Sync), fa
         // T3: |resultant - W| / W at the speed the section data were read at
         let mut balance = f64::INFINITY;
         let mut cl = vec![0.0; m];
+        let mut cl_cb = vec![0.0; m];
+        let mut ai_new = vec![0.0; m];
         let mut extra = vec![(0.0, 0.0, 1.0, 1.0, Envelope::Inside); m];
         let mut ok = true;
         for _it in 0..def.llt.max_iter {
             let mut maxd: f64 = 0.0;
-            let mut ai_new = vec![0.0; m];
+            for j in 0..m {
+                cl_cb[j] = cl[j] * chord_over_b[j];
+            }
             for k in 0..m {
-                let mut s = 0.0;
-                for j in 0..m {
-                    s += beta[k][j] * cl[j] * st[j].chord / b;
+                let row = &beta[k * m..(k + 1) * m];
+                let mut s = row[k] * cl_cb[k];
+                let mut j = (k + 1) & 1;
+                while j < m {
+                    s += row[j] * cl_cb[j];
+                    j += 2;
                 }
                 ai_new[k] = -s;
             }

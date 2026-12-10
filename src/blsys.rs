@@ -571,7 +571,7 @@ impl BlSys {
         c.m_u = 2.0 * c.m * tr2 / u2;
         c.m_ms = u2 * u2 * tr2 / (gm1 * (1.0 - 0.5 * u2 * u2 * hstinv)) * hstinv_ms;
 
-        let trp = tr2.powf(-1.0 / gm1);
+        let trp = if tr2 == 1.0 { 1.0 } else { tr2.powf(-1.0 / gm1) };
         c.r = self.rstbl * trp;
         c.r_u = -c.r / tr2 * 0.5 * c.m_u;
         c.r_ms = -c.r / tr2 * 0.5 * c.m_ms + self.rstbl_ms * trp;
@@ -818,15 +818,28 @@ impl BlSys {
         }
 
         if ityp == 2 {
-            let (di2l, di2l_hk2, di2l_rt2) = dil(hk2, rt2);
-            if di2l > c.di {
-                c.di = di2l;
-                c.di_s = 0.0;
-                c.di_u = di2l_hk2 * c.hk_u + di2l_rt2 * c.rt_u;
-                c.di_t = di2l_hk2 * c.hk_t + di2l_rt2 * c.rt_t;
-                c.di_d = di2l_hk2 * c.hk_d;
-                c.di_ms = di2l_hk2 * c.hk_ms + di2l_rt2 * c.rt_ms;
-                c.di_re = di2l_rt2 * c.rt_re;
+            // Exact upper bound on `dil(hk2, rt2)`: for hk2 >= 4.0, di2l <= 0.207/rt2;
+            // for hk2 < 4.0, (4-hk2)^5.5 <= max(1.0, (4-hk2)^6). Skipping `dil` when
+            // the strict upper bound <= c.di is bit-identical and avoids two `powf`s.
+            let di2l_upper = if hk2 >= 4.0 {
+                0.207 / rt2
+            } else {
+                let d = 4.0 - hk2;
+                let d2 = d * d;
+                let d6 = (d2 * d2 * d2).max(1.0);
+                (0.00205 * d6 + 0.207) / rt2
+            };
+            if di2l_upper > c.di {
+                let (di2l, di2l_hk2, di2l_rt2) = dil(hk2, rt2);
+                if di2l > c.di {
+                    c.di = di2l;
+                    c.di_s = 0.0;
+                    c.di_u = di2l_hk2 * c.hk_u + di2l_rt2 * c.rt_u;
+                    c.di_t = di2l_hk2 * c.hk_t + di2l_rt2 * c.rt_t;
+                    c.di_d = di2l_hk2 * c.hk_d;
+                    c.di_ms = di2l_hk2 * c.hk_ms + di2l_rt2 * c.rt_ms;
+                    c.di_re = di2l_rt2 * c.rt_re;
+                }
             }
         }
 
@@ -1522,35 +1535,12 @@ impl BlSys {
             }
             let hr = hkc / (p.gacon * ald * hka);
             let hr_hka = hkc_hka / (p.gacon * ald * hka) - hr / hka;
-            let hr_rta = hkc_rta / (p.gacon * ald * hka);
+            let _hr_rta = hkc_rta / (p.gacon * ald * hka);
 
             let uq = (0.5 * cfa - hr * hr) / (p.gbcon * da);
             let uq_hka = -2.0 * hr * hr_hka / (p.gbcon * da);
-            let uq_rta = -2.0 * hr * hr_rta / (p.gbcon * da);
             let uq_cfa = 0.5 / (p.gbcon * da);
             let uq_da = -uq / da;
-            let uq_upw = uq_cfa * (c2.cf - c1.cf) + uq_hka * (c2.hk - c1.hk);
-
-            let mut uq_t1 = (1.0 - upw) * (uq_cfa * c1.cf_t + uq_hka * c1.hk_t) + uq_upw * upw_t1;
-            let mut uq_d1 = (1.0 - upw) * (uq_cfa * c1.cf_d + uq_hka * c1.hk_d) + uq_upw * upw_d1;
-            let mut uq_u1 = (1.0 - upw) * (uq_cfa * c1.cf_u + uq_hka * c1.hk_u) + uq_upw * upw_u1;
-            let mut uq_t2 = upw * (uq_cfa * c2.cf_t + uq_hka * c2.hk_t) + uq_upw * upw_t2;
-            let mut uq_d2 = upw * (uq_cfa * c2.cf_d + uq_hka * c2.hk_d) + uq_upw * upw_d2;
-            let mut uq_u2 = upw * (uq_cfa * c2.cf_u + uq_hka * c2.hk_u) + uq_upw * upw_u2;
-            let mut uq_ms = (1.0 - upw) * (uq_cfa * c1.cf_ms + uq_hka * c1.hk_ms)
-                + uq_upw * upw_ms
-                + upw * (uq_cfa * c2.cf_ms + uq_hka * c2.hk_ms);
-            let mut uq_re = (1.0 - upw) * uq_cfa * c1.cf_re + upw * uq_cfa * c2.cf_re;
-
-            uq_t1 += 0.5 * uq_rta * c1.rt_t;
-            uq_d1 += 0.5 * uq_da;
-            uq_u1 += 0.5 * uq_rta * c1.rt_u;
-            uq_t2 += 0.5 * uq_rta * c2.rt_t;
-            uq_d2 += 0.5 * uq_da;
-            uq_u2 += 0.5 * uq_rta * c2.rt_u;
-            uq_ms += 0.5 * uq_rta * c1.rt_ms + 0.5 * uq_rta * c2.rt_ms;
-            uq_re += 0.5 * uq_rta * c1.rt_re + 0.5 * uq_rta * c2.rt_re;
-            let _ = (uq_t1, uq_d1, uq_u1, uq_t2, uq_d2, uq_u2, uq_ms, uq_re);
 
             let scc = p.sccon * 1.333 / (1.0 + usa);
             let scc_usa = -scc / (1.0 + usa);

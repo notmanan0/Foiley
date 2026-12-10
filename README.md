@@ -380,6 +380,41 @@ attached flow on one wing. Run it with
 
 **Stability**
 
+[Athena Vortex Lattice (AVL) 3.52](https://web.mit.edu/drela/Public/web/avl/)
+is the independent comparison for aircraft damping, the state matrix A and
+the elevator input column of B. Run the comparison with the Foiley CLI and
+an AVL executable:
+
+```text
+python bench/compare_avl.py --foiley target/release/foiley.exe --avl path/to/avl352.exe
+```
+
+For the flapped aircraft fixture, Foiley VLM1 trims at 9.324° angle of
+attack and 5.638 m/s. AVL uses that same operating point, exported geometry
+and mass properties, zero sideslip and zero elevator. Its residual pitching
+moment coefficient there is −0.00848. Both calculations are inviscid.
+
+| Stability-axis quantity at Foiley trim | Foiley | AVL 3.52 |
+|---|---:|---:|
+| Roll damping, Clp | −0.59706 | −0.57753 |
+| Pitch damping, Cmq | −13.54892 | −13.58296 |
+| Yaw damping, Cnr | −0.03192 | −0.04241 |
+| Yawing moment due to roll rate, Cnp | −0.14731 | −0.08976 |
+| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.48009 | −0.40700 |
+
+The rates for these coefficient derivatives are normalized by b/(2V)
+for roll and yaw and c/(2V) for pitch. The script also prints the eight
+elevator B entries at this operating point. It gives the elevator a short
+name in the temporary AVL input so AVL recognizes one continuous control.
+For the full eight-by-eight A comparison it uses a second point at 10 m/s
+and zero angle of attack and sideslip, where the two state axes coincide.
+That case measures local derivatives off trim. The reported differences
+are solver comparisons on one aircraft, without experimental error bounds.
+
+The [Dutch-roll investigation](docs/flight-dynamics/README.md) compares
+these results with flow5 v7.58, isolates the main wing's contribution to
+yawing moment, and measures how each derivative changes the damping ratio.
+
 * The default glider trims with a positive static margin and
   Cmα < 0, Cmq < 0, Clp < 0, Cnβ > 0.
 * Zu = −2mg/u₀.

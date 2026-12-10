@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/app", "crates/cli", "crates/gui"]
-default-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/app", "crates/cli", "crates/gui"]
+members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/aero", "crates/app", "crates/cli", "crates/gui"]
+default-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/aero", "crates/app", "crates/cli", "crates/gui"]
 resolver = "2"
 
 [workspace.package]
@@ -13,6 +13,9 @@ foiley = { path = "." }
 foiley-core = { path = "crates/core" }
 foiley-foil = { path = "crates/foil" }
 foiley-plane = { path = "crates/plane" }
+foiley-avl = { path = "crates/avl" }
+foiley-prop = { path = "crates/prop" }
+foiley-aero = { path = "crates/aero" }
 foiley-app = { path = "crates/app" }
 foiley-gui = { path = "crates/gui", default-features = false }
 rayon = "1.10"
@@ -37,6 +40,7 @@ autobins = false
 rayon = "1.10"
 
 [features]
+phase-timing = []
 # raw-bit dump of every stored point to $RAWDUMP (finding F015; src/rawdump.rs)
 rawdump = []
 
@@ -53,6 +57,7 @@ debug = 1
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+strip = "symbols"
 
 [profile.bench]
 inherits = "release"

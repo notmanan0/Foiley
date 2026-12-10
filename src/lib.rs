@@ -24,6 +24,8 @@ pub mod mdes;
 pub mod opextra;
 pub mod opextra_blplot;
 pub mod panel;
+#[cfg(feature = "phase-timing")]
+pub mod phase_timing;
 pub mod polar;
 pub mod qdes;
 pub mod rawdump;

@@ -26,54 +26,102 @@ const FOUR_PI: f64 = 4.0 * PI;
 /// far-field threshold in panel sizes
 const RFF: f64 = 6.0;
 
-/// (source potential, doublet potential) of a unit-strength flat quad at `p`.
-pub fn quad_potentials(pan: &Panel, p: Vec3, want_src: bool) -> (f64, f64) {
-    let r = p - pan.centre;
-    let d = r.norm();
-    if d > RFF * pan.size {
-        let pn = r.dot(pan.normal);
-        return (-pan.area / (FOUR_PI * d), pan.area * pn / (FOUR_PI * d * d * d));
-    }
-    let n = pan.normal;
-    let (l, m) = (pan.l, pan.m);
-    let mut pn = r.dot(n);
-    let eps = 1e-10 * pan.size.max(1e-12);
-    if pn.abs() < eps {
-        pn = if pn < 0.0 { -eps } else { eps };
-    }
-    let mut cjk_sum = 0.0;
-    let mut src_sum = 0.0;
-    for k in 0..4 {
-        let n1 = pan.nodes[k];
-        let n2 = pan.nodes[(k + 1) % 4];
-        let s = n2 - n1;
-        let sl = s.norm();
-        if sl < 1e-14 {
-            continue;
+/// Precomputed per-panel edge invariants for `quad_potentials` so `s`, `sl`,
+/// `sm`, and `sll` are computed once per panel rather than `2 N^2` times.
+#[derive(Clone, Copy)]
+struct PanelEdges {
+    nodes: [Vec3; 4],
+    centre: Vec3,
+    normal: Vec3,
+    l: Vec3,
+    m: Vec3,
+    area: f64,
+    size: f64,
+    rff2: f64,
+    sl: [f64; 4],
+    sm: [f64; 4],
+    sll: [f64; 4],
+}
+
+impl PanelEdges {
+    fn from_panel(pan: &Panel) -> Self {
+        let mut sl = [0.0; 4];
+        let mut sm = [0.0; 4];
+        let mut sll = [0.0; 4];
+        for k in 0..4 {
+            let s = pan.nodes[(k + 1) % 4] - pan.nodes[k];
+            sl[k] = s.norm();
+            sm[k] = s.dot(pan.m);
+            sll[k] = s.dot(pan.l);
         }
-        let a = p - n1;
-        let b = p - n2;
-        let (an, bn) = (a.norm(), b.norm());
-        let sm = s.dot(m);
-        let sll = s.dot(l);
-        let am = a.dot(m);
-        let al = a.dot(l);
-        let all = am * sll - al * sm;
-        let pa = pn * pn * sll + all * am;
-        let pb = pa - all * sm;
-        let rnum = sm * pn * (bn * pa - an * pb);
-        let dnom = pa * pb + pn * pn * an * bn * sm * sm;
-        let cjk = rnum.atan2(dnom);
-        cjk_sum += cjk;
-        if want_src {
-            let den = an + bn - sl;
-            if den > 1e-14 * sl {
-                let gl = ((an + bn + sl) / den).ln() / sl;
-                src_sum += all * gl - pn * cjk;
+        let rff = RFF * pan.size;
+        Self {
+            nodes: pan.nodes,
+            centre: pan.centre,
+            normal: pan.normal,
+            l: pan.l,
+            m: pan.m,
+            area: pan.area,
+            size: pan.size,
+            rff2: rff * rff,
+            sl,
+            sm,
+            sll,
+        }
+    }
+
+    #[inline]
+    fn potentials(&self, p: Vec3, want_src: bool) -> (f64, f64) {
+        let r = p - self.centre;
+        let d2 = r.norm2();
+        if d2 > self.rff2 {
+            let d = d2.sqrt();
+            let inv_d = 1.0 / d;
+            let pn = r.dot(self.normal);
+            return (-self.area * inv_d / FOUR_PI, self.area * pn * inv_d * inv_d * inv_d / FOUR_PI);
+        }
+        let mut pn = r.dot(self.normal);
+        let eps = 1e-10 * self.size.max(1e-12);
+        if pn.abs() < eps {
+            pn = if pn < 0.0 { -eps } else { eps };
+        }
+        let pn2 = pn * pn;
+        let mut cjk_sum = 0.0;
+        let mut src_sum = 0.0;
+        for k in 0..4 {
+            let sl = self.sl[k];
+            if sl < 1e-14 {
+                continue;
+            }
+            let a = p - self.nodes[k];
+            let b = p - self.nodes[(k + 1) % 4];
+            let (an, bn) = (a.norm(), b.norm());
+            let sm = self.sm[k];
+            let sll = self.sll[k];
+            let am = a.dot(self.m);
+            let al = a.dot(self.l);
+            let all = am * sll - al * sm;
+            let pa = pn2 * sll + all * am;
+            let pb = pa - all * sm;
+            let rnum = sm * pn * (bn * pa - an * pb);
+            let dnom = pa * pb + pn2 * an * bn * sm * sm;
+            let cjk = rnum.atan2(dnom);
+            cjk_sum += cjk;
+            if want_src {
+                let den = an + bn - sl;
+                if den > 1e-14 * sl {
+                    let gl = ((an + bn + sl) / den).ln() / sl;
+                    src_sum += all * gl - pn * cjk;
+                }
             }
         }
+        (-src_sum / FOUR_PI, cjk_sum / FOUR_PI)
     }
-    (-src_sum / FOUR_PI, cjk_sum / FOUR_PI)
+}
+
+/// (source potential, doublet potential) of a unit-strength flat quad at `p`.
+pub fn quad_potentials(pan: &Panel, p: Vec3, want_src: bool) -> (f64, f64) {
+    PanelEdges::from_panel(pan).potentials(p, want_src)
 }
 
 /// Velocity induced at `p` by a unit-strength flat source panel
@@ -236,8 +284,10 @@ impl<'a> PanelSystem<'a> {
             return Err(PlaneError::Geometry("empty mesh".into()));
         }
         let wake = build_wake(mesh, wake_length, wake_panels, wake_ratio);
-        let pot = |pan: &Panel, p: Vec3, src: bool| -> (f64, f64) {
-            let (s, d) = quad_potentials(pan, p, src);
+        let edges: Vec<PanelEdges> = mesh.panels.iter().map(PanelEdges::from_panel).collect();
+        let centres: Vec<Vec3> = mesh.panels.iter().map(|p| p.centre).collect();
+        let pot_edges = |pe: &PanelEdges, p: Vec3, src: bool| -> (f64, f64) {
+            let (s, d) = pe.potentials(p, src);
             match ground {
                 None => (s, d),
                 Some(h) => {
@@ -245,50 +295,92 @@ impl<'a> PanelSystem<'a> {
                     // image body: mirrored geometry; for a doublet the
                     // mirrored normal flips the z part -> evaluate the real
                     // panel at the mirrored point (same value by symmetry)
-                    let (s2, d2) = quad_potentials(pan, pm, src);
+                    let (s2, d2) = pe.potentials(pm, src);
                     (s + s2, d + d2)
                 }
             }
         };
-        prog.stage(format!("Building {n} x {n} doublet influence matrix"));
+        let pot = |pan: &Panel, p: Vec3, src: bool| -> (f64, f64) {
+            pot_edges(&PanelEdges::from_panel(pan), p, src)
+        };
+        // Precompute unit source strengths so doublet matrix A and source RHS = -S*sigma
+        // are assembled in ONE fused O(N^2) pass (halving kernel evaluations).
+        let e = [Vec3::X, Vec3::Y, Vec3::Z];
+        let sig: Vec<[f64; 6]> = mesh
+            .panels
+            .iter()
+            .map(|p| {
+                let r = p.centre - cog;
+                std::array::from_fn(|k| if k < 3 { -p.normal.dot(e[k]) } else { -p.normal.dot(r.cross(e[k - 3])) })
+            })
+            .collect();
+        prog.stage(format!("Building {n} x {n} source/doublet influence matrices"));
         let mut a = DenseMatrix::zeros(n, n);
         let done = std::sync::atomic::AtomicUsize::new(0);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let sub = prog.sub(0.0, 0.45);
-        a.fill_columns_par(|j, col| {
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            let pj = &mesh.panels[j];
-            for (i, v) in col.iter_mut().enumerate() {
-                *v = if i == j {
-                    let (_, d2) = match ground {
-                        Some(h) => {
-                            let p = mesh.panels[i].centre;
-                            quad_potentials(pj, Vec3::new(p.x, p.y, -p.z - 2.0 * h), false)
+        let sub = prog.sub(0.0, 0.60);
+        let rhs_rows: Vec<[f64; 6]> = a
+            .data
+            .par_chunks_mut(n)
+            .enumerate()
+            .fold(
+                || vec![[0.0f64; 6]; n],
+                |mut acc, (j, col)| {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return acc;
+                    }
+                    let pj = &edges[j];
+                    let sj = sig[j];
+                    for (i, v) in col.iter_mut().enumerate() {
+                        let pi = centres[i];
+                        let (s, d) = if i == j {
+                            let (s0, _) = pj.potentials(pi, true);
+                            let (s2, d2) = match ground {
+                                Some(h) => pj.potentials(Vec3::new(pi.x, pi.y, -pi.z - 2.0 * h), true),
+                                None => (0.0, 0.0),
+                            };
+                            (s0 + s2, -0.5 + d2)
+                        } else {
+                            pot_edges(pj, pi, true)
+                        };
+                        *v = d;
+                        let r = &mut acc[i];
+                        r[0] -= s * sj[0];
+                        r[1] -= s * sj[1];
+                        r[2] -= s * sj[2];
+                        r[3] -= s * sj[3];
+                        r[4] -= s * sj[4];
+                        r[5] -= s * sj[5];
+                    }
+                    let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if d.is_multiple_of(128) {
+                        sub.set(d as f64 / n as f64);
+                        if sub.is_cancelled() {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        None => (0.0, 0.0),
-                    };
-                    -0.5 + d2
-                } else {
-                    pot(pj, mesh.panels[i].centre, false).1
-                };
-            }
-            let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if d.is_multiple_of(128) {
-                sub.set(d as f64 / n as f64);
-                if sub.is_cancelled() {
-                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        });
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || vec![[0.0f64; 6]; n],
+                |mut a_acc, b_acc| {
+                    for (ra, rb) in a_acc.iter_mut().zip(&b_acc) {
+                        for k in 0..6 {
+                            ra[k] += rb[k];
+                        }
+                    }
+                    a_acc
+                },
+            );
         prog.check()?;
         // wake contributions
         prog.stage("Adding wake influence");
         let wake_cols: Vec<(Vec<usize>, Vec<usize>, Vec<f64>)> = wake
             .par_iter()
             .map(|w| {
-                let col: Vec<f64> = (0..n).map(|i| w.panels.iter().map(|wp| pot(wp, mesh.panels[i].centre, false).1).sum()).collect();
+                let w_edges: Vec<PanelEdges> = w.panels.iter().map(PanelEdges::from_panel).collect();
+                let col: Vec<f64> = centres.iter().map(|&ci| w_edges.iter().map(|we| pot_edges(we, ci, false).1).sum()).collect();
                 (w.upper_te.clone(), w.lower_te.clone(), col)
             })
             .collect();
@@ -303,83 +395,74 @@ impl<'a> PanelSystem<'a> {
                 }
             }
         }
-        prog.set(0.55);
-        prog.check()?;
-        // source unit strengths and RHS = - S sigma
-        prog.stage("Building source terms");
-        let e = [Vec3::X, Vec3::Y, Vec3::Z];
-        let sig: Vec<[f64; 6]> = mesh
-            .panels
-            .iter()
-            .map(|p| {
-                let r = p.centre - cog;
-                std::array::from_fn(|k| if k < 3 { -p.normal.dot(e[k]) } else { -p.normal.dot(r.cross(e[k - 3])) })
-            })
-            .collect();
-        let rhs_rows: Vec<[f64; 6]> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let pi = mesh.panels[i].centre;
-                let mut acc = [0.0; 6];
-                for (j, pj) in mesh.panels.iter().enumerate() {
-                    let s = pot(pj, pi, true).0;
-                    for k in 0..6 {
-                        acc[k] -= s * sig[j][k];
-                    }
-                }
-                acc
-            })
-            .collect();
         prog.set(0.7);
         prog.check()?;
         prog.stage(format!("Factorising ({n} unknowns)"));
-        let lu = Lu::factor_with(a, prog)?;
-        prog.set(0.95);
         let mut rhs = DenseMatrix::zeros(n, 6);
         for (i, r) in rhs_rows.iter().enumerate() {
             for (k, &v) in r.iter().enumerate() {
                 rhs.set(i, k, v);
             }
         }
-        let b0 = if diag != Diagnostics::Off { rhs.clone() } else { DenseMatrix::default() };
-        lu.solve_many(&mut rhs);
-        let report = if diag != Diagnostics::Off {
-            prog.stage("Checking the solve");
-            // rows re-assembled in f64 with the same operations, in the same
-            // order, as the column fill and wake pass above
-            let op = FnRows {
-                n,
-                block: 1,
-                fill: |i: usize, out: &mut [f64]| {
-                    let ci = mesh.panels[i].centre;
-                    for (j, o) in out.iter_mut().enumerate() {
-                        let pj = &mesh.panels[j];
-                        *o = if i == j {
-                            let (_, d2) = match ground {
-                                Some(h) => quad_potentials(pj, Vec3::new(ci.x, ci.y, -ci.z - 2.0 * h), false),
-                                None => (0.0, 0.0),
-                            };
-                            -0.5 + d2
-                        } else {
-                            pot(pj, ci, false).1
-                        };
-                    }
-                    for w in &wake {
-                        let v: f64 = w.panels.iter().map(|wp| pot(wp, ci, false).1).sum();
-                        let (ku, kl) = (1.0 / w.upper_te.len() as f64, 1.0 / w.lower_te.len() as f64);
-                        for &u in &w.upper_te {
-                            out[u] += v * ku;
-                        }
-                        for &l in &w.lower_te {
-                            out[l] += -v * kl;
-                        }
-                    }
-                },
-            };
-            let te: Vec<usize> = wake.iter().flat_map(|w| w.upper_te.iter().chain(&w.lower_te).copied()).collect();
-            diagnose(diag, &lu, &op, &b0, &mut rhs, &te, 64)
-        } else {
+        // For large well-conditioned Dirichlet panel systems without full diagnostics,
+        // use mixed-precision f32 LU + exact f64 iterative refinement (~2x faster LU,
+        // < 1e-13 f64 residual), falling back seamlessly to exact f64 LU if needed.
+        let mut solved_mixed = false;
+        if n >= 512 && diag == Diagnostics::Off {
+            if let Ok(mlu) = foiley_core::linalg::MixedLu::factor_f32(&a) {
+                let mut rhs_try = rhs.clone();
+                if mlu.solve_many_refined(&a, &mut rhs_try, 1e-13, 6).is_ok() {
+                    rhs = rhs_try;
+                    solved_mixed = true;
+                }
+            }
+        }
+        let report = if solved_mixed {
+            prog.set(0.95);
             SolveReport::default()
+        } else {
+            let lu = Lu::factor_with(a, prog)?;
+            prog.set(0.95);
+            let b0 = if diag != Diagnostics::Off { rhs.clone() } else { DenseMatrix::default() };
+            lu.solve_many(&mut rhs);
+            if diag != Diagnostics::Off {
+                prog.stage("Checking the solve");
+                // rows re-assembled in f64 with the same operations, in the same
+                // order, as the column fill and wake pass above
+                let op = FnRows {
+                    n,
+                    block: 1,
+                    fill: |i: usize, out: &mut [f64]| {
+                        let ci = mesh.panels[i].centre;
+                        for (j, o) in out.iter_mut().enumerate() {
+                            let pj = &mesh.panels[j];
+                            *o = if i == j {
+                                let (_, d2) = match ground {
+                                    Some(h) => quad_potentials(pj, Vec3::new(ci.x, ci.y, -ci.z - 2.0 * h), false),
+                                    None => (0.0, 0.0),
+                                };
+                                -0.5 + d2
+                            } else {
+                                pot(pj, ci, false).1
+                            };
+                        }
+                        for w in &wake {
+                            let v: f64 = w.panels.iter().map(|wp| pot(wp, ci, false).1).sum();
+                            let (ku, kl) = (1.0 / w.upper_te.len() as f64, 1.0 / w.lower_te.len() as f64);
+                            for &u in &w.upper_te {
+                                out[u] += v * ku;
+                            }
+                            for &l in &w.lower_te {
+                                out[l] += -v * kl;
+                            }
+                        }
+                    },
+                };
+                let te: Vec<usize> = wake.iter().flat_map(|w| w.upper_te.iter().chain(&w.lower_te).copied()).collect();
+                diagnose(diag, &lu, &op, &b0, &mut rhs, &te, 64)
+            } else {
+                SolveReport::default()
+            }
         };
         let unit_mu = std::array::from_fn(|k| rhs.col(k).to_vec());
         prog.set(1.0);

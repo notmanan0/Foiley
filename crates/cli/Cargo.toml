@@ -10,7 +10,7 @@ name = "foiley"
 path = "src/main.rs"
 
 [features]
-default = ["gui", "snap"]
+default = ["gui"]
 # Foiley Studio built into the `foiley` binary (`foiley studio`).  Without it
 # (`--no-default-features`) the binary is headless and has no windowing code.
 gui = ["dep:foiley-gui"]
@@ -22,6 +22,9 @@ foiley.workspace = true
 foiley-core.workspace = true
 foiley-foil.workspace = true
 foiley-plane.workspace = true
+foiley-avl.workspace = true
+foiley-prop.workspace = true
+foiley-aero.workspace = true
 foiley-app.workspace = true
 clap.workspace = true
 serde.workspace = true

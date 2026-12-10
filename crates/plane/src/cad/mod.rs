@@ -65,8 +65,42 @@ pub fn bspline_basis(knots: &[f64], p: usize, u: f64, out: &mut Vec<f64>) {
     }
 }
 
-/// Highest B-spline degree handled by the allocation-free derivative code.
+/// Highest B-spline degree handled by the allocation-free basis code.
 pub const MAX_DEGREE: usize = 15;
+
+/// Span index `i` (knots[i] <= u < knots[i+1], within [knots[p], knots[n]])
+/// and the `p + 1` non-zero basis functions N_{i-p..=i, p}(u) with zero heap
+/// allocations (The NURBS Book, A2.1 and A2.2).
+#[inline]
+pub fn basis_span(knots: &[f64], p: usize, u: f64) -> Option<(usize, [f64; MAX_DEGREE + 1])> {
+    let n = knots.len().checked_sub(p + 1)?;
+    if p > MAX_DEGREE || n <= p {
+        return None;
+    }
+    let u = u.clamp(knots[p], knots[n]);
+    let mut i = p;
+    while i < n - 1 && u >= knots[i + 1] {
+        i += 1;
+    }
+    const M: usize = MAX_DEGREE + 1;
+    let mut nb = [0.0f64; M];
+    let mut left = [0.0f64; M];
+    let mut right = [0.0f64; M];
+    nb[0] = 1.0;
+    for j in 1..=p {
+        left[j] = u - knots[i + 1 - j];
+        right[j] = knots[i + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let den = right[r + 1] + left[j - r];
+            let tmp = if den.abs() > 1e-300 { nb[r] / den } else { 0.0 };
+            nb[r] = saved + right[r + 1] * tmp;
+            saved = left[j - r] * tmp;
+        }
+        nb[j] = saved;
+    }
+    Some((i, nb))
+}
 
 /// Span index `i` (knots[i] <= u < knots[i+1], within [knots[p], knots[n]])
 /// and the p + 1 non-zero basis functions N_{i-p..=i, p}(u) with their first
@@ -176,6 +210,23 @@ impl NurbsSurface {
         ((self.ku[self.pu], self.ku[nu]), (self.kv[self.pv], self.kv[nv]))
     }
     pub fn eval(&self, u: f64, v: f64) -> Vec3 {
+        if let (Some((iu, nu)), Some((iv, nv))) = (basis_span(&self.ku, self.pu, u), basis_span(&self.kv, self.pv, v)) {
+            let mut p = Vec3::ZERO;
+            let mut ws = 0.0;
+            for k in 0..=self.pu {
+                let i = iu - self.pu + k;
+                let a = nu[k];
+                let ctrl_row = &self.ctrl[i];
+                let w_row = &self.w[i];
+                for l in 0..=self.pv {
+                    let j = iv - self.pv + l;
+                    let w = a * nv[l] * w_row[j];
+                    p += ctrl_row[j] * w;
+                    ws += w;
+                }
+            }
+            return if ws.abs() > 1e-300 { p / ws } else { p };
+        }
         let mut bu = Vec::new();
         let mut bv = Vec::new();
         bspline_basis(&self.ku, self.pu, u, &mut bu);

@@ -668,6 +668,10 @@ pub struct RawLoads {
 
 impl RawLoads {
     pub fn from_parts(mesh: &Mesh, panel_force: Vec<Vec3>, force: Vec3, moment: Vec3, sg: Vec<f64>, tre: Vec<Vec3>, vinf: Vec3) -> RawLoads {
+        Self::from_parts_with_ground(mesh, panel_force, force, moment, sg, tre, vinf, None)
+    }
+
+    pub fn from_parts_with_ground(mesh: &Mesh, panel_force: Vec<Vec3>, force: Vec3, moment: Vec3, sg: Vec<f64>, tre: Vec<Vec3>, vinf: Vec3, ground: Option<f64>) -> RawLoads {
         let mut strip_force = vec![Vec3::ZERO; mesh.strips.len()];
         for (p, f) in mesh.panels.iter().zip(&panel_force) {
             if let Some(s) = p.strip {
@@ -675,7 +679,10 @@ impl RawLoads {
             }
         }
         let wdir = vinf.normalized();
-        let ind = trefftz_force(mesh, &sg, &tre, wdir, &crate::vlm::carry_segments(mesh, &sg), |m| crate::vlm::trefftz_velocity(mesh, &sg, m, wdir, None));
+        let carry = crate::vlm::carry_segments(mesh, &sg);
+        let ind = trefftz_force(mesh, &sg, &tre, wdir, &carry, |m| {
+            crate::vlm::trefftz_velocity_with_carry(mesh, &sg, &carry, m, wdir, ground)
+        });
         let v2 = vinf.norm2().max(1e-30);
         let cp = mesh.panels.iter().zip(&panel_force).map(|(p, f)| -f.dot(p.normal) / (0.5 * v2 * p.area.max(1e-30))).collect();
         let pressure_force = panel_force.iter().fold(Vec3::ZERO, |a, f| a + *f);
@@ -1439,6 +1446,9 @@ pub struct Ctx<'a> {
     /// per resolved family (indexed by `FamilyId`): it and the families that
     /// differ from it only in flap angle, sorted by angle
     pub flap_sets: Vec<Vec<(f64, FamilyId)>>,
+    /// precomputed fuselage drag geometry `(length, form_factor, wetted_area)`
+    /// so `reduce_full` never re-tessellates NURBS/STL bodies per operating point
+    pub fuse_drag_geom: Vec<(f64, f64, f64)>,
 }
 
 /// Section data a strip's viscous interpolation produced.
@@ -1489,7 +1499,21 @@ impl<'a> Ctx<'a> {
         for id in foil_family.iter().filter_map(|f| f.1) {
             flap_sets[id.0 as usize] = db.flap_families(id);
         }
-        Ok(Ctx { plane, db, def, s_ref: s, b_ref: b, c_ref: c, inertia, section_family, foil_family, flap_sets })
+        let fuse_drag_geom = if def.fuse_drag {
+            plane
+                .fuses
+                .iter()
+                .map(|f| {
+                    let len = f.length();
+                    let d = f.fineness_inverse();
+                    let ff = 1.0 + 1.5 * d.powf(1.5) + 50.0 * d.powi(3);
+                    (len, ff, f.wetted_area())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Ctx { plane, db, def, s_ref: s, b_ref: b, c_ref: c, inertia, section_family, foil_family, flap_sets, fuse_drag_geom })
     }
 
     /// The resolved polar family of a foil (setup code; not for hot loops).
@@ -1679,14 +1703,11 @@ impl<'a> Ctx<'a> {
             d_extra += q * e.area * e.cd;
         }
         if self.def.fuse_drag {
-            for f in &self.plane.fuses {
-                let len = f.length();
+            for &(len, ff, wet) in &self.fuse_drag_geom {
                 let re = v * len / nu;
                 if re > 1e3 {
                     let cf = 0.455 / re.log10().powf(2.58);
-                    let d = f.fineness_inverse();
-                    let ff = 1.0 + 1.5 * d.powf(1.5) + 50.0 * d.powi(3);
-                    d_extra += q * cf * ff * f.wetted_area();
+                    d_extra += q * cf * ff * wet;
                 }
             }
         }
@@ -2037,9 +2058,31 @@ fn run_control(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &(d
     let def = ctx.def;
     let ts = def.range.values();
     let n = ts.len();
+    // If no range alters geometry (flaps, tilts, or CoG for unit-rotation RHS),
+    // build and factor the mesh ONCE and reuse it across the entire sweep.
+    let geom_varies = def.ranges.iter().any(|r| {
+        matches!(
+            r.target,
+            ControlTarget::Flap { .. } | ControlTarget::Tilt { .. } | ControlTarget::CogX | ControlTarget::CogZ
+        )
+    });
+    let mut cached_mesh: Option<Mesh> = None;
+    let mut cached_ev_cog: Option<(Vec3, Evaluator<'_>)> = None;
+    if !geom_varies && !ts.is_empty() {
+        let flaps = HashMap::new();
+        let tilts = HashMap::new();
+        let m = build(ctx.plane, ctx.db, &mesh_options(def, &flaps, &tilts))?;
+        polar.unknowns = def.method.unknowns(m.panels.len());
+        cached_mesh = Some(m);
+    }
+    if let Some(ref mesh) = cached_mesh {
+        let base_cog = if ctx.inertia.mass > 0.0 { ctx.inertia.cog } else { Vec3::ZERO };
+        let ev = Evaluator::new(make_system(def, mesh, base_cog, ctx.c_ref, &prog.sub(0.0, 0.4))?, def, ctx.c_ref);
+        cached_ev_cog = Some((base_cog, ev));
+    }
     for (k, &t) in ts.iter().enumerate() {
         prog.check()?;
-        let sub = prog.part(k, n);
+        let sub = if cached_ev_cog.is_some() { prog.sub(0.4, 1.0).part(k, n) } else { prog.part(k, n) };
         sub.stage(format!("Control parameter {t:.3} ({}/{n})", k + 1));
         let v = control_value(def, t, ControlTarget::Velocity).unwrap_or(def.velocity);
         let a = control_value(def, t, ControlTarget::Alpha).unwrap_or(def.alpha);
@@ -2057,24 +2100,66 @@ fn run_control(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &(d
         }
         // moments about the CoG as in T1 (the origin for a massless plane)
         let cog = if inertia.mass > 0.0 || cx.is_some() || cz.is_some() { inertia.cog } else { Vec3::ZERO };
-        let mut flaps = HashMap::new();
-        let mut tilts = HashMap::new();
-        for r in &def.ranges {
-            let val = r.min + t * (r.max - r.min);
-            match r.target {
-                ControlTarget::Flap { wing, index } => {
-                    flaps.insert((wing, index), val);
-                }
-                ControlTarget::Tilt { wing } => {
-                    tilts.insert(wing, val);
-                }
-                _ => {}
+        let mut opp = if let Some((base_cog, ref ev)) = cached_ev_cog {
+            if (cog - base_cog).norm2() < 1e-24 {
+                evaluate(ctx, ev, cog, a, b, v, inertia.mass, &sub)?
+            } else {
+                let m = cached_mesh.as_ref().unwrap();
+                let ev2 = Evaluator::new(make_system(def, m, cog, ctx.c_ref, &sub.sub(0.0, 0.9))?, def, ctx.c_ref);
+                evaluate(ctx, &ev2, cog, a, b, v, inertia.mass, &sub)?
             }
-        }
-        let mesh = build(ctx.plane, ctx.db, &mesh_options(def, &flaps, &tilts))?;
-        polar.unknowns = def.method.unknowns(mesh.panels.len());
-        let ev = Evaluator::new(make_system(def, &mesh, cog, ctx.c_ref, &sub.sub(0.0, 0.9))?, def, ctx.c_ref);
-        let mut opp = evaluate(ctx, &ev, cog, a, b, v, inertia.mass, &sub)?;
+        } else {
+            let mut flaps = HashMap::new();
+            let mut tilts = HashMap::new();
+            for r in &def.ranges {
+                let val = r.min + t * (r.max - r.min);
+                match r.target {
+                    ControlTarget::Flap { wing, index } => {
+                        flaps.insert((wing, index), val);
+                    }
+                    ControlTarget::Tilt { wing } => {
+                        tilts.insert(wing, val);
+                    }
+                    _ => {}
+                }
+            }
+            let mesh = build(ctx.plane, ctx.db, &mesh_options(def, &flaps, &tilts))?;
+            polar.unknowns = def.method.unknowns(mesh.panels.len());
+            let ev = Evaluator::new(make_system(def, &mesh, cog, ctx.c_ref, &sub.sub(0.0, 0.9))?, def, ctx.c_ref);
+            let mut o = evaluate(ctx, &ev, cog, a, b, v, inertia.mass, &sub)?;
+            o.ctrl = t;
+            if let Some(why) = point_failure(def, &o) {
+                sub.set(1.0);
+                prog.count_failed();
+                polar.failed.push(format!("ctrl {t:.3}: {why}"));
+                continue;
+            }
+            if def.derivatives {
+                if inertia.mass > 0.0 {
+                    let c2 = Ctx {
+                        plane: ctx.plane,
+                        db: ctx.db,
+                        def: ctx.def,
+                        s_ref: ctx.s_ref,
+                        b_ref: ctx.b_ref,
+                        c_ref: ctx.c_ref,
+                        inertia,
+                        section_family: ctx.section_family.clone(),
+                        foil_family: ctx.foil_family.clone(),
+                        flap_sets: ctx.flap_sets.clone(),
+                        fuse_drag_geom: ctx.fuse_drag_geom.clone(),
+                    };
+                    attach_stability(&mut o, stability::analyse(&c2, &ev, cog, a, b, v, &sub))?;
+                } else {
+                    stability_needs_mass(&mut o);
+                }
+            }
+            sub.set(1.0);
+            prog.count_ok();
+            on_point(&o);
+            polar.points.push(o);
+            continue;
+        };
         opp.ctrl = t;
         if let Some(why) = point_failure(def, &opp) {
             sub.set(1.0);
@@ -2084,8 +2169,22 @@ fn run_control(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &(d
         }
         if def.derivatives {
             if inertia.mass > 0.0 {
-                let c2 = Ctx { inertia, ..Ctx::new(ctx.plane, ctx.db, def)? };
-                attach_stability(&mut opp, stability::analyse(&c2, &ev, cog, a, b, v, &sub))?;
+                let c2 = Ctx {
+                    plane: ctx.plane,
+                    db: ctx.db,
+                    def: ctx.def,
+                    s_ref: ctx.s_ref,
+                    b_ref: ctx.b_ref,
+                    c_ref: ctx.c_ref,
+                    inertia,
+                    section_family: ctx.section_family.clone(),
+                    foil_family: ctx.foil_family.clone(),
+                    flap_sets: ctx.flap_sets.clone(),
+                    fuse_drag_geom: ctx.fuse_drag_geom.clone(),
+                };
+                if let Some((_, ref ev)) = cached_ev_cog {
+                    attach_stability(&mut opp, stability::analyse(&c2, ev, cog, a, b, v, &sub))?;
+                }
             } else {
                 stability_needs_mass(&mut opp);
             }

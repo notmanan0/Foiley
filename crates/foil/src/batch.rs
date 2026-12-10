@@ -4,7 +4,7 @@
 //! job reports into its own slice of the progress range and is isolated from
 //! the others (a failure is reported, the rest carry on).
 
-use crate::analysis::{analyze, AnalysisSettings, Sweep};
+use crate::analysis::{analyze_with_prepared, AnalysisSettings, PreparedFoil, Sweep};
 use crate::foil::Foil;
 use crate::polar::FoilPolar;
 use crate::FoilError;
@@ -50,7 +50,19 @@ pub fn run_batch(
     prog: &Progress,
     on_done: &(dyn Fn(&BatchResult) + Sync),
 ) -> Vec<BatchResult> {
-    let jobs: Vec<(usize, usize)> = (0..foils.len()).flat_map(|i| (0..cases.len()).map(move |j| (i, j))).collect();
+    // Pre-panel, LU-factor, and compute invariant surface DIJ ONCE per foil
+    // instead of repeating O(N^3) panel builds across every Re/Mach/Ncrit case.
+    let prepared: Vec<Result<PreparedFoil, FoilError>> = foils
+        .par_iter()
+        .map(|f| {
+            foiley::set_quiet(true);
+            f.validate()?;
+            PreparedFoil::new(f, &base.paneling, base.wake_length)
+        })
+        .collect();
+    // Order hardest (lowest-Re) cases first to prevent tail stragglers in Rayon.
+    let mut jobs: Vec<(usize, usize)> = (0..foils.len()).flat_map(|i| (0..cases.len()).map(move |j| (i, j))).collect();
+    jobs.sort_by(|a, b| cases[a.1].re.total_cmp(&cases[b.1].re));
     let n = jobs.len();
     prog.stage(format!("Batch: {} foils x {} cases = {} polars", foils.len(), cases.len(), n));
     let res: Vec<BatchResult> = jobs
@@ -62,7 +74,14 @@ pub fn run_batch(
             let c = cases[j];
             let st = AnalysisSettings { re: c.re, mach: c.mach, ncrit: c.ncrit, parallel: false, ..base.clone() };
             let sub = prog.part(k, n).prefixed(&format!("[{} Re={:.0}] ", f.name, c.re));
-            let polar = if prog.is_cancelled() { Err(FoilError::Cancelled) } else { analyze(f, &st, sweep, &sub).map(|r| r.0) };
+            let polar = if prog.is_cancelled() {
+                Err(FoilError::Cancelled)
+            } else {
+                match &prepared[i] {
+                    Ok(pf) => analyze_with_prepared(f, pf, &st, sweep, &sub).map(|r| r.0),
+                    Err(e) => Err(e.clone()),
+                }
+            };
             match &polar {
                 Ok(p) => sub.info(format!("done: {} points, {} not converged", p.points.len(), p.failed.len())),
                 Err(FoilError::Cancelled) => {}

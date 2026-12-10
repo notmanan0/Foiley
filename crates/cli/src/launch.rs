@@ -20,13 +20,13 @@ use std::path::Path;
 
 /// Insert `studio` into `args` (argv, program name first) when this start
 /// means the GUI.  `commands` are the subcommand names and aliases.
-pub fn route(args: &mut Vec<OsString>, commands: &[String]) {
+pub fn route(args: &mut Vec<OsString>, commands: &[&str]) {
     if stdin_has_input() {
         return;
     }
     let studio = match args.get(1).map(|a| a.to_string_lossy()) {
         None => from_desktop(),
-        Some(a) => !a.starts_with('-') && !commands.iter().any(|c| *c == a) && (from_desktop() || Path::new(&*a).is_file()),
+        Some(a) => !a.starts_with('-') && !commands.iter().any(|c| *c == a.as_ref()) && (from_desktop() || Path::new(&*a).is_file()),
     };
     if studio {
         args.insert(1, "studio".into());

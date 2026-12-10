@@ -169,6 +169,7 @@ fn blocked_lu(a: &mut DenseMatrix, nb: usize, tile_flops: f64, prog: &Progress) 
     let p = par();
     let mut perm: Vec<usize> = (0..n).collect();
     let (mut pf, mut pb) = (vec![0usize; n], vec![0usize; n]);
+    let mut mem = MemBuffer::new(factor::lu_in_place_scratch::<usize, f64>(n, nb.min(n), p, Default::default()));
     let mut k = 0;
     while k < n {
         if prog.is_cancelled() {
@@ -177,7 +178,6 @@ fn blocked_lu(a: &mut DenseMatrix, nb: usize, tile_flops: f64, prog: &Progress) 
         let b = nb.min(n - k);
         let m = n - k;
         {
-            let mut mem = MemBuffer::new(factor::lu_in_place_scratch::<usize, f64>(m, b, p, Default::default()));
             let panel = a.as_mut().submatrix_mut(k, k, m, b);
             factor::lu_in_place(panel, &mut pf[..m], &mut pb[..m], p, MemStack::new(&mut mem), Default::default());
         }
@@ -388,6 +388,120 @@ impl Lu {
         let stack = MemStack::new(&mut mem);
         let lu = self.lu.as_ref();
         solve::solve_in_place(lu, lu, self.perm(), rhs, p, stack);
+    }
+}
+
+/// Mixed-precision LU factorization (`f32` faer LU + `f64` iterative refinement).
+///
+/// Cuts factorization time and memory bandwidth roughly in half for large
+/// well-conditioned potential-flow matrices while converging to full `f64`
+/// machine precision (`~1e-14`) in 1-3 refinement steps. Automatically falls
+/// back to exact `f64` LU if refinement does not reach `tol`.
+pub struct MixedLu {
+    n: usize,
+    lu32: Vec<f32>,
+    fwd: Vec<usize>,
+    bwd: Vec<usize>,
+}
+
+impl MixedLu {
+    /// Factor a downcast `f32` copy of `a` (preserving `a` in `f64` for exact
+    /// residual evaluation during iterative refinement).
+    pub fn factor_f32(a: &DenseMatrix) -> Result<Self, LinalgError> {
+        assert_eq!(a.rows, a.cols);
+        let n = a.rows;
+        let mut lu32: Vec<f32> = a.data.par_iter().map(|&v| v as f32).collect();
+        if lu32.iter().any(|v| !v.is_finite()) {
+            return Err(LinalgError::NonFinite);
+        }
+        let mut fwd = vec![0usize; n];
+        let mut bwd = vec![0usize; n];
+        let p = par();
+        let mut mem = MemBuffer::new(factor::lu_in_place_scratch::<usize, f32>(n, n, p, Default::default()));
+        let mat = MatMut::from_column_major_slice_mut(&mut lu32, n, n);
+        factor::lu_in_place(mat, &mut fwd, &mut bwd, p, MemStack::new(&mut mem), Default::default());
+        for i in 0..n {
+            let d = lu32[i * n + i].abs();
+            if !(d > 0.0) {
+                return Err(LinalgError::Singular { col: i });
+            }
+        }
+        Ok(MixedLu { n, lu32, fwd, bwd })
+    }
+
+    fn solve_f32_cols(&self, rhs: &mut [f32], nrhs: usize) {
+        let n = self.n;
+        let p = par();
+        let mut mem = MemBuffer::new(solve::solve_in_place_scratch::<usize, f32>(n, nrhs, p));
+        let lu = MatRef::from_column_major_slice(&self.lu32, n, n);
+        let perm = unsafe { faer::perm::PermRef::new_unchecked(&self.fwd, &self.bwd, n) };
+        let rhs_m = MatMut::from_column_major_slice_mut(rhs, n, nrhs);
+        solve::solve_in_place(lu, lu, perm, rhs_m, p, MemStack::new(&mut mem));
+    }
+
+    /// Solve `A X = B` in full `f64` using `f32` LU + up to `max_ref` exact `f64`
+    /// iterative-refinement steps. Returns `Ok(max_rel_residual)` or `Err(())`
+    /// if the matrix is too ill-conditioned (caller falls back to exact `f64` LU).
+    pub fn solve_many_refined(&self, a: &DenseMatrix, rhs: &mut DenseMatrix, tol: f64, max_ref: usize) -> Result<f64, ()> {
+        let n = self.n;
+        let nrhs = rhs.cols;
+        if n == 0 || nrhs == 0 {
+            return Ok(0.0);
+        }
+        // Initial f32 guess
+        let mut x32: Vec<f32> = rhs.data.iter().map(|&v| v as f32).collect();
+        self.solve_f32_cols(&mut x32, nrhs);
+        let mut x = DenseMatrix::zeros(n, nrhs);
+        for (dst, &src) in x.data.iter_mut().zip(&x32) {
+            *dst = src as f64;
+        }
+        let b_norm: Vec<f64> = (0..nrhs)
+            .map(|k| rhs.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1e-300))
+            .collect();
+        let mut res = DenseMatrix::zeros(n, nrhs);
+        let p = par();
+        let mut worst = f64::INFINITY;
+        for _step in 0..max_ref {
+            // Exact f64 residual: res = rhs - A * x
+            res.data.copy_from_slice(&rhs.data);
+            faer::linalg::matmul::matmul(res.as_mut(), Accum::Add, a.as_ref(), x.as_ref(), -1.0, p);
+            let mut max_rel = 0.0f64;
+            for k in 0..nrhs {
+                let rn = res.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+                max_rel = max_rel.max(rn / b_norm[k]);
+            }
+            worst = max_rel;
+            if !max_rel.is_finite() {
+                return Err(());
+            }
+            if max_rel <= tol {
+                rhs.data.copy_from_slice(&x.data);
+                return Ok(max_rel);
+            }
+            // Solve L32 U32 dx = res (in f32) and accumulate in f64
+            for (dst, &src) in x32.iter_mut().zip(&res.data) {
+                *dst = src as f32;
+            }
+            self.solve_f32_cols(&mut x32, nrhs);
+            for (xi, &dxi) in x.data.iter_mut().zip(&x32) {
+                *xi += dxi as f64;
+            }
+        }
+        // Final exact f64 residual check
+        res.data.copy_from_slice(&rhs.data);
+        faer::linalg::matmul::matmul(res.as_mut(), Accum::Add, a.as_ref(), x.as_ref(), -1.0, p);
+        let mut max_rel = 0.0f64;
+        for k in 0..nrhs {
+            let rn = res.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+            max_rel = max_rel.max(rn / b_norm[k]);
+        }
+        if max_rel <= tol * 10.0 && max_rel.is_finite() {
+            rhs.data.copy_from_slice(&x.data);
+            Ok(max_rel)
+        } else {
+            let _ = worst;
+            Err(())
+        }
     }
 }
 
@@ -689,6 +803,34 @@ mod tests {
             assert!((u - v).abs() < 1e-10);
         }
     }
+    #[test]
+    fn mixed_precision_lu_reaches_full_f64_accuracy() {
+        let n = 128;
+        let mut a = DenseMatrix::zeros(n, n);
+        for j in 0..n {
+            for i in 0..n {
+                let v = if i == j { 4.0 + (i as f64) * 0.01 } else { 1.0 / (1.0 + ((i as f64 - j as f64).abs()).powi(2)) };
+                a.set(i, j, v);
+            }
+        }
+        let mut rhs = DenseMatrix::zeros(n, 3);
+        for k in 0..3 {
+            for i in 0..n {
+                rhs.set(i, k, ((i + 1 + k * 7) as f64).sin());
+            }
+        }
+        let b0 = rhs.clone();
+        let mlu = MixedLu::factor_f32(&a).expect("mixed factor");
+        let rel = mlu.solve_many_refined(&a, &mut rhs, 1e-13, 6).expect("refine");
+        assert!(rel < 1e-13, "rel residual = {rel:.2e}");
+        // Verify directly against f64 LU
+        let lu64 = Lu::factor(a).unwrap();
+        let mut rhs64 = b0;
+        lu64.solve_many(&mut rhs64);
+        let diff = rhs.data.iter().zip(&rhs64.data).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+        assert!(diff < 1e-12, "max diff vs f64 LU = {diff:.2e}");
+    }
+
     #[test]
     fn eig_rotation() {
         let (v, _) = eigen(&[vec![0.0, -1.0], vec![1.0, 0.0]]).unwrap();

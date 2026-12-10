@@ -1,0 +1,159 @@
+
+flow5 v7.58
+02.12.2026  11:26:28
+Reading foil .dat files
+   added foil: NACA 2412
+   added foil: NACA 0009
+   added foil: elevator 0009
+
+Making foil analysis list
+No foil analysis requested
+
+
+Available foils:
+   NACA 0009
+   NACA 2412
+   elevator 0009
+
+
+
+-----Starting plane analyses-----
+
+Adding planes from the .xml files
+   added the plane: Plane from file flow5-plane.xml
+
+
+Adding the plane analyses from the xml files
+   the analysis flow5-polar has been added for Plane
+
+Making the analysis pairs (plane, analysis)
+   added analysis for (Plane, flow5-polar)
+   Made 1 valid analysis pairs (plane, polar) to run
+
+Launching plane analysis: Plane / flow5-polar
+Initializing task
+
+Plane
+flow5-polar
+
+Checking plane and polar data
+   ...done
+
+flow5-polar
+Type 1 - Fixed speed polar
+
+ρ =     1.225 kg/m³
+ν =   1.5e-05 m²/s
+
+RFF         = 10
+Core radius = 1e-06 m
+
+Using 1 threads
+
+MKL dynamic threading is enabled: MKL may use less than 1 threads for a large problem
+Linear system calculations in floating point double precision
+
+Using S. Nintcheu-Fata's method for off-plane integrals
+
+Initializing the quad analysis
+Setting flap positions
+
+Counted 634 elements
+Matrix size = 634
+
+Allocating result arrays
+
+Solving the problem... 
+
+   Making the unit RHS vectors...       done in 0.001 s
+   Making the influence matrix...       done in 0.029 s
+   LAPACK - LU factorization...         done in 0.004 s
+   Back-substituting RHS...             done in 0.000 s
+   Making unit panel velocities...      done
+
+   Calculating 1 operating point
+     α=9.32372°, β=0°, φ=0°, V∞=5.63794 m/s
+       Calculating vortex circulations...
+       Calculating far field forces...
+       Calculating on-body pressure coefficients...
+       Calculating plane
+             ...done.
+          Calculating derivatives and eigenthings
+             Calculating stability derivatives
+             Longitudinal derivatives
+                Xu  = -0.00035267         Cxu  = -0.00013895
+                Xw  =      2.6982         Cxa  =      1.0631
+                Xq  =     0.01343         Cxq  =     0.04248
+                Zu  =     -5.3998         Czu  =   -0.002307
+                Zw  =     -13.991         CZa  =     -5.5123
+                Zq  =     -2.4226         CZq  =      -7.663
+                Mu  =  -0.0002689         Cmu  = -0.00042528
+                Mw  =    -0.17927         Cma  =    -0.28352
+                Mq  =     -1.0797         Cmq  =     -13.709
+                Neutral Point position = 0.159036 m
+
+             Lateral derivatives
+                Yv  =    -0.43354         CYb  =    -0.17081
+                Yp  =     0.22426         CYp  =    0.058903
+                Yr  =     0.38338         CYr  =      0.1007
+                Lv  =    0.015344         Clb  =   0.0020152
+                Lp  =     -6.8197         Clp  =    -0.59709
+                Lr  =      2.9511         Clr  =     0.25838
+                Nv  =     0.38863         Cnb  =    0.051039
+                Np  =   -0.095831         Cnp  =  -0.0083904
+                Nr  =    -0.36504         Cnr  =   -0.031961
+
+          Calculating eigenthings
+      _____State matrices__________
+       Longitudinal state matrix
+         -0.000227532             1.7408                  0              -9.81
+             -3.48377           -9.02648            4.07496                 -0
+          -0.00170589           -1.13725            -6.8495                 -0
+                    0                  0                  1                  0
+       Lateral state matrix
+            -0.279704           0.144682            -5.3906               9.81
+            0.0129455           -14.3868            6.24583                  0
+             0.619734           0.188049          -0.730421                  0
+                    0                  1                  0                  0
+
+          Eigenthings computed successfully
+      ___Longitudinal modes___
+
+      Eigenvalue:     -7.687 +    -2.261i   |      -7.687 +     2.261i   |     -0.2514 +   -0.7348i   |     -0.2514 +    0.7348i
+                    _____________________________________________________________________________________________________
+      Eigenvector:         1 +         0i   |           1 +         0i   |           1 +         0i   |           1 +         0i
+                      -3.536 +    -2.414i   |      -3.536 +     2.414i   |     -0.3663 +  -0.02545i   |     -0.3663 +   0.02545i
+                      -1.647 +     1.168i   |      -1.647 +    -1.168i   |     0.06162 +   0.01125i   |     0.06162 +  -0.01125i
+                       0.156 +   -0.1979i   |       0.156 +    0.1979i   |    -0.03939 +   0.07038i   |    -0.03939 +  -0.07038i
+
+      ___Lateral modes___
+
+      Eigenvalue:     -14.48 +         0i   |     -0.7496 +    -1.987i   |     -0.7496 +     1.987i   |      0.5831 +         0i
+                    _____________________________________________________________________________________________________
+      Eigenvector:         1 +         0i   |           1 +         0i   |           1 +         0i   |           1 +         0i
+                       31.47 +         0i   |    -0.02647 +    0.1378i   |    -0.02647 +   -0.1378i   |      0.2103 +        -0i
+                     -0.4754 +         0i   |    -0.01603 +    0.3093i   |    -0.01603 +   -0.3093i   |      0.5019 +        -0i
+                      -2.173 +         0i   |    -0.05632 +  -0.03458i   |    -0.05632 +   0.03458i   |      0.3607 +        -0i
+
+          Done operating point
+
+
+Done plane task.
+
+Panel analysis completed successfully
+
+_____Plane analyses completed_____
+
+
+
+-----Starting boat analyses-----
+
+No xml Boat files to load
+
+Making the analysis pairs (boat, analysis)
+
+Made 0 valid analysis pairs (boat, polar) to run
+
+_____ Boat analyses completed_____
+
+

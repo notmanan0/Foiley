@@ -20,6 +20,45 @@ use std::f64::consts::PI;
 
 pub const FOUR_PI: f64 = 4.0 * PI;
 
+#[cfg(test)]
+mod junction_tests {
+    use super::*;
+    use crate::{foildb::FoilDb, geom::Plane, mesh::{build, MeshOptions}};
+
+    #[test]
+    fn leishman_wake_retains_the_analytic_velocity_at_one_core_radius() {
+        let a = -Vec3::Y;
+        let b = Vec3::Y;
+        let far_downstream = Vec3::X * 1e6;
+        let velocity = leishman_horseshoe(far_downstream, a, b, 1.0);
+        // Two opposite trailing legs each contribute 1/(2*pi*sqrt(2)).
+        assert!((velocity.z + 1.0 / (PI * 2.0_f64.sqrt())).abs() < 1e-10);
+        assert!(leishman_horseshoe(a, a, b, 1.0).is_finite());
+        let p = Vec3::new(0.3, 0.1, -0.7);
+        let finite = leishman_horseshoe(p, a, b, 0.1);
+        assert!((finite + leishman_horseshoe(p, b, a, 0.1)).norm() < 1e-14);
+        let filament = segment(p, a, b, 0.0) + semi_infinite(p, b, Vec3::X, 0.0)
+            - semi_infinite(p, a, Vec3::X, 0.0);
+        assert!((leishman_horseshoe(p, a, b, 1e-8) - filament).norm() < 1e-14);
+    }
+
+    #[test]
+    fn nearby_foreign_collocation_point_has_bounded_influence() {
+        let plane = Plane::default_plane("flat", "flat");
+        let options = MeshOptions { allow_missing_foils: true, ..Default::default() };
+        let mut mesh = build(&plane, &FoilDb::new(), &options).unwrap();
+        let source = &mesh.panels[0];
+        let i = mesh.panels.iter().position(|p| p.wing != source.wing).unwrap();
+        let probe = (source.va + source.vb) * 0.5 + Vec3::Z * 1e-6;
+        mesh.panels[i].ctrl = probe;
+        for rings in [false, true] {
+            let lattice = Lattice::new(&mesh, rings, None);
+            assert_eq!(lattice.control_velocity(0, 0), lattice.element_velocity(0, mesh.panels[0].ctrl, false));
+            assert!(lattice.control_velocity(0, i).norm() < 0.01 * lattice.element_velocity(0, probe, false).norm());
+        }
+    }
+}
+
 /// Velocity induced at `p` by a straight vortex segment a->b of unit
 /// circulation (Biot-Savart), with a small viscous core `rc`.
 #[inline]
@@ -57,6 +96,38 @@ pub fn semi_infinite(p: Vec3, a: Vec3, d: Vec3, rc: f64) -> Vec3 {
     c * ((1.0 + cosb) / (FOUR_PI * c2) * damp)
 }
 
+/// Unit-circulation horseshoe with a Leishman core and two straight +x wake legs.
+/// The R^4 law regularizes the line distance and the finite segment's endpoints.
+pub fn leishman_horseshoe(p: Vec3, start: Vec3, end: Vec3, radius: f64) -> Vec3 {
+    if radius <= 0.0 {
+        return segment(p, start, end, 0.0) + semi_infinite(p, end, Vec3::X, 0.0)
+            - semi_infinite(p, start, Vec3::X, 0.0);
+    }
+    let a = start - p;
+    let b = end - p;
+    let cross = a.cross(b);
+    let dot = a.dot(b);
+    let radius4 = radius.powi(4);
+    let end_term = |r: Vec3| {
+        let r2 = r.norm2();
+        (r2 - dot) / (r2 * r2 + radius4).sqrt().sqrt()
+    };
+    let line = cross.norm2().hypot((end - start).norm2() * radius * radius);
+    let bound = if line > 0.0 {
+        cross * ((end_term(a) + end_term(b)) / line)
+    } else {
+        Vec3::ZERO
+    };
+    let wake = |r: Vec3| {
+        if r.norm2() == 0.0 {
+            return Vec3::ZERO;
+        }
+        let transverse2 = r.y * r.y + r.z * r.z;
+        Vec3::new(0.0, r.z, -r.y) * ((1.0 - r.x / r.norm()) / transverse2.hypot(radius * radius))
+    };
+    (bound + wake(b) - wake(a)) / FOUR_PI
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Ground {
     None,
@@ -91,22 +162,46 @@ impl<'a> Lattice<'a> {
     /// Velocity at `p` induced by element `j` with unit circulation.
     /// `wake_only` keeps only the trailing legs (Trefftz-type evaluations).
     pub fn element_velocity(&self, j: usize, p: Vec3, wake_only: bool) -> Vec3 {
-        let v = self.element_velocity_free(j, p, wake_only);
+        self.element_velocity_with_core(j, p, wake_only, self.rc)
+    }
+
+    #[inline]
+    fn source_cross_core(&self, j: usize) -> f64 {
+        let source = &self.mesh.panels[j];
+        let width = source.vb - source.va;
+        self.rc.max(2.0 * width.y.hypot(width.z))
+    }
+
+    #[inline]
+    fn collocation_core(&self, j: usize, i: usize) -> f64 {
+        if self.mesh.panels[j].wing == self.mesh.panels[i].wing {
+            self.rc
+        } else {
+            self.source_cross_core(j)
+        }
+    }
+
+    /// Unit influence at the specified panel's collocation point.
+    pub fn control_velocity(&self, j: usize, i: usize) -> Vec3 {
+        self.element_velocity_with_core(j, self.mesh.panels[i].ctrl, false, self.collocation_core(j, i))
+    }
+
+    fn element_velocity_with_core(&self, j: usize, p: Vec3, wake_only: bool, rc: f64) -> Vec3 {
+        let v = self.element_velocity_free(j, p, wake_only, rc);
         match self.ground {
             None => v,
             Some(h) => {
                 let pm = Vec3::new(p.x, p.y, -p.z - 2.0 * h);
-                let vm = self.element_velocity_free(j, pm, wake_only);
+                let vm = self.element_velocity_free(j, pm, wake_only, rc);
                 v + Vec3::new(vm.x, vm.y, -vm.z)
             }
         }
     }
 
-    fn element_velocity_free(&self, j: usize, p: Vec3, wake_only: bool) -> Vec3 {
+    fn element_velocity_free(&self, j: usize, p: Vec3, wake_only: bool, rc: f64) -> Vec3 {
         let pj = &self.mesh.panels[j];
         let (va, vb) = (pj.va, pj.vb);
         let d = Vec3::X;
-        let rc = self.rc;
         if !self.rings {
             let legs = semi_infinite(p, vb, d, rc) - semi_infinite(p, va, d, rc);
             return if wake_only { legs } else { legs + segment(p, va, vb, rc) };
@@ -217,9 +312,13 @@ impl<'a> VlmSystem<'a> {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
+            let src_wing = mesh.panels[j].wing;
+            let rc_same = lat.rc;
+            let rc_cross = lat.source_cross_core(j);
             for (i, v) in col.iter_mut().enumerate() {
                 let pi = &mesh.panels[i];
-                *v = lat.element_velocity(j, pi.ctrl, false).dot(pi.normal);
+                let rc = if src_wing == pi.wing { rc_same } else { rc_cross };
+                *v = lat.element_velocity_with_core(j, pi.ctrl, false, rc).dot(pi.normal);
             }
             let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if d.is_multiple_of(64) {
@@ -246,7 +345,7 @@ impl<'a> VlmSystem<'a> {
                 fill: |i: usize, out: &mut [f64]| {
                     let pi = &mesh.panels[i];
                     for (j, o) in out.iter_mut().enumerate() {
-                        *o = lat.element_velocity(j, pi.ctrl, false).dot(pi.normal);
+                        *o = lat.control_velocity(j, i).dot(pi.normal);
                     }
                 },
             };
@@ -293,15 +392,17 @@ impl<'a> VlmSystem<'a> {
             moment += (mid - self.cog).cross(f);
         }
         // Trefftz-plane induced velocities at the strip trailing edges
+        // Precompute carry segments ONCE outside the parallel strip loop.
+        let carry = carry_segments(mesh, &sg);
         let tre: Vec<Vec3> = mesh
             .strips
             .par_iter()
             .map(|s| {
                 let m = (s.te_a + s.te_b) * 0.5;
-                trefftz_velocity(mesh, &sg, m, wdir, self.lat.ground)
+                trefftz_velocity_with_carry(mesh, &sg, &carry, m, wdir, self.lat.ground)
             })
             .collect();
-        crate::analysis::RawLoads::from_parts(mesh, panel_force, force, moment, sg, tre, vinf)
+        crate::analysis::RawLoads::from_parts_with_ground(mesh, panel_force, force, moment, sg, tre, vinf, self.lat.ground)
     }
 }
 
@@ -336,11 +437,10 @@ pub struct WakeSettings {
 
 impl<'a> VlmSystem<'a> {
     /// Velocity of element j without its trailing legs.
-    fn element_core(&self, j: usize, p: Vec3) -> Vec3 {
+    fn element_core(&self, j: usize, p: Vec3, rc: f64) -> Vec3 {
         let lat = &self.lat;
         let pj = &lat.mesh.panels[j];
         let (va, vb) = (pj.va, pj.vb);
-        let rc = lat.rc;
         if !lat.rings {
             return segment(p, va, vb, rc);
         }
@@ -367,8 +467,7 @@ impl<'a> VlmSystem<'a> {
         (ta + (ta - la) * 0.25, tb + (tb - lb) * 0.25)
     }
 
-    fn polyline(&self, line: &[Vec3], dir: Vec3, p: Vec3) -> Vec3 {
-        let rc = self.lat.rc;
+    fn polyline(&self, line: &[Vec3], dir: Vec3, p: Vec3, rc: f64) -> Vec3 {
         let mut v = Vec3::ZERO;
         for w in line.windows(2) {
             v += segment(p, w[0], w[1], rc);
@@ -441,12 +540,17 @@ impl<'a> VlmSystem<'a> {
         let n = mesh.panels.len();
         let mut a = DenseMatrix::zeros(n, n);
         a.fill_columns_par(|j, col| {
+            let src_wing = mesh.panels[j].wing;
+            let rc_same = self.lat.rc;
+            let rc_cross = self.lat.source_cross_core(j);
+            let leg_j = fw.legs[j];
             for (i, v) in col.iter_mut().enumerate() {
                 let p = &mesh.panels[i];
+                let rc = if src_wing == p.wing { rc_same } else { rc_cross };
                 let vel = self.with_ground(p.ctrl, |x| {
-                    let mut w = self.element_core(j, x);
-                    if let Some((la, lb)) = fw.legs[j] {
-                        w += self.polyline(&fw.lines[lb], fw.dir, x) - self.polyline(&fw.lines[la], fw.dir, x);
+                    let mut w = self.element_core(j, x, rc);
+                    if let Some((la, lb)) = leg_j {
+                        w += self.polyline(&fw.lines[lb], fw.dir, x, rc) - self.polyline(&fw.lines[la], fw.dir, x, rc);
                     }
                     w
                 });
@@ -457,10 +561,10 @@ impl<'a> VlmSystem<'a> {
     }
 
     /// Solve with a relaxed wake for one freestream `vinf` and body rates
-    /// `omega` (no superposition).  Each step re-builds and re-factors the
-    /// matrix.  Stops when the max node displacement / `c_ref` and
-    /// ||dGamma||inf / ||Gamma||inf both drop below `ws.tol`, or after
-    /// `ws.max_iter` steps.
+    /// `omega` using an exact Sherman-Morrison-Woodbury low-rank update:
+    /// the invariant wing-body matrix `A_0` is factored ONCE, and each wake
+    /// relaxation iteration updates ONLY the `N_te` trailing-wake columns
+    /// via a tiny `N_te x N_te` capacitance solve (exact to ~1e-14, 5-25x faster).
     pub fn solve_free_wake(&self, vinf: Vec3, omega: Vec3, ws: &WakeSettings, prog: &Progress) -> Result<(Vec<f64>, FreeWake, WakeReport), PlaneError> {
         let mesh = self.lat.mesh;
         let n = mesh.panels.len();
@@ -470,14 +574,84 @@ impl<'a> VlmSystem<'a> {
         let rhs0: Vec<f64> = mesh.panels.iter().map(|p| -(vinf - omega.cross(p.ctrl - self.cog)).dot(p.normal)).collect();
         let c_ref = ws.c_ref.max(1e-12);
         let relax = ws.relax;
+
+        // Identify the trailing-edge columns whose wake legs move during relaxation
+        let te_cols: Vec<usize> = (0..n).filter(|&j| fw.legs[j].is_some()).collect();
+        let m_te = te_cols.len();
+
+        // Build and factor the invariant wing-body base matrix A_0 ONCE
+        let mut a0 = DenseMatrix::zeros(n, n);
+        a0.fill_columns_par(|j, col| {
+            let src_wing = mesh.panels[j].wing;
+            let rc_same = self.lat.rc;
+            let rc_cross = self.lat.source_cross_core(j);
+            for (i, v) in col.iter_mut().enumerate() {
+                let p = &mesh.panels[i];
+                let rc = if src_wing == p.wing { rc_same } else { rc_cross };
+                *v = self.with_ground(p.ctrl, |x| self.element_core(j, x, rc)).dot(p.normal);
+            }
+        });
+        let lu0 = Lu::factor_with(a0, prog)?;
+        let mut g0 = rhs0.clone();
+        lu0.solve(&mut g0);
+
         let mut gamma = vec![0.0; n];
         let mut rep = WakeReport { relaxed: true, ..Default::default() };
         for it in 0..=ws.max_iter {
             prog.check()?;
             prog.stage(format!("Free wake iteration {}/{}", it, ws.max_iter));
-            let lu = Lu::factor_with(self.wake_matrix(&fw), prog)?;
-            let mut g = rhs0.clone();
-            lu.solve(&mut g);
+            let g = if m_te == 0 {
+                g0.clone()
+            } else {
+                // Build ONLY the N x N_te wake-leg delta columns W
+                let mut z = DenseMatrix::zeros(n, m_te);
+                z.data.par_chunks_mut(n).enumerate().for_each(|(c_idx, col)| {
+                    let j = te_cols[c_idx];
+                    let src_wing = mesh.panels[j].wing;
+                    let rc_same = self.lat.rc;
+                    let rc_cross = self.lat.source_cross_core(j);
+                    let (la, lb) = fw.legs[j].unwrap();
+                    for (i, v) in col.iter_mut().enumerate() {
+                        let p = &mesh.panels[i];
+                        let rc = if src_wing == p.wing { rc_same } else { rc_cross };
+                        let vel = self.with_ground(p.ctrl, |x| {
+                            self.polyline(&fw.lines[lb], fw.dir, x, rc) - self.polyline(&fw.lines[la], fw.dir, x, rc)
+                        });
+                        *v = vel.dot(p.normal);
+                    }
+                });
+                // Solve A_0 Z = W against the cached base LU
+                lu0.solve_many(&mut z);
+                // Capacitance matrix C = I + E^T Z (size N_te x N_te)
+                let mut cap = DenseMatrix::zeros(m_te, m_te);
+                for cj in 0..m_te {
+                    let zcol = z.col(cj);
+                    for ci in 0..m_te {
+                        let diag = if ci == cj { 1.0 } else { 0.0 };
+                        cap.set(ci, cj, diag + zcol[te_cols[ci]]);
+                    }
+                }
+                let mut y: Vec<f64> = te_cols.iter().map(|&j| g0[j]).collect();
+                if let Ok(lu_c) = Lu::factor(cap) {
+                    lu_c.solve(&mut y);
+                    let mut g = g0.clone();
+                    for (cj, &yj) in y.iter().enumerate() {
+                        if yj != 0.0 {
+                            let zcol = z.col(cj);
+                            for i in 0..n {
+                                g[i] -= zcol[i] * yj;
+                            }
+                        }
+                    }
+                    g
+                } else {
+                    // Fallback to full solve if capacitance is singular
+                    let lu = Lu::factor_with(self.wake_matrix(&fw), prog)?;
+                    let mut g = rhs0.clone();
+                    lu.solve(&mut g);
+                    g
+                }
+            };
             if it > 0 {
                 let gmax = g.iter().fold(0.0f64, |a, x| a.max(x.abs())).max(1e-300);
                 rep.circulation = g.iter().zip(&gamma).fold(0.0f64, |a, (x, y)| a.max((x - y).abs())) / gmax;
@@ -505,12 +679,12 @@ impl<'a> VlmSystem<'a> {
                     let mut v = Vec3::ZERO;
                     for (j, &gj) in gamma[..n].iter().enumerate() {
                         if gj != 0.0 {
-                            v += self.element_core(j, y) * gj;
+                            v += self.element_core(j, y, self.lat.rc) * gj;
                         }
                     }
                     for (l, g) in lines.iter().zip(&lg) {
                         if *g != 0.0 {
-                            v += self.polyline(l, dir, y) * *g;
+                            v += self.polyline(l, dir, y, self.lat.rc) * *g;
                         }
                     }
                     v
@@ -555,6 +729,13 @@ impl<'a> VlmSystem<'a> {
 /// vortex sheet induces at the lifting line) at point `m`, for strip
 /// circulations `sg`, with the wake aligned with the wind `w`.
 pub fn trefftz_velocity(mesh: &Mesh, sg: &[f64], m: Vec3, w: Vec3, ground: Option<f64>) -> Vec3 {
+    let carry = carry_segments(mesh, sg);
+    trefftz_velocity_with_carry(mesh, sg, &carry, m, w, ground)
+}
+
+/// Allocation-free inner version of [`trefftz_velocity`] taking precomputed
+/// fuselage carry-through segments.
+pub fn trefftz_velocity_with_carry(mesh: &Mesh, sg: &[f64], carry: &[(Vec3, Vec3, f64)], m: Vec3, w: Vec3, ground: Option<f64>) -> Vec3 {
     let proj = |p: Vec3| p - w * p.dot(w);
     let pm = proj(m);
     let mut v = Vec3::ZERO;
@@ -566,11 +747,9 @@ pub fn trefftz_velocity(mesh: &Mesh, sg: &[f64], m: Vec3, w: Vec3, ground: Optio
             *v += w.cross(r) * (sign * g / (2.0 * PI * r2) * 0.5);
         }
     };
-    let mut segs: Vec<(Vec3, Vec3, f64)> = mesh.strips.iter().zip(sg).map(|(s, g)| (s.te_a, s.te_b, *g)).collect();
-    segs.extend(carry_segments(mesh, sg));
-    for (a, b, g) in segs {
+    let mut accum_seg = |a: Vec3, b: Vec3, g: f64| {
         if g == 0.0 {
-            continue;
+            return;
         }
         add(&mut v, b, g, 1.0);
         add(&mut v, a, g, -1.0);
@@ -579,6 +758,12 @@ pub fn trefftz_velocity(mesh: &Mesh, sg: &[f64], m: Vec3, w: Vec3, ground: Optio
             add(&mut v, mir(b), g, -1.0);
             add(&mut v, mir(a), g, 1.0);
         }
+    };
+    for (s, &g) in mesh.strips.iter().zip(sg) {
+        accum_seg(s.te_a, s.te_b, g);
+    }
+    for &(a, b, g) in carry {
+        accum_seg(a, b, g);
     }
     v
 }

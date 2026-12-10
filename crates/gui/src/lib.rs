@@ -171,6 +171,8 @@ pub struct App {
     pub view3d_prefs: view3d::ViewPrefs,
     /// App-owned OpenGL 3D renderer (explicitly destroyed in `on_exit`).
     pub view3d_gl: Arc<Mutex<view3d::GlRenderer>>,
+    /// Cached window title so `ViewportCommand::Title` is only sent on change.
+    last_title: String,
 }
 
 impl App {
@@ -275,6 +277,7 @@ impl App {
             headless: false,
             view3d_prefs: view3d::ViewPrefs::default(),
             view3d_gl: Arc::new(Mutex::new(view3d::GlRenderer::default())),
+            last_title: String::new(),
         }
     }
 
@@ -949,7 +952,10 @@ impl eframe::App for App {
         }
         if !self.headless {
             let title = format!("Foiley Studio - {}{}", self.path.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| self.project.name.clone()), if self.dirty { " *" } else { "" });
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            if title != self.last_title {
+                self.last_title = title.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+            }
         }
 
         egui::TopBottomPanel::top("menu").show(ctx, |ui| {

@@ -255,7 +255,8 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
         }
     };
     // bodies that trim wing roots (thick analysis meshes) and bodies that are meshed
-    let trim_bodies: Vec<(&Fuse, (Vec3, Vec3))> = if opt.thick && opt.include_fuse { plane.fuses.iter().map(|f| (f, body_bbox(f))).collect() } else { vec![] };
+    let trim_bodies: Vec<(crate::geom::FuseSectionCache, (Vec3, Vec3))> =
+        if opt.thick && opt.include_fuse { plane.fuses.iter().map(|f| (f.section_cache(), body_bbox(f))).collect() } else { vec![] };
     let mesh_bodies: &[Fuse] = if opt.include_fuse && (opt.thick || opt.fuse_in_thin) { &plane.fuses } else { &[] };
 
     for (iw, wing0) in plane.wings.iter().enumerate() {
@@ -317,18 +318,18 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                     // bounding-box prefilter, then the section test on the root nodes
                     trim_bodies
                         .iter()
-                        .find(|(f, bb)| {
+                        .find(|(cache, bb)| {
                             xi.iter().any(|&x| {
                                 let p = point(0.0, x, 0);
-                                in_box(p, *bb) && inside_body(f, p)
+                                in_box(p, *bb) && inside_body_cached(cache, p)
                             })
                         })
-                        .map(|(f, _)| *f)
+                        .map(|(cache, _)| cache)
                 } else {
                     None
                 };
-                if let Some(f) = root_body {
-                    let inside = |p: Vec3| inside_body(f, p);
+                if let Some(cache) = root_body {
+                    let inside = |p: Vec3| inside_body_cached(cache, p);
                     for (l, &x) in xi.iter().enumerate() {
                         if !inside(point(0.0, x, 0)) {
                             continue;
@@ -551,16 +552,24 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         let c: Vec3 = (gr[i].iter().chain(gl[i].iter()).fold(Vec3::ZERO, |a, p| a + *p) + gr[i + 1].iter().chain(gl[i + 1].iter()).fold(Vec3::ZERO, |a, p| a + *p)) / (2.0 * (gr[i].len() + gl[i].len()) as f64);
                         for k in 0..g[i].len() - 1 {
                             let (p00, p01, p10, p11) = (g[i][k], g[i][k + 1], g[i + 1][k], g[i + 1][k + 1]);
-                            let mut p = Panel::new([p00, p10, p11, p01], PanelKind::Fuse, usize::MAX, None);
+                            let mut p = if (p00 - p01).norm() < 1e-12 {
+                                Panel::tri(p00, p10, p11, PanelKind::Fuse, usize::MAX, None)
+                            } else if (p10 - p11).norm() < 1e-12 {
+                                Panel::tri(p00, p10, p01, PanelKind::Fuse, usize::MAX, None)
+                            } else {
+                                Panel::new([p00, p10, p11, p01], PanelKind::Fuse, usize::MAX, None)
+                            };
                             if p.area < 1e-14 {
-                                // collapsed nose/tail: keep as a triangle if possible
-                                let t = if (p10 - p11).norm() < 1e-12 { Panel::tri(p00, p10, p01, PanelKind::Fuse, usize::MAX, None) } else { Panel::tri(p00, p11, p01, PanelKind::Fuse, usize::MAX, None) };
-                                if t.area < 1e-14 {
-                                    continue;
-                                }
-                                p = t;
+                                continue;
                             }
-                            if p.normal.dot(p.centre - c) < 0.0 {
+                            // A blunt cap lies in the section-centre plane.
+                            // Orient it away from the interior of the body.
+                            let outward = if (p00.x-p10.x).abs() < 1e-12 && p.normal.x.abs() > 0.999999 {
+                                Vec3::X * (p.centre.x - 0.5 * (g[0][0].x + g.last().unwrap()[0].x))
+                            } else {
+                                p.centre - c
+                            };
+                            if p.normal.dot(outward) < 0.0 {
                                 let [a, b, cc, d] = p.nodes;
                                 p = if p.is_tri() { Panel::tri(a, cc, b, PanelKind::Fuse, usize::MAX, None) } else { Panel::new([d, cc, b, a], PanelKind::Fuse, usize::MAX, None) };
                             }
@@ -694,9 +703,9 @@ fn triangulate(mesh: &mut Mesh) {
     mesh.n_wing_panels = mesh.panels.iter().filter(|p| p.kind != PanelKind::Fuse).count();
 }
 
-/// Is `p` inside the cross section of body `f` at the plane x of `p`?
-fn inside_body(f: &Fuse, p: Vec3) -> bool {
-    match f.section_at(p.x) {
+/// Is `p` inside the cross section of a cached body at the plane x of `p`?
+fn inside_body_cached(cache: &crate::geom::FuseSectionCache, p: Vec3) -> bool {
+    match cache.section_at(p.x) {
         Some((hw, hh, zc)) if hw > 0.0 && hh > 0.0 => (p.y / hw).powi(2) + ((p.z - zc) / hh).powi(2) < 1.0,
         _ => false,
     }

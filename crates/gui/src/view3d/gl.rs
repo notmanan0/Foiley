@@ -263,15 +263,13 @@ impl GlRenderer {
             // Upload cached mesh/edge buffers only when invalidated.
             if let Some(ref data) = frame.tri_upload {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(progs.mesh_vbo));
-                let bytes = pack_f32(data);
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), glow::STATIC_DRAW);
                 progs.mesh_key = Some(frame.mesh_buf_key);
                 progs.mesh_vertex_count = frame.tri_vertex_count;
             }
             if let Some(ref data) = frame.edge_upload {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(progs.edge_vbo));
-                let bytes = pack_f32(data);
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), glow::STATIC_DRAW);
                 progs.edge_key = Some(frame.edge_mesh_key);
                 progs.edge_vertex_count = frame.edge_vertex_count;
             }
@@ -400,8 +398,7 @@ unsafe fn draw_colored_lines(
     gl.uniform_matrix_4_f32_slice(progs.line_u_mvp.as_ref(), false, view_proj);
     gl.bind_vertex_array(Some(progs.line_vao));
     gl.bind_buffer(glow::ARRAY_BUFFER, Some(progs.line_vbo));
-    let bytes = pack_f32(data);
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), glow::STREAM_DRAW);
     gl.draw_arrays(glow::LINES, 0, vert_count);
 }
 
@@ -675,12 +672,10 @@ unsafe fn compile_shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glo
     Ok(sh)
 }
 
-fn pack_f32(data: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(std::mem::size_of_val(data));
-    for &v in data {
-        out.extend_from_slice(&v.to_ne_bytes());
-    }
-    out
+#[inline]
+fn f32_as_bytes(data: &[f32]) -> &[u8] {
+    // SAFETY: `f32` has no padding bytes and any bit pattern is valid as `u8`.
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) }
 }
 
 #[cfg(test)]

@@ -115,6 +115,39 @@ fn dist_name(s: Spacing) -> &'static str {
     }
 }
 
+/// Extract the starboard arc of a full symmetric flat-panel station. Insert
+/// the centreline intersections when a facet spans the symmetry plane.
+fn flat_half_section(points: &[Vec3]) -> Result<Vec<Vec3>, PlaneError> {
+    // The internal framed-body representation mirrors one side. Refuse to
+    // silently discard asymmetric geometry.
+    let tolerance = 1e-9 * points.iter().map(|p| p.y.abs()).fold(0.0, f64::max);
+    for p in points {
+        if !points.iter().any(|q| (p.y + q.y).abs() <= tolerance && (p.z - q.z).abs() <= tolerance) {
+            return Err(PlaneError::Geometry("asymmetric full fuselage section needs a triangulated body".into()));
+        }
+    }
+    let start = points.iter().position(|p| p.y < 0.0).unwrap();
+    let mut arc = Vec::new();
+    for i in 0..points.len() {
+        let a = points[(start + i) % points.len()];
+        let b = points[(start + i + 1) % points.len()];
+        if a.y >= 0.0 {
+            arc.push(a);
+        }
+        if (a.y < 0.0 && b.y > 0.0) || (a.y > 0.0 && b.y < 0.0) {
+            arc.push(Vec3::new(a.x, 0.0, a.lerp(b, -a.y / (b.y - a.y)).z));
+        }
+    }
+    arc.dedup();
+    if arc.len() < 2 || arc[0].y != 0.0 || arc.last().unwrap().y != 0.0 {
+        return Err(PlaneError::Geometry("invalid full fuselage section at symmetry plane".into()));
+    }
+    if arc[0].z < arc.last().unwrap().z {
+        arc.reverse();
+    }
+    Ok(arc)
+}
+
 fn point_masses(n: &Node, lf: f64, mf: f64) -> Vec<PointMass> {
     n.all("point_mass")
         .map(|p| PointMass { tag: p.txt("tag").unwrap_or("").to_string(), mass: p.f("mass").unwrap_or(0.0) * mf, position: p.v3("coordinates").unwrap_or_default() * lf })
@@ -214,6 +247,8 @@ pub fn read_plane(text: &str) -> Result<Plane, PlaneError> {
     for b in p.all("body") {
         let frames_parent = b.child("nurbs").unwrap_or(b);
         let body_pos = b.v3("position").unwrap_or_default() * lf;
+        let flat = b.txt("type").map(|t| t.to_uppercase().contains("FLAT")).unwrap_or(false);
+        let mut full_section_points = None;
         let mut nframes: Vec<NurbsFrame> = Vec::new();
         for f in frames_parent.all("frame") {
             let pos = f.v3("position").unwrap_or_default() * lf;
@@ -229,11 +264,30 @@ pub fn read_plane(text: &str) -> Result<Plane, PlaneError> {
             }
             // points carry their own x in flow5; xflr5 points may omit it: use the frame x
             let fx = if pts.iter().all(|p| p.x == 0.0) { pos.x } else { pts[0].x };
+            let pts = if flat && pts.iter().any(|p| p.y > 0.0) && pts.iter().any(|p| p.y < 0.0) {
+                let arc = flat_half_section(&pts)?;
+                if full_section_points.is_some_and(|count| count != arc.len()) {
+                    return Err(PlaneError::Geometry("full fuselage sections have different facet counts".into()));
+                }
+                full_section_points = Some(arc.len());
+                arc
+            } else {
+                pts
+            };
             let pts = pts.into_iter().map(|p| Vec3::new(fx, p.y.abs(), p.z)).collect();
             nframes.push(NurbsFrame { x: fx, points: pts });
         }
         nframes.sort_by(|a, b| a.x.total_cmp(&b.x));
         if nframes.len() >= 2 {
+            if let Some(count) = full_section_points {
+                for frame in &mut nframes {
+                    if frame.points.iter().all(|p| *p == frame.points[0]) {
+                        frame.points.resize(count, frame.points[0]);
+                    } else if frame.points.len() != count {
+                        return Err(PlaneError::Geometry("incompatible full and half fuselage sections".into()));
+                    }
+                }
+            }
             // equal point counts are required for the tensor-product surface
             let np = nframes.iter().map(|f| f.points.len()).min().unwrap_or(0);
             for f in &mut nframes {
@@ -248,7 +302,6 @@ pub fn read_plane(text: &str) -> Result<Plane, PlaneError> {
                     FuseFrame { x: f.x, z: 0.5 * (zmax + zmin), half_width: hw, half_height: 0.5 * (zmax - zmin) }
                 })
                 .collect();
-            let flat = b.txt("type").map(|t| t.to_uppercase().contains("FLAT")).unwrap_or(false);
             let du = b.f("x_degree").or(frames_parent.f("u_degree")).unwrap_or(3.0) as usize;
             let dv = b.f("hoop_degree").or(frames_parent.f("v_degree")).unwrap_or(3.0) as usize;
             let nurbs = NurbsBody { frames: nframes, degree_u: if flat { 1 } else { du }, degree_v: if flat { 1 } else { dv } };
@@ -325,6 +378,30 @@ pub fn write_plane(p: &Plane) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_flat_panel_box_preserves_sections_volume_and_surface_area() {
+        let plane = Plane::default_plane("NACA 0012", "NACA 0012");
+        let mut body = String::from("<body><Type>FLATPANELS</Type>");
+        for (x, scale) in [(0, 0), (0, 1), (3, 1), (3, 0)] {
+            body.push_str("<frame>");
+            for (y, z) in [(0, 0), (1, 0), (1, 2), (-1, 2), (-1, 0)] {
+                body.push_str(&format!("<point>{x},{},{}</point>", y * scale, z * scale));
+            }
+            body.push_str("</frame>");
+        }
+        body.push_str("</body></Plane>");
+        let xml = write_plane(&plane).replace("</Plane>", &body);
+        let decoded = read_plane(&xml).unwrap();
+        let fuse = &decoded.fuses[0];
+        for (nx, nh) in [(5, 5), (19, 11), (38, 22)] {
+            let tris = fuse.world_triangles(nx, nh);
+            let area: f64 = tris.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).norm() * 0.5).sum();
+            let volume: f64 = tris.iter().map(|[a, b, c]| a.dot(b.cross(*c)) / 6.0).sum();
+            assert!((area - 32.0).abs() < 1e-8, "{area}");
+            assert!((volume - 12.0).abs() < 1e-8, "{volume}");
+        }
+    }
     #[test]
     fn roundtrip() {
         let p = Plane::default_plane("NACA 2412", "NACA 0009");
