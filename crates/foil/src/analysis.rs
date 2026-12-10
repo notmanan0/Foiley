@@ -325,15 +325,46 @@ fn extract_detail(xf: &XFoil, p: FoilPoint) -> PointDetail {
     d
 }
 
-/// Configure a fresh engine for these settings.
-fn setup_engine(foil: &Foil, st: &AnalysisSettings, re: f64) -> Result<XFoil, FoilError> {
-    let mut xf = foil.engine_nodes(&st.paneling)?;
+/// Immutable pre-paneled, pre-factored geometry (`pangen` + `ggcalc` +
+/// invariant surface `ladij` block) that can be shared read-only across all
+/// Reynolds numbers, polar branches, and recovery attempts of one foil.
+///
+/// Building this once per foil cuts 50+ redundant O(N^3) panel LU builds and
+/// surface back-substitutions down to 1 while staying bit-identical (Gate A).
+#[derive(Clone)]
+pub struct PreparedFoil {
+    base: XFoil,
+    pub nodes: usize,
+    pub node_hash: u64,
+    pub geom_hash: foiley_core::hash::Hash32,
+}
+
+impl PreparedFoil {
+    pub fn new(foil: &Foil, paneling: &NodeInput, wake_length: f64) -> Result<Self, FoilError> {
+        let mut xf = foil.engine_nodes(paneling)?;
+        let nodes = xf.n;
+        let node_hash = node_hash(&xf.x[1..=xf.n], &xf.y[1..=xf.n]);
+        xf.set_wake_length(wake_length);
+        let _ = catch_unwind(AssertUnwindSafe(|| xf.prepare_inviscid_surface()));
+        Ok(PreparedFoil { base: xf, nodes, node_hash, geom_hash: foil.geom_hash() })
+    }
+
+    pub fn configure(&self, st: &AnalysisSettings, re: f64) -> XFoil {
+        let mut xf = self.base.clone();
+        configure_engine_params(&mut xf, st, re);
+        xf
+    }
+}
+
+fn configure_engine_params(xf: &mut XFoil, st: &AnalysisSettings, re: f64) {
     xf.lvisc = st.viscous;
     xf.reinf1 = re;
     xf.minf1 = st.mach;
     xf.acrit = st.ncrit;
     xf.acrit_bot = st.bottom_ncrit();
-    xf.set_wake_length(st.wake_length);
+    if (xf.waklen - st.wake_length).abs() > 1e-12 {
+        xf.set_wake_length(st.wake_length);
+    }
     xf.bl.par.dlcon = st.wake_dissipation;
     xf.xstrip[1] = st.xtr_top;
     xf.xstrip[2] = st.xtr_bot;
@@ -354,12 +385,28 @@ fn setup_engine(foil: &Foil, st: &AnalysisSettings, re: f64) -> Result<XFoil, Fo
     xf.lvconv = false;
     xf.lblini = false;
     xf.lipan = false;
+    xf.lwake = false;
+    #[cfg(feature = "phase-timing")]
+    if st.polar_type == PolarType::FixedSpeed && std::env::var_os("FOILEY_REVIEW_WAKES").is_some() {
+        xf.review_wakes = Some(foiley::phase_timing::ReviewWakes::for_fixed_geometry(xf));
+    }
+}
+
+/// Configure a fresh engine for these settings.
+fn setup_engine(foil: &Foil, st: &AnalysisSettings, re: f64) -> Result<XFoil, FoilError> {
+    let mut xf = foil.engine_nodes(&st.paneling)?;
+    xf.set_wake_length(st.wake_length);
+    configure_engine_params(&mut xf, st, re);
     Ok(xf)
 }
 
 /// Solve one point with panic isolation; returns None on failure/NaN.
 fn try_solve(xf: &mut XFoil, lalfa: bool, spec: f64, iters: usize) -> Option<FoilPoint> {
     let r = catch_unwind(AssertUnwindSafe(|| solve_point(xf, lalfa, spec, iters)));
+    #[cfg(feature = "phase-timing")]
+    if r.is_ok() {
+        foiley::rawdump::point(xf);
+    }
     match r {
         Ok(sp) if sp.converged => {
             let q = sp.point;
@@ -407,7 +454,7 @@ fn eng(lalfa: bool, v: f64) -> f64 {
 
 /// Context shared by the points of one marching chunk.
 struct Marcher<'a> {
-    foil: &'a Foil,
+    prepared: &'a PreparedFoil,
     st: &'a AnalysisSettings,
     re: f64,
     lalfa: bool,
@@ -416,8 +463,9 @@ struct Marcher<'a> {
 }
 
 impl<'a> Marcher<'a> {
-    fn new(foil: &'a Foil, st: &'a AnalysisSettings, re: f64, lalfa: bool) -> Result<Self, FoilError> {
-        Ok(Marcher { foil, st, re, lalfa, xf: setup_engine(foil, st, re)?, last_ok: None })
+    fn new(prepared: &'a PreparedFoil, st: &'a AnalysisSettings, re: f64, lalfa: bool) -> Self {
+        let xf = prepared.configure(st, re);
+        Marcher { prepared, st, re, lalfa, xf, last_ok: None }
     }
 
     fn reset_bl(&mut self) {
@@ -427,9 +475,7 @@ impl<'a> Marcher<'a> {
     }
 
     fn rebuild(&mut self) {
-        if let Ok(x) = setup_engine(self.foil, self.st, self.re) {
-            self.xf = x;
-        }
+        self.xf = self.prepared.configure(self.st, self.re);
         self.last_ok = None;
     }
 
@@ -440,7 +486,7 @@ impl<'a> Marcher<'a> {
             self.last_ok = Some(v);
             return Some(p);
         }
-        if !self.st.viscous || !self.st.recover {
+        if !self.st.viscous || !self.st.recover || prog.is_cancelled() {
             self.rebuild();
             return None;
         }
@@ -454,7 +500,9 @@ impl<'a> Marcher<'a> {
             return Some(p);
         }
         // 2. march in sub-steps from the last converged point, or from
-        //    neighbouring points that converge from a cold start
+        //    neighbouring points that converge from a cold start.
+        //    Exact prefix checkpointing: solve `start` ONCE per starting point
+        //    and reuse that bit-identical checkpoint for both nsub=2 and nsub=4.
         let unit = if self.lalfa { 1.0 } else { 0.1 };
         let mut starts: Vec<f64> = Vec::new();
         if let Some(s) = self.last_ok {
@@ -467,33 +515,48 @@ impl<'a> Marcher<'a> {
         for k in [1.0, -1.0, 2.0, -2.0, 4.0] {
             starts.push(v - k * unit * dir);
         }
-        let mut tries = 0;
-        for (start, nsub) in starts.iter().flat_map(|s| [(*s, 2usize), (*s, 4)]) {
-            tries += 1;
-            if tries > 6 {
+        let mut tries = 0usize;
+        for &start in &starts {
+            if tries >= 6 || prog.is_cancelled() {
                 break;
             }
             self.rebuild();
-            let mut ok = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, start), it).is_some();
-            if !ok {
+            let start_ok = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, start), it).is_some();
+            if !start_ok {
+                tries += 2;
                 continue;
             }
-            for k in 1..nsub {
-                let vk = start + (v - start) * k as f64 / nsub as f64;
-                if try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, vk), it).is_none() {
-                    ok = false;
+            let start_ckpt = self.xf.clone();
+            for nsub in [2usize, 4usize] {
+                if tries >= 6 || prog.is_cancelled() {
                     break;
                 }
-            }
-            if !ok {
-                continue;
-            }
-            if let Some(mut p) = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, v), it) {
-                p.recovered = true;
-                p.recovery = crate::polar::Recovery::March { substeps: nsub as u32, attempts: tries as u32 };
-                prog.debug(format!("recovered {} by marching in {nsub} sub-steps from {}", self.fmt(v), self.fmt(start)));
-                self.last_ok = Some(v);
-                return Some(p);
+                tries += 1;
+                if nsub == 4 {
+                    self.xf = start_ckpt.clone();
+                }
+                let mut ok = true;
+                for k in 1..nsub {
+                    if prog.is_cancelled() {
+                        self.rebuild();
+                        return None;
+                    }
+                    let vk = start + (v - start) * k as f64 / nsub as f64;
+                    if try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, vk), it).is_none() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                if let Some(mut p) = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, v), it) {
+                    p.recovered = true;
+                    p.recovery = crate::polar::Recovery::March { substeps: nsub as u32, attempts: tries as u32 };
+                    prog.debug(format!("recovered {} by marching in {nsub} sub-steps from {}", self.fmt(v), self.fmt(start)));
+                    self.last_ok = Some(v);
+                    return Some(p);
+                }
             }
         }
         // 3. give up; leave a clean state for the next point
@@ -557,6 +620,13 @@ fn split_chunks(chunks: Vec<Vec<f64>>, pieces: usize) -> Vec<(Vec<f64>, bool)> {
 pub fn analyze(foil: &Foil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progress) -> Result<(FoilPolar, Vec<PointDetail>), FoilError> {
     foil.validate()?;
     st.validate().map_err(FoilError::Geometry)?;
+    let prepared = PreparedFoil::new(foil, &st.paneling, st.wake_length)?;
+    analyze_with_prepared(foil, &prepared, st, sweep, prog)
+}
+
+/// Like [`analyze`], reusing a pre-paneled and pre-factored [`PreparedFoil`].
+pub fn analyze_with_prepared(foil: &Foil, prepared: &PreparedFoil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progress) -> Result<(FoilPolar, Vec<PointDetail>), FoilError> {
+    st.validate().map_err(FoilError::Geometry)?;
     foiley::set_quiet(true);
     let mut polar = FoilPolar {
         name: st.polar_name(),
@@ -573,18 +643,12 @@ pub fn analyze(foil: &Foil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progres
         failed: vec![],
         flap_deg: 0.0,
         settings: Some(st.clone()),
-        foil_hash: Some(foil.geom_hash()),
-        manifest: Some(foiley_core::provenance::RunManifest::new(foiley_core::provenance::hash_json("foiley.settings2d.v1", st), foil.geom_hash())),
+        foil_hash: Some(prepared.geom_hash),
+        manifest: Some(foiley_core::provenance::RunManifest::new(foiley_core::provenance::hash_json("foiley.settings2d.v1", st), prepared.geom_hash)),
         legacy: false,
-        nodes: 0,
-        node_hash: 0,
+        nodes: prepared.nodes,
+        node_hash: prepared.node_hash,
     };
-    // the nodes every point is solved on (each chunk builds the same engine)
-    {
-        let xf = foil.engine_nodes(&st.paneling)?;
-        polar.nodes = xf.n;
-        polar.node_hash = node_hash(&xf.x[1..=xf.n], &xf.y[1..=xf.n]);
-    }
     let values = sweep.values();
     if values.is_empty() {
         return Ok((polar, vec![]));
@@ -603,7 +667,7 @@ pub fn analyze(foil: &Foil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progres
             // march Re from high (easy) to low
             let mut res: Vec<f64> = values.clone();
             res.sort_by(|a, b| b.total_cmp(a));
-            let mut m = Marcher::new(foil, st, res[0], true)?;
+            let mut m = Marcher::new(prepared, st, res[0], true);
             for re in res {
                 prog.check()?;
                 m.re = re;
@@ -636,7 +700,8 @@ pub fn analyze(foil: &Foil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progres
                     foiley::set_quiet(true);
                     prog.check()?;
                     let f = foil.with_flap(st.flap_hinge.0, st.flap_hinge.1, d)?;
-                    let mut m = Marcher::new(&f, st, st.re, true)?;
+                    let fp = PreparedFoil::new(&f, &st.paneling, st.wake_length)?;
+                    let mut m = Marcher::new(&fp, st, st.re, true);
                     let mut r = None;
                     // march alpha from 0 to the fixed alpha for robustness
                     let n = (st.alpha_fixed.abs() / 2.0).ceil() as usize;
@@ -684,7 +749,7 @@ pub fn analyze(foil: &Foil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progres
                 .par_iter()
                 .map(|(chunk, _anchored)| {
                     foiley::set_quiet(true);
-                    let mut m = Marcher::new(foil, st, st.re, lalfa)?;
+                    let mut m = Marcher::new(prepared, st, st.re, lalfa);
                     let mut out = Vec::with_capacity(chunk.len());
                     for &v in chunk {
                         prog.check()?;
@@ -746,7 +811,8 @@ pub fn analyze_point(foil: &Foil, st: &AnalysisSettings, alpha_or_cl: f64, is_al
     foil.validate()?;
     st.validate().map_err(FoilError::Geometry)?;
     foiley::set_quiet(true);
-    let mut m = Marcher::new(foil, st, st.re, is_alpha)?;
+    let prepared = PreparedFoil::new(foil, &st.paneling, st.wake_length)?;
+    let mut m = Marcher::new(&prepared, st, st.re, is_alpha);
     prog.stage(format!("{}: solving {}", foil.name, m.fmt(alpha_or_cl)));
     // warm up from zero for high angles
     if is_alpha && alpha_or_cl.abs() > 6.0 && st.viscous {
@@ -762,10 +828,38 @@ pub fn analyze_point(foil: &Foil, st: &AnalysisSettings, alpha_or_cl: f64, is_al
     Ok(r)
 }
 
+/// Solve a single operating point and return only the scalar [`FoilPoint`]
+/// (avoids allocating Cp/BL surface distribution vectors; used by the optimiser).
+pub fn analyze_point_summary(foil: &Foil, st: &AnalysisSettings, alpha_or_cl: f64, is_alpha: bool, prog: &Progress) -> Result<Option<FoilPoint>, FoilError> {
+    foil.validate()?;
+    st.validate().map_err(FoilError::Geometry)?;
+    foiley::set_quiet(true);
+    let prepared = PreparedFoil::new(foil, &st.paneling, st.wake_length)?;
+    let mut m = Marcher::new(&prepared, st, st.re, is_alpha);
+    if is_alpha && alpha_or_cl.abs() > 6.0 && st.viscous {
+        let n = (alpha_or_cl.abs() / 3.0).floor() as usize;
+        for k in 1..=n {
+            prog.check()?;
+            let _ = m.solve(alpha_or_cl * k as f64 / (n + 1) as f64, prog);
+        }
+    }
+    Ok(m.solve(alpha_or_cl, prog))
+}
+
 /// Solve several `(re, alpha_or_cl, is_alpha)` fixed-Reynolds operating points
 /// on one foil, reusing the paneled geometry and inviscid influence matrix
 /// across all points.
 pub fn analyze_points(foil: &Foil, st: &AnalysisSettings, specs: &[(f64, f64, bool)], prog: &Progress) -> Result<Vec<Option<FoilPoint>>, FoilError> {
+    analyze_points_impl(foil, st, specs, prog, false)
+}
+
+/// Like [`analyze_points`], stopping as soon as any operating point fails to
+/// converge (used by the optimiser to reject infeasible candidates early).
+pub fn analyze_points_early_exit(foil: &Foil, st: &AnalysisSettings, specs: &[(f64, f64, bool)], prog: &Progress) -> Result<Vec<Option<FoilPoint>>, FoilError> {
+    analyze_points_impl(foil, st, specs, prog, true)
+}
+
+fn analyze_points_impl(foil: &Foil, st: &AnalysisSettings, specs: &[(f64, f64, bool)], prog: &Progress, early_exit: bool) -> Result<Vec<Option<FoilPoint>>, FoilError> {
     foil.validate()?;
     if specs.is_empty() {
         return Ok(Vec::new());
@@ -780,11 +874,9 @@ pub fn analyze_points(foil: &Foil, st: &AnalysisSettings, specs: &[(f64, f64, bo
     }
     foiley::set_quiet(true);
     let mut base_xf = setup_engine(foil, &fixed, specs[0].0)?;
-    // Build the geometry-only inviscid panel matrix once for all operating points.
+    // Build the geometry-only inviscid panel matrix AND invariant surface DIJ once.
     let gg_ok = catch_unwind(AssertUnwindSafe(|| {
-        if !base_xf.lgamu || !base_xf.lqaij {
-            base_xf.ggcalc();
-        }
+        base_xf.prepare_inviscid_surface();
     }))
     .is_ok();
     if !gg_ok {
@@ -888,7 +980,13 @@ pub fn analyze_points(foil: &Foil, st: &AnalysisSettings, specs: &[(f64, f64, bo
                 let _ = solve_step(&mut xf, &mut last_ok, re, true, v * k as f64 / (n + 1) as f64)?;
             }
         }
-        out.push(solve_step(&mut xf, &mut last_ok, re, is_alpha, v)?);
+        let pt = solve_step(&mut xf, &mut last_ok, re, is_alpha, v)?;
+        let failed = pt.is_none();
+        out.push(pt);
+        if early_exit && failed {
+            out.resize(specs.len(), None);
+            break;
+        }
     }
     Ok(out)
 }

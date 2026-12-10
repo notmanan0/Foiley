@@ -46,8 +46,9 @@ impl Project {
     }
 
     pub fn load(path: &Path) -> Result<Project, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut p: Project = serde_json::from_str(&text).map_err(|e| format!("{}: not a Foiley project ({e})", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut p: Project = serde_json::from_reader(reader).map_err(|e| format!("{}: not a Foiley project ({e})", path.display()))?;
         if p.format > FORMAT_VERSION {
             return Err(format!("{} was written by a newer Foiley (format {})", path.display(), p.format));
         }
@@ -74,10 +75,11 @@ impl Project {
     /// (legacy and imported polars), so later geometry edits are detected.
     fn fill_polar_hashes(&mut self) {
         if self.foil_polars.iter().all(|q| q.foil_hash.is_some()) { return; }
-        let hashes: Vec<(String, foiley_core::hash::Hash32)> = self.foils.iter().map(|f| (f.name.clone(), f.geom_hash())).collect();
+        let hashes: std::collections::HashMap<&str, foiley_core::hash::Hash32> =
+            self.foils.iter().map(|f| (f.name.as_str(), f.geom_hash())).collect();
         for q in &mut self.foil_polars {
             if q.foil_hash.is_none() {
-                q.foil_hash = hashes.iter().find(|h| h.0 == q.foil).map(|h| h.1);
+                q.foil_hash = hashes.get(q.foil.as_str()).copied();
             }
         }
     }
@@ -111,14 +113,8 @@ impl Project {
             .ok_or_else(|| format!("{}: not a file name", path.display()))?
             .to_string_lossy();
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let text = if self.format == FORMAT_VERSION {
-            serde_json::to_string(self)
-        } else {
-            serde_json::to_string(&Project { format: FORMAT_VERSION, ..self.clone() })
-        }
-        .map_err(|e| e.to_string())?;
         let pid = std::process::id();
-        let (mut file, tmp) = loop {
+        let (file, tmp) = loop {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = dir.join(format!(".{stem}.{pid}.{seq}.tmp"));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
@@ -127,12 +123,36 @@ impl Project {
                 Err(e) => return Err(format!("{}: {e}", candidate.display())),
             }
         };
-        if let Err(e) = file.write_all(text.as_bytes()).and_then(|_| file.flush()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", tmp.display()));
+        #[derive(Serialize)]
+        struct ProjectWire<'a> {
+            format: u32,
+            name: &'a str,
+            foils: &'a [Foil],
+            foil_polars: &'a [FoilPolar],
+            planes: &'a [Plane],
+            plane_polars: &'a [PlanePolar],
         }
-        drop(file);
+        let write_res = (|| -> Result<(), String> {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            if self.format == FORMAT_VERSION {
+                serde_json::to_writer(&mut writer, self).map_err(|e| e.to_string())?;
+            } else {
+                let wire = ProjectWire {
+                    format: FORMAT_VERSION,
+                    name: &self.name,
+                    foils: &self.foils,
+                    foil_polars: &self.foil_polars,
+                    planes: &self.planes,
+                    plane_polars: &self.plane_polars,
+                };
+                serde_json::to_writer(&mut writer, &wire).map_err(|e| e.to_string())?;
+            }
+            writer.flush().map_err(|e| format!("{}: {e}", tmp.display()))
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("{}: {e}", path.display())

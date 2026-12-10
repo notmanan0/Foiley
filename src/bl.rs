@@ -253,6 +253,8 @@ impl XFoil {
     // MAX(MIN(..)) as in the Fortran; f64::clamp differs for NaN
     #[allow(clippy::manual_clamp)]
     pub fn mrchue(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::MarchUe);
         let hlmax = 3.8;
         let htmax = 2.5;
         for is in 1..=2 {
@@ -441,6 +443,8 @@ impl XFoil {
     // MAX(MIN(..)) as in the Fortran; f64::clamp differs for NaN
     #[allow(clippy::manual_clamp)]
     pub fn mrchdu(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::MarchDu);
         const DEPS: f64 = 5.0e-6;
         let senswt = 1000.0;
         let mut sens = 0.0;
@@ -529,16 +533,18 @@ impl XFoil {
                         self.bl.vs2[3] = [0.0, 0.0, 0.0, c2.u_uei, self.bl.vs2[3][4]];
                         self.bl.vsrez[3] = ueref - c2.u;
                     } else {
-                        let mut vtmp = self.bl.vs2;
-                        let mut vztmp = self.bl.vsrez;
-                        vtmp[3] = [0.0, c2.hk_t, c2.hk_d, c2.hk_u * c2.u_uei, vtmp[3][4]];
-                        vztmp[3] = 1.0;
-                        gauss4(&mut vtmp, &mut vztmp);
-                        sennew = senswt * vztmp[3] * hkref / ueref;
-                        if itbl <= 5 {
-                            sens = sennew;
-                        } else if itbl <= 15 {
-                            sens = 0.5 * (sens + sennew);
+                        if itbl <= 15 {
+                            let mut vtmp = self.bl.vs2;
+                            let mut vztmp = self.bl.vsrez;
+                            vtmp[3] = [0.0, c2.hk_t, c2.hk_d, c2.hk_u * c2.u_uei, vtmp[3][4]];
+                            vztmp[3] = 1.0;
+                            gauss4(&mut vtmp, &mut vztmp);
+                            sennew = senswt * vztmp[3] * hkref / ueref;
+                            if itbl <= 5 {
+                                sens = sennew;
+                            } else {
+                                sens = 0.5 * (sens + sennew);
+                            }
                         }
                         self.bl.vs2[3] = [
                             0.0,
@@ -609,6 +615,8 @@ impl XFoil {
     /// Build the mass-influence matrix M[iv][jv] = dUe(iv)/dm(jv)
     /// (the UE_M rows of SETBL/UESET/UPDATE), rows in parallel.
     pub fn build_uem(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::BuildUem);
         let nsys = self.nsys;
         let ld = self.ldm;
         if self.uem.len() < (nsys + 1) * ld {
@@ -644,6 +652,8 @@ impl XFoil {
 
     /// UESET using the precomputed M matrix (same summation order).
     fn ueset_m(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Ueset);
         let nsys = self.nsys;
         let mut mv = vec![0.0; nsys + 1];
         for js in 1..=2 {
@@ -667,6 +677,8 @@ impl XFoil {
     }
 
     pub(crate) fn setbl_with_uem(&mut self, reuse_uem: bool) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::SetBl);
         let clmr = if self.lalfa { self.cl } else { self.clspec };
         let mut re_clmr = 0.0;
         let ma_clmr = self.mrcl(clmr, &mut re_clmr);
@@ -990,6 +1002,8 @@ impl XFoil {
     /// Custom block solver for the coupled Newton system (BLSOLV).
     /// Uses the cache-blocked, bit-exact reformulation in `blsolv.rs`.
     pub fn blsolv(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Solve);
         let nsys = self.nsys;
         let ivte1 = self.isys[1][self.iblte[1]];
         let ivz = self.isys[2][self.iblte[2] + 1];
@@ -1172,6 +1186,8 @@ impl XFoil {
 
     /// Apply Newton deltas with under-relaxation (UPDATE).
     pub fn update(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Update);
         let dalmax = 0.5 * DTOR;
         let dalmin = -0.5 * DTOR;
         let dclmax = 0.5;

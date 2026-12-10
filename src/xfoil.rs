@@ -124,6 +124,8 @@ fn v3(n: usize) -> [Vec<f64>; 3] {
 /// Complete solver state.
 #[derive(Clone, Debug)]
 pub struct XFoil {
+    #[cfg(feature = "phase-timing")]
+    pub review_wakes: Option<std::sync::Arc<crate::phase_timing::ReviewWakes>>,
     pub solver_version: SolverVersion,
     pub name: String,
     pub prefix: String,
@@ -386,6 +388,8 @@ impl XFoil {
 
     pub fn new() -> Self {
         let mut xf = XFoil {
+            #[cfg(feature = "phase-timing")]
+            review_wakes: None,
             solver_version: SolverVersion::default(),
             name: String::new(),
             prefix: String::new(),
@@ -738,6 +742,8 @@ impl XFoil {
 
     /// Converge to specified alpha (SPECAL).
     pub fn specal(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Spec);
         if !self.lgamu || !self.lqaij {
             self.ggcalc();
         }
@@ -794,6 +800,8 @@ impl XFoil {
 
     /// Converge to specified inviscid CL (SPECCL).
     pub fn speccl(&mut self) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Spec);
         if !self.lgamu || !self.lqaij {
             self.ggcalc();
         }
@@ -831,7 +839,19 @@ impl XFoil {
 
     /// Converge viscous operating point (VISCAL). Returns true if converged.
     pub fn viscal(&mut self, niter: usize) -> bool {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Viscal);
         const EPS1: f64 = 1.0e-4;
+        // Preserve tolerance-based wake retention and initialise each engine's
+        // surface back-substitutions before borrowing another engine's wake.
+        #[cfg(feature = "phase-timing")]
+        let cache = self.review_wakes.as_ref().filter(|_| !self.lwake && self.lalfa).cloned();
+        #[cfg(feature = "phase-timing")]
+        if self.ladij {
+            if let Some(pack) = cache.as_ref().and_then(|c| c.get(self.alfa)) {
+                self.install_wake((*pack).clone());
+            }
+        }
         if !self.lwake {
             self.xywake();
         }
@@ -870,6 +890,8 @@ impl XFoil {
         }
         if !self.lwdij || !self.ladij {
             self.qdcalc();
+            #[cfg(feature = "phase-timing")]
+            if let Some(cache) = cache { cache.save(self); }
         }
         if self.verbose {
             crate::outln!("\n Solving BL system ...");
@@ -946,6 +968,8 @@ impl XFoil {
         }
         cpcalc(n + nw, &self.qinv, self.qinf, self.minf, &mut self.cpi);
         cpcalc(n + nw, &self.qvis, self.qinf, self.minf, &mut self.cpv);
+        #[cfg(feature = "phase-timing")]
+        crate::phase_timing::iterations(conv, self.viscal_iters);
         conv
     }
 
@@ -1076,6 +1100,8 @@ pub struct WakePack {
 impl XFoil {
     /// Extract the wake data after XYWAKE/QWCALC/QDCALC have run.
     pub fn wake_pack(&self) -> WakePack {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Pack);
         let (n, nw) = (self.n, self.nw);
         let r = n + 1..=n + nw;
         WakePack {
@@ -1096,6 +1122,8 @@ impl XFoil {
 
     /// Install precomputed wake data (bit-identical to computing it here).
     pub fn install_wake(&mut self, p: WakePack) {
+        #[cfg(feature = "phase-timing")]
+        let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Pack);
         let (n, nw) = (p.n, p.nw);
         debug_assert_eq!(n, self.n);
         self.nw = nw;

@@ -19,7 +19,7 @@ use foiley_plane::cad::Tri;
 use foiley_plane::{run_polar, FoilDb, Fuse, Plane, PlaneOpp, PlanePolar, PlanePolarDef};
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type JobId = u64;
@@ -211,6 +211,7 @@ pub struct Job {
     pub background: bool,
     pub progress: Progress,
     status: Mutex<JobStatus>,
+    status_cv: Condvar,
     output: Mutex<Option<JobOutput>>,
     pub partial: Mutex<Partial>,
     started: Instant,
@@ -239,7 +240,7 @@ impl Job {
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
 pub struct JobManager {
-    pool: Arc<rayon::ThreadPool>,
+    pool: OnceLock<Arc<rayon::ThreadPool>>,
     jobs: Vec<Arc<Job>>,
     next: JobId,
     notify: Notify,
@@ -248,15 +249,27 @@ pub struct JobManager {
 
 impl JobManager {
     /// `threads` = compute threads (0 = all cores but one).
+    /// The underlying Rayon pool is constructed lazily on first `submit()`, so
+    /// CLI invocations that never run a background job pay zero thread-spawn cost.
     pub fn new(threads: usize) -> Self {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let n = if threads == 0 { cores.saturating_sub(1).max(1) } else { threads };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .thread_name(|i| format!("foiley-worker-{i}"))
-            .build()
-            .expect("thread pool");
-        JobManager { pool: Arc::new(pool), jobs: Vec::new(), next: 1, notify: Arc::new(|| {}), threads: n }
+        JobManager { pool: OnceLock::new(), jobs: Vec::new(), next: 1, notify: Arc::new(|| {}), threads: n }
+    }
+
+    fn pool(&self) -> Arc<rayon::ThreadPool> {
+        let n = self.threads;
+        self.pool
+            .get_or_init(|| {
+                Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(n)
+                        .thread_name(|i| format!("foiley-worker-{i}"))
+                        .build()
+                        .expect("thread pool"),
+                )
+            })
+            .clone()
     }
 
     /// Called (from worker threads) whenever a job changes state or publishes
@@ -294,6 +307,7 @@ impl JobManager {
             background: kind.is_background(),
             progress,
             status: Mutex::new(JobStatus::Running),
+            status_cv: Condvar::new(),
             output: Mutex::new(None),
             partial: Mutex::new(Partial::default()),
             started: Instant::now(),
@@ -301,7 +315,7 @@ impl JobManager {
         });
         self.next += 1;
         self.jobs.push(job.clone());
-        let pool = self.pool.clone();
+        let pool = self.pool();
         let notify = self.notify.clone();
         let j = job.clone();
         std::thread::Builder::new()
@@ -333,7 +347,11 @@ impl JobManager {
                     _ => {}
                 }
                 *j.finished.lock().unwrap() = Some(j.started.elapsed());
-                *j.status.lock().unwrap() = status;
+                {
+                    let mut st = j.status.lock().unwrap();
+                    *st = status;
+                    j.status_cv.notify_all();
+                }
                 notify();
             })
             .expect("spawn job thread");
@@ -341,15 +359,27 @@ impl JobManager {
     }
 
     /// Block until a job finishes (CLI use only; never call from a UI thread).
+    /// Wakes immediately via `Condvar` on completion, while ticking progress at
+    /// ~20 Hz while running.
     pub fn wait(&self, id: JobId, mut tick: impl FnMut(&Job)) -> JobStatus {
         let Some(j) = self.get(id) else { return JobStatus::Failed("no such job".into()) };
+        let mut st = j.status.lock().unwrap();
         loop {
+            let s = st.clone();
+            drop(st);
             tick(&j);
-            let s = j.status();
             if s.is_finished() {
                 return s;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            st = j.status.lock().unwrap();
+            if st.is_finished() {
+                let done = st.clone();
+                drop(st);
+                tick(&j);
+                return done;
+            }
+            let (guard, _) = j.status_cv.wait_timeout(st, Duration::from_millis(50)).unwrap();
+            st = guard;
         }
     }
 }

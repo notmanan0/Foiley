@@ -654,42 +654,35 @@ impl Fuse {
         out
     }
 
-    /// Half width, half height and centre z at plane x (None outside the fuse).
-    pub fn section_at(&self, x_plane: f64) -> Option<(f64, f64, f64)> {
+    /// Precomputed section-query accelerator for repeated `section_at` /
+    /// `inside_body` calls (avoids re-tessellating NURBS or rebuilding cubic
+    /// splines on every query).
+    pub fn section_cache(&self) -> FuseSectionCache {
         if self.triangles.is_empty() && self.nurbs.is_none() {
-            let x = x_plane - self.position.x;
-            let (x0, x1) = (self.frames.first()?.x, self.frames.last()?.x);
-            if x < x0 || x > x1 {
-                return None;
+            if self.frames.is_empty() {
+                return FuseSectionCache::Empty;
             }
             let xs: Vec<f64> = self.frames.iter().map(|f| f.x).collect();
-            let w = CubicSpline::new(&xs, &self.frames.iter().map(|f| f.half_width).collect::<Vec<_>>()).eval(x);
-            let h = CubicSpline::new(&xs, &self.frames.iter().map(|f| f.half_height).collect::<Vec<_>>()).eval(x);
-            let z = CubicSpline::new(&xs, &self.frames.iter().map(|f| f.z).collect::<Vec<_>>()).eval(x);
-            return Some((w, h, z + self.position.z));
-        }
-        // generic: intersect the triangulated surface with the plane x = x_plane
-        let tris = self.world_triangles(40, 12);
-        let mut ymax: f64 = 0.0;
-        let (mut zmin, mut zmax) = (f64::MAX, f64::MIN);
-        let mut hit = false;
-        for t in &tris {
-            for k in 0..3 {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                if (a.x - x_plane) * (b.x - x_plane) <= 0.0 && (a.x - b.x).abs() > 1e-15 {
-                    let s = (x_plane - a.x) / (b.x - a.x);
-                    let p = a.lerp(b, s);
-                    ymax = ymax.max(p.y.abs());
-                    zmin = zmin.min(p.z);
-                    zmax = zmax.max(p.z);
-                    hit = true;
-                }
+            let ws: Vec<f64> = self.frames.iter().map(|f| f.half_width).collect();
+            let hs: Vec<f64> = self.frames.iter().map(|f| f.half_height).collect();
+            let zs: Vec<f64> = self.frames.iter().map(|f| f.z).collect();
+            FuseSectionCache::Elliptic {
+                x0: xs[0],
+                x1: *xs.last().unwrap(),
+                pos_x: self.position.x,
+                pos_z: self.position.z,
+                w: CubicSpline::new(&xs, &ws),
+                h: CubicSpline::new(&xs, &hs),
+                z: CubicSpline::new(&xs, &zs),
             }
+        } else {
+            FuseSectionCache::Tris(self.world_triangles(40, 12))
         }
-        if !hit {
-            return None;
-        }
-        Some((ymax, 0.5 * (zmax - zmin), 0.5 * (zmax + zmin)))
+    }
+
+    /// Half width, half height and centre z at plane x (None outside the fuse).
+    pub fn section_at(&self, x_plane: f64) -> Option<(f64, f64, f64)> {
+        self.section_cache().section_at(x_plane)
     }
 
     /// Wetted area.
@@ -703,15 +696,71 @@ impl Fuse {
         if l <= 0.0 {
             return 0.0;
         }
-        let tris = self.world_triangles(40, 12);
-        let (lo, _) = crate::cad::bbox(&tris);
+        let cache = self.section_cache();
+        let lo_x = match &cache {
+            FuseSectionCache::Tris(tris) => crate::cad::bbox(tris).0.x,
+            FuseSectionCache::Elliptic { x0, pos_x, .. } => x0 + pos_x,
+            FuseSectionCache::Empty => return 0.0,
+        };
         let mut d: f64 = 0.0;
         for k in 1..40 {
-            if let Some((w, h, _)) = self.section_at(lo.x + l * k as f64 / 40.0) {
+            if let Some((w, h, _)) = cache.section_at(lo_x + l * k as f64 / 40.0) {
                 d = d.max(2.0 * (w * h).sqrt());
             }
         }
         d / l
+    }
+}
+
+/// Precomputed fuselage section interpolator for fast repeated `section_at` queries.
+pub enum FuseSectionCache {
+    Empty,
+    Elliptic {
+        x0: f64,
+        x1: f64,
+        pos_x: f64,
+        pos_z: f64,
+        w: CubicSpline,
+        h: CubicSpline,
+        z: CubicSpline,
+    },
+    Tris(Vec<crate::cad::Tri>),
+}
+
+impl FuseSectionCache {
+    pub fn section_at(&self, x_plane: f64) -> Option<(f64, f64, f64)> {
+        match self {
+            FuseSectionCache::Empty => None,
+            FuseSectionCache::Elliptic { x0, x1, pos_x, pos_z, w, h, z } => {
+                let x = x_plane - *pos_x;
+                if x < *x0 || x > *x1 {
+                    return None;
+                }
+                Some((w.eval(x), h.eval(x), z.eval(x) + *pos_z))
+            }
+            FuseSectionCache::Tris(tris) => {
+                let mut ymax: f64 = 0.0;
+                let (mut zmin, mut zmax) = (f64::MAX, f64::MIN);
+                let mut hit = false;
+                for t in tris {
+                    for k in 0..3 {
+                        let (a, b) = (t[k], t[(k + 1) % 3]);
+                        if (a.x - x_plane) * (b.x - x_plane) <= 0.0 && (a.x - b.x).abs() > 1e-15 {
+                            let s = (x_plane - a.x) / (b.x - a.x);
+                            let p = a.lerp(b, s);
+                            ymax = ymax.max(p.y.abs());
+                            zmin = zmin.min(p.z);
+                            zmax = zmax.max(p.z);
+                            hit = true;
+                        }
+                    }
+                }
+                if !hit {
+                    return None;
+                }
+                Some((ymax, 0.5 * (zmax - zmin), 0.5 * (zmax + zmin)))
+            }
+        }
     }
 }
 

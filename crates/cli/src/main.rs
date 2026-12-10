@@ -60,12 +60,61 @@ enum Cmd {
         /// airfoil file to load first
         file: Option<String>,
     },
+    /// AVL 3.52 compatible vortex-lattice, trim, stability & 12-state dynamics engine
+    Avl {
+        /// aircraft geometry (.avl, .foiley, or plane XML) to load first
+        file: Option<PathBuf>,
+        /// mass file (.mass) to load
+        #[arg(long)]
+        mass: Option<PathBuf>,
+        /// run-case file (.run) to load
+        #[arg(long)]
+        run: Option<PathBuf>,
+        /// run one-shot non-interactive trim/analysis and print FT+ST+HM+VM+EIG (or JSON with --json)
+        #[arg(long)]
+        exec: bool,
+        /// emit full AVL solution, derivatives, and 12-state dynamics as JSON (with --exec)
+        #[arg(long)]
+        json: bool,
+    },
     /// 2D airfoil tools and analyses
     #[command(subcommand)]
     Foil(FoilCmd),
     /// 3D wing / plane analyses
     #[command(subcommand)]
     Plane(PlaneCmd),
+    /// Propeller / rotor design (QMIL), motor-prop analysis (QPROP) & acoustics (XROTOR)
+    Prop {
+        /// number of blades
+        #[arg(long, default_value_t = 2)]
+        blades: usize,
+        /// rotor radius (m)
+        #[arg(long, default_value_t = 0.127)]
+        radius: f64,
+        /// design airspeed (m/s)
+        #[arg(long, default_value_t = 16.0)]
+        velocity: f64,
+        /// design RPM
+        #[arg(long, default_value_t = 9000.0)]
+        rpm: f64,
+        /// target thrust for QMIL blade design (N)
+        #[arg(long, default_value_t = 6.0)]
+        thrust: f64,
+        /// optional electric motor Kv (RPM/V) for coupled QPROP run
+        #[arg(long)]
+        kv: Option<f64>,
+        /// battery voltage (V) when --kv is set
+        #[arg(long, default_value_t = 11.1)]
+        voltage: f64,
+        /// throttle [0..1] when --kv is set
+        #[arg(long, default_value_t = 0.85)]
+        throttle: f64,
+        /// output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persistent zero-startup JSON-Lines RPC daemon (reads JSON requests on stdin, writes JSON responses on stdout)
+    Serve,
     /// Run a JSON job script (see `foiley run --help`)
     Run {
         /// job script: {"project": .., "steps": [..], "save": ..}
@@ -1200,14 +1249,23 @@ fn write_point_details(dir: &Path, polar: &FoilPolar, details: &[foiley_foil::an
     Ok(files.len())
 }
 
-/// Subcommand names and aliases, for telling a command from a file name.
+/// Subcommand names and aliases, for telling a command from a file name
+/// without building the full `clap::Command` tree twice on every invocation.
 #[cfg(feature = "gui")]
-fn command_names() -> Vec<String> {
-    let cmd = <Cli as clap::CommandFactory>::command();
-    let mut names: Vec<String> = cmd.get_subcommands().flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases())).map(String::from).collect();
-    names.push("help".into());
-    names
-}
+const COMMAND_NAMES: &[&str] = &[
+    "xfoil",
+    "avl",
+    "foil",
+    "plane",
+    "prop",
+    "run",
+    "project",
+    "serve",
+    "studio",
+    "gui",
+    "snap",
+    "help",
+];
 
 /// The subcommand `args` invoke: the first argument after the global
 /// options, parsed by clap from `Cli`'s own global option definitions.
@@ -1226,7 +1284,7 @@ fn real_main() -> Result<(), String> {
     #[cfg_attr(not(feature = "gui"), allow(unused_mut))]
     let mut args: Vec<OsString> = std::env::args_os().collect();
     #[cfg(feature = "gui")]
-    launch::route(&mut args, &command_names());
+    launch::route(&mut args, COMMAND_NAMES);
     let cli = Cli::try_parse_from(&args).unwrap_or_else(|error| {
         // `foiley snap` documents exit status 1 for argument errors
         #[cfg(feature = "snap")]
@@ -1259,6 +1317,62 @@ fn real_main() -> Result<(), String> {
     let mut ui = Ui::new(cli.quiet, cli.verbose, cli.json_progress);
     match cmd {
         Cmd::Xfoil { file } => legacy::run(file, cli.verbose),
+        Cmd::Avl { file, mass, run, exec, json } => {
+            let mut sess = foiley_avl::AvlSession::default();
+            if let Some(ref f) = file {
+                let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if ext == "foiley" || ext == "json" {
+                    let proj = Project::load(f)?;
+                    let plane = proj.planes.first().ok_or("project contains no planes")?;
+                    let db = proj.foil_db();
+                    sess.aircraft = Some(foiley_avl::plane_to_avl(plane, &db, 0.0, None));
+                    sess.mass = Some(foiley_avl::plane_to_mass(plane, &db, 1.225));
+                    sess.apply_mass_to_cases();
+                } else {
+                    sess.load_avl_file(f)?;
+                }
+            }
+            if let Some(ref m) = mass {
+                sess.load_mass_file(m)?;
+            }
+            if let Some(ref r) = run {
+                sess.load_run_file(r)?;
+            }
+            if exec {
+                let ac = sess.aircraft.as_ref().ok_or("AVL --exec requires an input file")?;
+                let case = &sess.cases[sess.cur_case];
+                let lat = foiley_avl::AvlLattice::build(ac, Some(case.mach))?;
+                let sys = foiley_avl::AvlSystem::build(lat, &foiley_core::Progress::none())?;
+                let (st, sol) = foiley_avl::solve_run_case(&sys, case)?;
+                let derivs = foiley_avl::compute_derivatives(&sys, &st);
+                let dyn_sys = case
+                    .inertia
+                    .or_else(|| sess.mass.as_ref().map(|m| m.lumped()))
+                    .and_then(|lm| if lm.mass > 0.0 { foiley_avl::build_dynamics(&sys, case, lm, &sol, &derivs).ok() } else { None });
+                if json {
+                    let payload = serde_json::json!({
+                        "solution": sol,
+                        "derivatives": derivs,
+                        "dynamics": dyn_sys,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+                } else {
+                    print!("{}", foiley_avl::output::format_ft(&sys, &sol));
+                    print!("{}", foiley_avl::output::format_st(&derivs));
+                    if !sol.hinge_moments.is_empty() {
+                        print!("{}", foiley_avl::output::format_hm(&sol));
+                    }
+                    print!("{}", foiley_avl::output::format_vm(&sol));
+                    if let Some(ref d) = dyn_sys {
+                        print!("{}", foiley_avl::output::format_eig(d));
+                    }
+                }
+            } else {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                sess.run_stream(stdin.lock(), stdout.lock())?;
+            }
+        }
         Cmd::Project { file, save } => {
             let ext = file.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             let p = if ext == "foiley" || ext == "json" {
@@ -2021,6 +2135,93 @@ fn real_main() -> Result<(), String> {
                 }
             }
         },
+        Cmd::Prop { blades, radius, velocity, rpm, thrust, kv, voltage, throttle, json } => {
+            let spec = foiley_prop::QmilSpec {
+                name: format!("QMIL {}b R={radius:.3}m", blades),
+                blades,
+                radius,
+                hub_radius: 0.15 * radius,
+                velocity,
+                rpm,
+                thrust_target: Some(thrust),
+                power_target: None,
+                design_cl: 0.55,
+                rho: 1.225,
+                nu: 1.5e-5,
+                n_stations: 24,
+                polar: foiley_prop::BladeSectionPolar::default(),
+            };
+            let rotor = foiley_prop::qmil_design(&spec)?;
+            let res = if let Some(kv_v) = kv {
+                let motor = foiley_prop::MotorModel { kv_rpm_per_v: kv_v, voltage, ..Default::default() };
+                foiley_prop::qprop_coupled(&rotor, &motor, velocity, throttle, 1.225, 1.5e-5, 340.3)
+            } else {
+                foiley_prop::qprop_at_rpm(&rotor, velocity, rpm, 1.225, 1.5e-5, 340.3)
+            };
+            let spl_db = foiley_prop::xrotor_tonal_spl_db(&rotor, &res, 10.0, 90.0, 340.3);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "rotor": rotor, "result": res, "spl_10m_db": spl_db })).unwrap());
+            } else {
+                println!("Propeller: {} ({} blades, R={:.4} m)", rotor.name, rotor.blades, rotor.radius);
+                println!("  V={:.2} m/s  RPM={:.0}  J={:.3}  T={:.3} N  Q={:.4} N.m", res.velocity, res.rpm, res.advance_ratio_j, res.thrust, res.torque);
+                println!("  P_shaft={:.2} W  P_elec={:.2} W  I={:.2} A  eta_prop={:.1}%  eta_tot={:.1}%  SPL@10m={:.1} dB", res.shaft_power, res.elec_power, res.current_amp, res.prop_eff * 100.0, res.total_eff * 100.0, spl_db);
+            }
+        }
+        Cmd::Serve => {
+            use std::io::{BufRead, Write};
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            let mut prepared_cache: std::collections::HashMap<String, (Foil, foiley_foil::analysis::PreparedFoil)> = std::collections::HashMap::new();
+            for line in stdin.lock().lines() {
+                let Ok(raw) = line else { break };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() { continue; }
+                let req: serde_json::Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = writeln!(out, "{}", serde_json::json!({ "ok": false, "error": e.to_string() }));
+                        let _ = out.flush();
+                        continue;
+                    }
+                };
+                let op = req["op"].as_str().unwrap_or("");
+                let resp = match op {
+                    "ping" => serde_json::json!({ "ok": true, "pong": true }),
+                    "quit" => {
+                        let _ = writeln!(out, "{}", serde_json::json!({ "ok": true }));
+                        let _ = out.flush();
+                        break;
+                    }
+                    "foil_point" => {
+                        let name = req["foil"].as_str().unwrap_or("NACA 2412");
+                        let re = req["re"].as_f64().unwrap_or(5e5);
+                        let alpha = req["alpha"].as_f64().unwrap_or(0.0);
+                        let mach = req["mach"].as_f64().unwrap_or(0.0);
+                        let st = AnalysisSettings { re, mach, ..Default::default() };
+                        let entry = if let Some(pair) = prepared_cache.get(name) {
+                            Ok(pair.clone())
+                        } else {
+                            Foil::naca(name).and_then(|f| {
+                                let pf = foiley_foil::analysis::PreparedFoil::new(&f, &st.paneling, st.wake_length)?;
+                                prepared_cache.insert(name.to_string(), (f.clone(), pf.clone()));
+                                Ok((f, pf))
+                            })
+                        };
+                        match entry {
+                            Ok((f, pf)) => match foiley_foil::analysis::analyze_with_prepared(&f, &pf, &st, &Sweep::Alpha { from: alpha, to: alpha, step: 1.0 }, &foiley_core::Progress::none()) {
+                                Ok((pol, _)) => serde_json::json!({ "ok": true, "point": pol.points.first() }),
+                                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                            },
+                            Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                        }
+                    }
+                    _ => serde_json::json!({ "ok": false, "error": format!("unknown op '{op}'") }),
+                };
+                let _ = writeln!(out, "{resp}");
+                let _ = out.flush();
+            }
+        }
         Cmd::Run { script } => run_script(&mut mgr, &mut ui, &script)?,
         #[cfg(feature = "gui")]
         Cmd::Studio { .. } => unreachable!("Studio returned above"),

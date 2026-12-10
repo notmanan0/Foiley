@@ -798,6 +798,8 @@ struct Ctx<'a> {
     prog: &'a Progress,
     done: AtomicUsize,
     total: usize,
+    /// Exact bit-level gene memoization cache (avoids re-solving duplicate GA/MOPSO candidates).
+    cache: std::sync::Mutex<std::collections::HashMap<Vec<u64>, Candidate>>,
 }
 
 impl Ctx<'_> {
@@ -829,7 +831,13 @@ impl Ctx<'_> {
     fn evaluate(&self, genes: Vec<f64>) -> Result<Candidate, FoilError> {
         foiley::set_quiet(true);
         self.prog.check()?;
+        let key: Vec<u64> = genes.iter().map(|v| v.to_bits()).collect();
+        if let Some(hit) = self.cache.lock().unwrap().get(&key).cloned() {
+            self.record_eval(&hit)?;
+            return Ok(hit);
+        }
         let c = self.evaluate_inner(genes)?;
+        self.cache.lock().unwrap().insert(key, c.clone());
         self.record_eval(&c)?;
         Ok(c)
     }
@@ -932,8 +940,9 @@ impl Ctx<'_> {
         }
         match &self.mode {
             EvalMode::Single { specs, .. } => {
-                let pt = match analyze_point(&foil, &self.s.analysis, self.s.alpha, true, &Progress::none()) {
-                    Ok(Some(d)) => d.point,
+                let cancel_view = self.prog.sub(0.0, 0.0);
+                let pt = match crate::analysis::analyze_point_summary(&foil, &self.s.analysis, self.s.alpha, true, &cancel_view) {
+                    Ok(Some(p)) => p,
                     Ok(None) => return Ok(self.infeasible(genes, foil, spar_thickness, Vec::new())),
                     Err(FoilError::Cancelled) => return Err(FoilError::Cancelled),
                     Err(_) => return Ok(self.infeasible(genes, foil, spar_thickness, Vec::new())),
@@ -963,7 +972,7 @@ impl Ctx<'_> {
                 let specs: Vec<(f64, f64, bool)> = ops.iter().map(|op| (op.re, op.cl, false)).collect();
                 // Zero-span sub-view shares only cancellation with the optimiser progress handle.
                 let cancel_view = self.prog.sub(0.0, 0.0);
-                let pts = match analyze_points(&foil, &self.s.analysis, &specs, &cancel_view) {
+                let pts = match crate::analysis::analyze_points_early_exit(&foil, &self.s.analysis, &specs, &cancel_view) {
                     Ok(v) => v,
                     Err(FoilError::Cancelled) => return Err(FoilError::Cancelled),
                     Err(_) => return Ok(self.infeasible(genes, foil, spar_thickness, Vec::new())),
@@ -1366,6 +1375,7 @@ pub fn optimise(base: &Foil, s: &OptimSettings, prog: &Progress, on_iteration: &
             prog,
             done: AtomicUsize::new(0),
             total,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         (ctx, Some(baseline), Some(op_evals))
     } else {
@@ -1378,6 +1388,7 @@ pub fn optimise(base: &Foil, s: &OptimSettings, prog: &Progress, on_iteration: &
             prog,
             done: AtomicUsize::new(0),
             total,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         (ctx, None, None)
     };

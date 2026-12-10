@@ -57,6 +57,8 @@ pub fn solve_point(xf: &mut XFoil, lalfa: bool, spec: f64, itmaxs: usize) -> Seq
 
 /// `solve_point` with optionally precomputed wake data for this alpha.
 pub fn solve_point_with(xf: &mut XFoil, lalfa: bool, spec: f64, itmaxs: usize, pack: Option<WakePack>) -> SeqPoint {
+    #[cfg(feature = "phase-timing")]
+    let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Point);
     if let Some(p) = pack {
         xf.install_wake(p);
     }
@@ -182,7 +184,11 @@ fn run_seq_inner(
     let mut clast = xf.cl;
     for (k, &sp) in specs.iter().enumerate() {
         let pack = match packs {
-            Some(rx) if k > 0 => rx.recv().ok(),
+            Some(rx) if k > 0 => {
+                #[cfg(feature = "phase-timing")]
+                let _timer = crate::phase_timing::enter(crate::phase_timing::Phase::Wait);
+                rx.recv().ok()
+            }
             _ => None,
         };
         let p = solve_point_with(xf, lalfa, sp, itmaxs, pack);
@@ -303,12 +309,16 @@ pub fn run_parallel(
     let next = std::sync::atomic::AtomicUsize::new(0);
     type Slot = std::sync::Mutex<Option<(XFoil, Vec<SeqPoint>)>>;
     let slots: Vec<Slot> = (0..nch).map(|_| std::sync::Mutex::new(None)).collect();
+    #[cfg(feature = "phase-timing")]
+    let finishes = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|sc| {
         for _ in 0..threads.min(nch) {
             sc.spawn(|| loop {
                 crate::set_quiet(true);
                 let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if c >= nch {
+                    #[cfg(feature = "phase-timing")]
+                    finishes.lock().unwrap().push((std::time::Instant::now(), crate::phase_timing::local()));
                     break;
                 }
                 let r = solve_chunk(c, &base, c > 0);
@@ -317,6 +327,12 @@ pub fn run_parallel(
         }
     });
     let mut results: Vec<(XFoil, Vec<SeqPoint>)> = slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+    // Charge only the last finishing worker to the caller's elapsed path.
+    // Helpers run on other threads. Their exposed time is the receiver wait.
+    #[cfg(feature = "phase-timing")]
+    if let Some((_, last)) = finishes.into_inner().unwrap().into_iter().max_by_key(|entry| entry.0) {
+        crate::phase_timing::merge_worker(last);
+    }
 
     // repair chunks whose cold start failed: continue from the previous chunk
     for c in 1..nch {

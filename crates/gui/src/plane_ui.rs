@@ -5,8 +5,8 @@ use crate::view3d::{self, Camera, ColorField, FieldRevision, MeshCache, Overlay,
 use crate::widgets::{self, check, heading, hint, int, num, num_u, section, series_color};
 use crate::{App, Pending, PolarTarget};
 use eframe::egui::{self, Color32, RichText};
-use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoints, Points};
-use foiley_app::{auto, CadFormat, CadImport, JobId, JobKind, JobManager};
+use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoint, PlotPoints, Points};
+use foiley_app::{CadFormat, CadImport, JobId, JobKind, JobManager};
 use foiley_core::atmosphere::{isa, Fluid};
 use foiley_core::hash::Hash32;
 use foiley_core::{Spacing, Vec3};
@@ -56,6 +56,30 @@ pub struct PlaneUi {
     pub resp_kind: usize,
     pub resp_amp: f64,
     pub resp_arg: f64,
+    /// Cached RK4 stability time-response series so the UI thread does not
+    /// re-integrate 2,000 ODE steps on every mouse hover / scroll frame.
+    resp_cache: Option<CachedResponse>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RespCacheKey {
+    polar_key: Option<(String, String)>,
+    point: usize,
+    stab_long: bool,
+    stab_mode: usize,
+    resp_kind: usize,
+    resp_time_bits: u64,
+    resp_amp_bits: u64,
+    resp_arg_bits: u64,
+    forced: bool,
+    a_bits: [[u64; 4]; 4],
+    b_bits: [u64; 4],
+}
+
+struct CachedResponse {
+    key: RespCacheKey,
+    series: [Vec<PlotPoint>; 4],
+    input: Option<Vec<PlotPoint>>,
 }
 
 impl Default for PlaneUi {
@@ -94,6 +118,7 @@ impl Default for PlaneUi {
             resp_kind: 0,
             resp_amp: 0.2,
             resp_arg: 0.5,
+            resp_cache: None,
         }
     }
 }
@@ -1147,23 +1172,11 @@ impl App {
             self.pui.plots = TRIMMED_GLIDE_PLOTS;
         }
         if (def.viscous || def.method == Method::Llt) && auto_polars > 0 {
-            if def.kind == PolarKind::TrimmedGlide {
-                let job = JobKind::PrepareAutoPolars { plane: plane.clone(), foils: self.project.foils.clone(), db, def: def.clone(), count: auto_polars, defaults: foil_defaults.clone() };
-                self.submit(format!("2D polars for {}", plane.name), job, Pending::AutoPolarsThen(Box::new((plane.clone(), def, PolarTarget::new(plane)))));
-                return;
-            }
-            match auto::plan_with_defaults(plane, &self.project.foils, &db, &def, auto_polars, foil_defaults) {
-                Ok(plan) if !plan.is_empty() => {
-                    self.notify(format!("computing {} first", plan.describe()), false);
-                    self.submit(format!("2D polars for {}", plane.name), JobKind::AutoPolars { batches: plan.batches }, Pending::AutoPolarsThen(Box::new((plane.clone(), def, PolarTarget::new(plane)))));
-                    return;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    self.notify(e, true);
-                    return;
-                }
-            }
+            // Always run auto-polar planning on a worker thread so the UI never
+            // freezes during VLM2 meshing/LU factorization for T1..T9.
+            let job = JobKind::PrepareAutoPolars { plane: plane.clone(), foils: self.project.foils.clone(), db, def: def.clone(), count: auto_polars, defaults: foil_defaults.clone() };
+            self.submit(format!("2D polars for {}", plane.name), job, Pending::AutoPolarsThen(Box::new((plane.clone(), def, PolarTarget::new(plane)))));
+            return;
         }
         self.submit(title, JobKind::PlanePolar { plane: plane.clone(), db: (*db).clone(), def }, Pending::PlanePolar(PolarTarget::new(plane)));
     }
@@ -1685,41 +1698,67 @@ impl App {
             } else {
                 hint(ui, "Forced responses need control gains in the T7 analysis (control derivatives).");
             }
-            if self.pui.resp_kind > 0 && s.control.is_some() {
-                use foiley_plane::stability::{forced_response, ControlInput};
-                let input = match self.pui.resp_kind {
-                    1 => ControlInput::Step,
-                    2 => ControlInput::Pulse { duration: self.pui.resp_arg },
-                    3 => ControlInput::Doublet { duration: self.pui.resp_arg },
-                    _ => ControlInput::Sine { hz: self.pui.resp_arg },
-                };
-                let (a, b) = if self.pui.stab_long { (&s.a_long, &s.b_long) } else { (&s.a_lat, &s.b_lat) };
-                let dt = (self.pui.resp_time / 2000.0).max(1e-4);
-                let r = forced_response(a, b, input, self.pui.resp_amp, self.pui.resp_time, dt);
-                let names = if self.pui.stab_long { ["u (m/s)", "w (m/s)", "q (deg/s)", "theta (deg)"] } else { ["v (m/s)", "p (deg/s)", "r (deg/s)", "phi (deg)"] };
+            let names = if self.pui.stab_long { ["u (m/s)", "w (m/s)", "q (deg/s)", "theta (deg)"] } else { ["v (m/s)", "p (deg/s)", "r (deg/s)", "phi (deg)"] };
+            let (a, b) = if self.pui.stab_long { (&s.a_long, &s.b_long) } else { (&s.a_lat, &s.b_lat) };
+            let forced = self.pui.resp_kind > 0 && s.control.is_some();
+            let key = RespCacheKey {
+                polar_key: self.pui.sel_polar.clone(),
+                point: self.pui.sel_point,
+                stab_long: self.pui.stab_long,
+                stab_mode: self.pui.stab_mode,
+                resp_kind: self.pui.resp_kind,
+                resp_time_bits: self.pui.resp_time.to_bits(),
+                resp_amp_bits: self.pui.resp_amp.to_bits(),
+                resp_arg_bits: self.pui.resp_arg.to_bits(),
+                forced,
+                a_bits: a.map(|row| row.map(f64::to_bits)),
+                b_bits: b.map(f64::to_bits),
+            };
+            if forced {
+                if self.pui.resp_cache.as_ref().is_none_or(|c| c.key != key) {
+                    use foiley_plane::stability::{forced_response, ControlInput};
+                    let input = match self.pui.resp_kind {
+                        1 => ControlInput::Step,
+                        2 => ControlInput::Pulse { duration: self.pui.resp_arg },
+                        3 => ControlInput::Doublet { duration: self.pui.resp_arg },
+                        _ => ControlInput::Sine { hz: self.pui.resp_arg },
+                    };
+                    let dt = (self.pui.resp_time / 2000.0).max(1e-4);
+                    let r = forced_response(a, b, input, self.pui.resp_amp, self.pui.resp_time, dt);
+                    let series = std::array::from_fn(|k| {
+                        let sc = if k >= 2 || (!self.pui.stab_long && k == 1) { 180.0 / std::f64::consts::PI } else { 1.0 };
+                        r.iter().map(|(t, x)| PlotPoint::new(*t, x[k] * sc)).collect()
+                    });
+                    let inp: Vec<PlotPoint> = r.iter().map(|(t, _)| PlotPoint::new(*t, self.pui.resp_amp * input.value(*t))).collect();
+                    self.pui.resp_cache = Some(CachedResponse { key, series, input: Some(inp) });
+                }
+                let cached = self.pui.resp_cache.as_ref().unwrap();
                 Plot::new("resp_forced").height(ui.available_height() - 4.0).legend(Legend::default()).x_axis_label("time (s)").show(ui, |pu| {
                     for k in 0..4 {
-                        let sc = if k >= 2 || (!self.pui.stab_long && k == 1) { 180.0 / std::f64::consts::PI } else { 1.0 };
-                        let pts: Vec<[f64; 2]> = r.iter().map(|(t, x)| [*t, x[k] * sc]).collect();
-                        pu.line(Line::new(names[k], PlotPoints::from(pts)).color(series_color(k)));
+                        pu.line(Line::new(names[k], PlotPoints::Borrowed(&cached.series[k])).color(series_color(k)));
                     }
-                    let inp: Vec<[f64; 2]> = r.iter().map(|(t, _)| [*t, self.pui.resp_amp * input.value(*t)]).collect();
-                    pu.line(Line::new("control input", PlotPoints::from(inp)).color(Color32::GRAY).style(egui_plot::LineStyle::dashed_dense()));
+                    if let Some(ref inp) = cached.input {
+                        pu.line(Line::new("control input", PlotPoints::Borrowed(inp)).color(Color32::GRAY).style(egui_plot::LineStyle::dashed_dense()));
+                    }
                 });
                 return;
             }
             let modes: Vec<_> = s.modes.iter().filter(|m| m.longitudinal == self.pui.stab_long).collect();
             if let Some(m) = modes.get(self.pui.stab_mode) {
-                let a = if self.pui.stab_long { &s.a_long } else { &s.a_lat };
-                let x0 = modal_initial_state(m, 1.0);
-                let dt = (self.pui.resp_time / 2000.0).max(1e-4);
-                let r = time_response(a, x0, self.pui.resp_time, dt);
-                let names = if self.pui.stab_long { ["u (m/s)", "w (m/s)", "q (deg/s)", "theta (deg)"] } else { ["v (m/s)", "p (deg/s)", "r (deg/s)", "phi (deg)"] };
+                if self.pui.resp_cache.as_ref().is_none_or(|c| c.key != key) {
+                    let x0 = modal_initial_state(m, 1.0);
+                    let dt = (self.pui.resp_time / 2000.0).max(1e-4);
+                    let r = time_response(a, x0, self.pui.resp_time, dt);
+                    let series = std::array::from_fn(|k| {
+                        let sc = if k >= 2 || (!self.pui.stab_long && k == 1) { 180.0 / std::f64::consts::PI } else { 1.0 };
+                        r.iter().map(|(t, x)| PlotPoint::new(*t, x[k] * sc)).collect()
+                    });
+                    self.pui.resp_cache = Some(CachedResponse { key, series, input: None });
+                }
+                let cached = self.pui.resp_cache.as_ref().unwrap();
                 Plot::new("resp").height(ui.available_height() - 4.0).legend(Legend::default()).x_axis_label("time (s)").show(ui, |pu| {
                     for k in 0..4 {
-                        let sc = if k >= 2 || (!self.pui.stab_long && k == 1) { 180.0 / std::f64::consts::PI } else { 1.0 };
-                        let pts: Vec<[f64; 2]> = r.iter().map(|(t, x)| [*t, x[k] * sc]).collect();
-                        pu.line(Line::new(names[k], PlotPoints::from(pts)).color(series_color(k)));
+                        pu.line(Line::new(names[k], PlotPoints::Borrowed(&cached.series[k])).color(series_color(k)));
                     }
                 });
             }

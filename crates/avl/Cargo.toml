@@ -1,0 +1,14 @@
+[package]
+name = "foiley-avl"
+description = "Full Athena Vortex Lattice (AVL 3.52) solver, dynamics, file formats, and interactive CLI for Foiley"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foiley-core.workspace = true
+foiley-foil.workspace = true
+foiley-plane.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

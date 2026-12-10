@@ -1,0 +1,14 @@
+[package]
+name = "foiley-aero"
+description = "Aeroelasticity (ASWING-lite beam FEM, static divergence, flutter), mission/V-n flight envelopes, and discrete adjoint wing optimization for Foiley"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foiley-core.workspace = true
+foiley-avl.workspace = true
+foiley-prop.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

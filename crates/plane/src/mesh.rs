@@ -255,7 +255,8 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
         }
     };
     // bodies that trim wing roots (thick analysis meshes) and bodies that are meshed
-    let trim_bodies: Vec<(&Fuse, (Vec3, Vec3))> = if opt.thick && opt.include_fuse { plane.fuses.iter().map(|f| (f, body_bbox(f))).collect() } else { vec![] };
+    let trim_bodies: Vec<(crate::geom::FuseSectionCache, (Vec3, Vec3))> =
+        if opt.thick && opt.include_fuse { plane.fuses.iter().map(|f| (f.section_cache(), body_bbox(f))).collect() } else { vec![] };
     let mesh_bodies: &[Fuse] = if opt.include_fuse && (opt.thick || opt.fuse_in_thin) { &plane.fuses } else { &[] };
 
     for (iw, wing0) in plane.wings.iter().enumerate() {
@@ -317,18 +318,18 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                     // bounding-box prefilter, then the section test on the root nodes
                     trim_bodies
                         .iter()
-                        .find(|(f, bb)| {
+                        .find(|(cache, bb)| {
                             xi.iter().any(|&x| {
                                 let p = point(0.0, x, 0);
-                                in_box(p, *bb) && inside_body(f, p)
+                                in_box(p, *bb) && inside_body_cached(cache, p)
                             })
                         })
-                        .map(|(f, _)| *f)
+                        .map(|(cache, _)| cache)
                 } else {
                     None
                 };
-                if let Some(f) = root_body {
-                    let inside = |p: Vec3| inside_body(f, p);
+                if let Some(cache) = root_body {
+                    let inside = |p: Vec3| inside_body_cached(cache, p);
                     for (l, &x) in xi.iter().enumerate() {
                         if !inside(point(0.0, x, 0)) {
                             continue;
@@ -702,9 +703,9 @@ fn triangulate(mesh: &mut Mesh) {
     mesh.n_wing_panels = mesh.panels.iter().filter(|p| p.kind != PanelKind::Fuse).count();
 }
 
-/// Is `p` inside the cross section of body `f` at the plane x of `p`?
-fn inside_body(f: &Fuse, p: Vec3) -> bool {
-    match f.section_at(p.x) {
+/// Is `p` inside the cross section of a cached body at the plane x of `p`?
+fn inside_body_cached(cache: &crate::geom::FuseSectionCache, p: Vec3) -> bool {
+    match cache.section_at(p.x) {
         Some((hw, hh, zc)) if hw > 0.0 && hh > 0.0 => (p.y / hw).powi(2) + ((p.z - zc) / hh).powi(2) < 1.0,
         _ => false,
     }

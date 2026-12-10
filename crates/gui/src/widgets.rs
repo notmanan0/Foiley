@@ -123,14 +123,22 @@ pub fn section(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui)) 
 /// Perceptually ordered colour map (blue - cyan - green - yellow - red), t in 0..1.
 pub fn colormap(t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    let stops: [(f32, [f32; 3]); 5] = [(0.0, [0.10, 0.20, 0.80]), (0.25, [0.10, 0.70, 0.90]), (0.5, [0.20, 0.80, 0.30]), (0.75, [0.95, 0.85, 0.15]), (1.0, [0.90, 0.15, 0.10])];
-    for w in stops.windows(2) {
+    const STOPS: [(f32, [f32; 3]); 5] = [
+        (0.0, [0.10, 0.20, 0.80]),
+        (0.25, [0.10, 0.70, 0.90]),
+        (0.5, [0.20, 0.80, 0.30]),
+        (0.75, [0.95, 0.85, 0.15]),
+        (1.0, [0.90, 0.15, 0.10]),
+    ];
+    for w in STOPS.windows(2) {
         let (a, ca) = w[0];
         let (b, cb) = w[1];
         if t <= b {
             let u = (t - a) / (b - a);
-            let c: Vec<f32> = (0..3).map(|i| ca[i] + u * (cb[i] - ca[i])).collect();
-            return Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
+            let r = ca[0] + u * (cb[0] - ca[0]);
+            let g = ca[1] + u * (cb[1] - ca[1]);
+            let bl = ca[2] + u * (cb[2] - ca[2]);
+            return Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (bl * 255.0) as u8);
         }
     }
     Color32::RED

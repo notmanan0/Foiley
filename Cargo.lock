@@ -1498,7 +1498,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "foiley-aero"
+version = "1.3.0"
+dependencies = [
+ "foiley-avl",
+ "foiley-core",
+ "foiley-prop",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "foiley-app"
+version = "1.3.0"
+dependencies = [
+ "foiley-core",
+ "foiley-foil",
+ "foiley-plane",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "foiley-avl"
 version = "1.3.0"
 dependencies = [
  "foiley-core",
@@ -1515,11 +1539,14 @@ version = "1.3.0"
 dependencies = [
  "clap",
  "foiley",
+ "foiley-aero",
  "foiley-app",
+ "foiley-avl",
  "foiley-core",
  "foiley-foil",
  "foiley-gui",
  "foiley-plane",
+ "foiley-prop",
  "mimalloc",
  "same-file",
  "serde",
@@ -1578,6 +1605,18 @@ dependencies = [
  "rayon",
  "serde",
  "spade",
+]
+
+[[package]]
+name = "foiley-prop"
+version = "1.3.0"
+dependencies = [
+ "foiley-core",
+ "foiley-foil",
+ "foiley-plane",
+ "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
