@@ -9,7 +9,7 @@ use crate::view3d::camera::Camera;
 use crate::view3d::pick::{panel_base_color, ColorField, SelectionHighlight};
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke};
 use foiley_core::Vec3;
-use foiley_plane::mesh::Mesh;
+use foiley_aero3d::mesh::Mesh;
 
 /// Draw reference grid, filled mesh panels, edges, 3D overlay lines, and hover outline
 /// purely via `egui::Painter`.
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn panel_edges_are_batched_with_the_faces() {
         let project = foiley_app::Project::starter();
-        let mesh = foiley_plane::mesh::build(&project.planes[0], &project.foil_db(), &Default::default()).unwrap();
+        let mesh = foiley_aero3d::mesh::build(&project.planes[0], &project.foil_db(), &Default::default()).unwrap();
         assert!(mesh.panels.len() > 100);
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));

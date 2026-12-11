@@ -9,8 +9,8 @@
 
 use foiley_core::Progress;
 use foiley_foil2d::{analyze, AnalysisSettings, Foil, Sweep};
-use foiley_plane::analysis::{PolarKind, Range};
-use foiley_plane::{run_polar, Method, Plane, PlanePolarDef};
+use foiley_aero3d::analysis::{PolarKind, Range};
+use foiley_aero3d::{run_polar, Method, Plane, PlanePolarDef};
 use foiley_app::Project;
 use std::path::{Path, PathBuf};
 
@@ -61,14 +61,14 @@ fn glider_xml() -> Project {
 fn review_rect() -> Project {
     let mut p = Project::new("review rectangle");
     let f = Foil::naca("0012").unwrap();
-    let mut root = foiley_plane::WingSection::new(0.0, 1.0, 0.0, &f.name);
+    let mut root = foiley_aero3d::WingSection::new(0.0, 1.0, 0.0, &f.name);
     root.nx = 3;
     root.ny = 8;
-    let tip = foiley_plane::WingSection::new(4.0, 1.0, 0.0, &f.name);
+    let tip = foiley_aero3d::WingSection::new(4.0, 1.0, 0.0, &f.name);
     p.planes.push(Plane {
         name: "review rectangle".into(),
         description: String::new(),
-        wings: vec![foiley_plane::Wing::new("wing", foiley_plane::WingKind::Main, vec![root, tip])],
+        wings: vec![foiley_aero3d::Wing::new("wing", foiley_aero3d::WingKind::Main, vec![root, tip])],
         fuses: vec![],
         point_masses: vec![],
     });
@@ -84,7 +84,7 @@ fn flapped() -> Project {
     let mut ef = Foil::naca("0009").unwrap();
     ef.name = "elevator 0009".into();
     ef.hinge = Some((0.7, 0.5));
-    for w in p.planes[0].wings.iter_mut().filter(|w| w.kind == foiley_plane::WingKind::Elevator) {
+    for w in p.planes[0].wings.iter_mut().filter(|w| w.kind == foiley_aero3d::WingKind::Elevator) {
         for s in &mut w.sections {
             s.foil_left = ef.name.clone();
             s.foil_right = ef.name.clone();

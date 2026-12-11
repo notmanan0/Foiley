@@ -5,7 +5,7 @@ mod body_list;
 use body_list::{apply, selected, selected_mut, BodyAction};
 use foiley_app::CadImportResult;
 use foiley_core::Vec3;
-use foiley_plane::geom::Plane;
+use foiley_aero3d::geom::Plane;
 
 /// A closed octahedron, in millimetres.
 fn octahedron_mm() -> Vec<[Vec3; 3]> {

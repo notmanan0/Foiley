@@ -37,7 +37,7 @@ impl App {
 
     /// Check whether `origin` still points to a valid source plane, wing,
     /// matching wing section foil, and 3D polar definition.
-    pub(crate) fn validate_rerun_origin(&self, origin: &SectionOptimOrigin, base_name: &str) -> Result<(foiley_plane::Plane, foiley_plane::PlanePolarDef, usize, String), String> {
+    pub(crate) fn validate_rerun_origin(&self, origin: &SectionOptimOrigin, base_name: &str) -> Result<(foiley_aero3d::Plane, foiley_aero3d::PlanePolarDef, usize, String), String> {
         let source_plane = self
             .project
             .planes
@@ -50,8 +50,8 @@ impl App {
             .and_then(|p| p.def.clone())
             .or_else(|| origin.polar_def.clone())
             .ok_or_else(|| format!("source 3D polar '{}' definition is no longer available", origin.polar_name))?;
-        let target_wing = if def.method == foiley_plane::Method::Llt && origin.wing == 0 {
-            source_plane.wings.iter().position(|w| w.kind == foiley_plane::WingKind::Main).unwrap_or(0)
+        let target_wing = if def.method == foiley_aero3d::Method::Llt && origin.wing == 0 {
+            source_plane.wings.iter().position(|w| w.kind == foiley_aero3d::WingKind::Main).unwrap_or(0)
         } else {
             origin.wing
         };

@@ -24,7 +24,7 @@ snap = ["eframe/accesskit", "dep:egui_kittest", "dep:egui-wgpu", "dep:font8x8", 
 [dependencies]
 foiley-core = { path = "../../crates/core" }
 foiley-foil2d = { path = "../../crates/foil2d" }
-foiley-plane = { path = "../../crates/plane" }
+foiley-aero3d = { path = "../../crates/aero3d" }
 foiley-app = { path = "../../crates/app" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

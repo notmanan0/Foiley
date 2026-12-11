@@ -931,11 +931,11 @@ impl Runner<'_> {
 
 /// The main wing of `plane` (else its first wing) and its index, for the
 /// presets that aim at its mid-span.
-fn main_wing(plane: &foiley_plane::Plane) -> Result<(usize, &foiley_plane::geom::Wing), SnapError> {
+fn main_wing(plane: &foiley_aero3d::Plane) -> Result<(usize, &foiley_aero3d::geom::Wing), SnapError> {
     let wings = &plane.wings;
     let main = wings
         .iter()
-        .position(|wing| wing.kind == foiley_plane::geom::WingKind::Main)
+        .position(|wing| wing.kind == foiley_aero3d::geom::WingKind::Main)
         .unwrap_or(0);
     wings
         .get(main)
@@ -958,7 +958,7 @@ mod tests {
 
     #[test]
     fn a_plane_without_wings_has_no_mid_span_to_aim_at() {
-        let mut plane = foiley_plane::Plane::default_plane("NACA 2412", "NACA 0009");
+        let mut plane = foiley_aero3d::Plane::default_plane("NACA 2412", "NACA 0009");
         assert_eq!(main_wing(&plane).unwrap().0, 0);
         plane.wings.rotate_left(1);
         assert_eq!(main_wing(&plane).unwrap().0, 2, "the main wing is found wherever it is");

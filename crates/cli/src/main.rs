@@ -21,9 +21,9 @@ use foiley_foil2d::batch::BatchCase;
 use foiley_foil2d::foil::Paneling;
 use foiley_foil2d::{AnalysisSettings, Foil, FoilPolar, Sweep};
 use foiley_foil2d::gen::naca;
-use foiley_plane::analysis::{ElevatorTrim, Method, PolarKind, Range, RefDims};
-use foiley_plane::geom::Inertia;
-use foiley_plane::{Plane, PlanePolar, PlanePolarDef};
+use foiley_aero3d::analysis::{ElevatorTrim, Method, PolarKind, Range, RefDims};
+use foiley_aero3d::geom::Inertia;
+use foiley_aero3d::{Plane, PlanePolar, PlanePolarDef};
 use progress_ui::Ui;
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -954,9 +954,6 @@ enum PlaneCmd {
         /// number of Re values for automatic 2D polar meshes (0 = never compute missing polars)
         #[arg(long, default_value_t = 6)]
         auto_polars: usize,
-        /// LLT stations
-        #[arg(long, default_value_t = 40)]
-        llt_stations: usize,
         /// span distribution output (CSV, one block per point)
         #[arg(long)]
         strips: Option<PathBuf>,
@@ -1124,7 +1121,7 @@ fn strips_csv(p: &PlanePolar) -> String {
         for r in &o.strips {
             s.push_str(&format!(
                 "{:.3},{:.3},{:.3},{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.4},{:.0},{:.4},{:.4},{:.5},{:.4},{:.4},{},{}\n",
-                o.alpha, o.velocity, o.ctrl, r.wing, r.span_pos, r.chord, r.cl, r.cdi, r.cdv, r.ai, r.re, r.xtr_top, r.xtr_bot, r.gamma, r.lift_per_span, r.bending, r.out_of_polar, foiley_plane::foildb::Envelope::from_u8(r.envelope).label()
+                o.alpha, o.velocity, o.ctrl, r.wing, r.span_pos, r.chord, r.cl, r.cdi, r.cdv, r.ai, r.re, r.xtr_top, r.xtr_bot, r.gamma, r.lift_per_span, r.bending, r.out_of_polar, foiley_aero3d::foildb::Envelope::from_u8(r.envelope).label()
             ));
         }
     }
@@ -1190,7 +1187,7 @@ fn run_job(mgr: &mut JobManager, ui: &mut Ui, title: &str, kind: JobKind) -> Res
 }
 
 fn ensure_polars(mgr: &mut JobManager, ui: &mut Ui, proj: &mut Project, plane: &Plane, def: &PlanePolarDef, count: usize) -> Result<(), String> {
-    if !(def.viscous || def.method == Method::Llt) || count == 0 {
+    if !def.viscous || count == 0 {
         return Ok(());
     }
     let db = proj.foil_db();
@@ -1286,15 +1283,15 @@ fn real_main() -> Result<(), String> {
     match cmd {
         Cmd::Xfoil { file } => legacy::run(file, cli.verbose),
         Cmd::Avl { file, mass, run, exec, json } => {
-            let mut sess = foiley_avl::AvlSession::default();
+            let mut sess = foiley_aero3d::avl::AvlSession::default();
             if let Some(ref f) = file {
                 let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
                 if ext == "foiley" || ext == "json" {
                     let proj = Project::load(f)?;
                     let plane = proj.planes.first().ok_or("project contains no planes")?;
                     let db = proj.foil_db();
-                    sess.aircraft = Some(foiley_avl::plane_to_avl(plane, &db, 0.0, None));
-                    sess.mass = Some(foiley_avl::plane_to_mass(plane, &db, 1.225));
+                    sess.aircraft = Some(foiley_aero3d::avl::plane_to_avl(plane, &db, 0.0, None));
+                    sess.mass = Some(foiley_aero3d::avl::plane_to_mass(plane, &db, 1.225));
                     sess.apply_mass_to_cases();
                 } else {
                     sess.load_avl_file(f)?;
@@ -1309,14 +1306,14 @@ fn real_main() -> Result<(), String> {
             if exec {
                 let ac = sess.aircraft.as_ref().ok_or("AVL --exec requires an input file")?;
                 let case = &sess.cases[sess.cur_case];
-                let lat = foiley_avl::AvlLattice::build(ac, Some(case.mach))?;
-                let sys = foiley_avl::AvlSystem::build(lat, &foiley_core::Progress::none())?;
-                let (st, sol) = foiley_avl::solve_run_case(&sys, case)?;
-                let derivs = foiley_avl::compute_derivatives(&sys, &st);
+                let lat = foiley_aero3d::avl::AvlLattice::build(ac, Some(case.mach))?;
+                let sys = foiley_aero3d::avl::AvlSystem::build(lat, &foiley_core::Progress::none())?;
+                let (st, sol) = foiley_aero3d::avl::solve_run_case(&sys, case)?;
+                let derivs = foiley_aero3d::avl::compute_derivatives(&sys, &st);
                 let dyn_sys = case
                     .inertia
                     .or_else(|| sess.mass.as_ref().map(|m| m.lumped()))
-                    .and_then(|lm| if lm.mass > 0.0 { foiley_avl::build_dynamics(&sys, case, lm, &sol, &derivs).ok() } else { None });
+                    .and_then(|lm| if lm.mass > 0.0 { foiley_aero3d::avl::build_dynamics(&sys, case, lm, &sol, &derivs).ok() } else { None });
                 if json {
                     let payload = serde_json::json!({
                         "solution": sol,
@@ -1325,14 +1322,14 @@ fn real_main() -> Result<(), String> {
                     });
                     println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 } else {
-                    print!("{}", foiley_avl::output::format_ft(&sys, &sol));
-                    print!("{}", foiley_avl::output::format_st(&derivs));
+                    print!("{}", foiley_aero3d::avl::output::format_ft(&sys, &sol));
+                    print!("{}", foiley_aero3d::avl::output::format_st(&derivs));
                     if !sol.hinge_moments.is_empty() {
-                        print!("{}", foiley_avl::output::format_hm(&sol));
+                        print!("{}", foiley_aero3d::avl::output::format_hm(&sol));
                     }
-                    print!("{}", foiley_avl::output::format_vm(&sol));
+                    print!("{}", foiley_aero3d::avl::output::format_vm(&sol));
                     if let Some(ref d) = dyn_sys {
-                        print!("{}", foiley_avl::output::format_eig(d));
+                        print!("{}", foiley_aero3d::avl::output::format_eig(d));
                     }
                 }
             } else {
@@ -1890,23 +1887,23 @@ fn real_main() -> Result<(), String> {
                 let (proj, plane) = load_plane(&src)?;
                 let db = proj.foil_db();
                 if let Some(p) = &avl {
-                    publish(p, foiley_plane::export::avl(&plane, &db, 0.0).as_bytes(), &[&plane_in])?;
+                    publish(p, foiley_aero3d::export::avl(&plane, &db, 0.0).as_bytes(), &[&plane_in])?;
                     let dir = p.parent().unwrap_or(Path::new("."));
-                    for (name, text) in foiley_plane::export::avl_foil_files(&plane, &proj.foils) {
+                    for (name, text) in foiley_aero3d::export::avl_foil_files(&plane, &proj.foils) {
                         publish(&dir.join(name), text.as_bytes(), &[&plane_in, &avl, &mass, &stl, &xml])?;
                     }
                     eprintln!("  wrote {}", p.display());
                 }
                 if let Some(p) = &mass {
-                    publish(p, foiley_plane::export::avl_mass(&plane, &db).as_bytes(), &[&plane_in])?;
+                    publish(p, foiley_aero3d::export::avl_mass(&plane, &db).as_bytes(), &[&plane_in])?;
                     eprintln!("  wrote {}", p.display());
                 }
                 if let Some(p) = &stl {
-                    publish(p, &foiley_plane::export::stl_mesh(&plane, &db, !thin).map_err(|e| e.to_string())?, &[&plane_in])?;
+                    publish(p, &foiley_aero3d::export::stl_mesh(&plane, &db, !thin).map_err(|e| e.to_string())?, &[&plane_in])?;
                     eprintln!("  wrote {}", p.display());
                 }
                 if let Some(p) = &xml {
-                    publish(p, foiley_plane::xml::write_plane(&plane).as_bytes(), &[&plane_in])?;
+                    publish(p, foiley_aero3d::xml::write_plane(&plane).as_bytes(), &[&plane_in])?;
                     eprintln!("  wrote {}", p.display());
                 }
             }
@@ -1936,7 +1933,7 @@ fn real_main() -> Result<(), String> {
                 proj.save(&save)?;
                 eprintln!("  saved {}", save.display());
             }
-            PlaneCmd::Analyze { src, ptype, method, free_wake, wake_nseg, wake_relax, wake_tol, response, response_amp, response_time, response_out, range, speed, alpha, beta, list, inviscid, altitude, water, mass, cog, ground, derivatives, strict_envelope, flaps, gains, elevator, reference, auto_polars, llt_stations, strips, save, out } => {
+            PlaneCmd::Analyze { src, ptype, method, free_wake, wake_nseg, wake_relax, wake_tol, response, response_amp, response_time, response_out, range, speed, alpha, beta, list, inviscid, altitude, water, mass, cog, ground, derivatives, strict_envelope, flaps, gains, elevator, reference, auto_polars, strips, save, out } => {
                 // --save may name the input project (the polar is added to it);
                 // the other outputs may not overwrite either
                 let plane_in = Some(src.plane.clone());
@@ -1954,19 +1951,25 @@ fn real_main() -> Result<(), String> {
                     "9" => PolarKind::TrimmedGlide,
                     _ => return Err("--type must be t1..t9".into()),
                 };
+                let mut viscous = !inviscid;
                 let method = match method.to_lowercase().as_str() {
-                    "llt" => Method::Llt,
                     "vlm1" => Method::Vlm1,
                     "vlm2" | "vlm" => Method::Vlm2,
-                    "panel" | "panels" | "3dpanel" => Method::Panel,
-                    "tripanel" | "triangles" | "tri" => Method::TriPanel,
-                    "trilinear" => Method::TriLinear,
-                    m => return Err(format!("unknown method '{m}' (llt, vlm1, vlm2, panel, tripanel, trilinear)")),
+                    "panelp1" | "p1" | "trilinear" => Method::PanelP1,
+                    "llt" => {
+                        eprintln!("note: the lifting line (LLT) is retired; running viscous VLM2");
+                        viscous = true;
+                        Method::Vlm2
+                    }
+                    "panel" | "panels" | "3dpanel" | "tripanel" | "triangles" | "tri" => {
+                        eprintln!("note: the constant-doublet panel methods are retired; running PanelP1 (linear doublets)");
+                        Method::PanelP1
+                    }
+                    m => return Err(format!("unknown method '{m}' (vlm1, vlm2, panelp1)")),
                 };
                 let (a, b, s) = parse_range(range.as_deref().unwrap_or("-4:10:1"))?;
                 let fluid = if water { Fluid::water() } else { let air = isa(altitude, 0.0); Fluid { rho: air.rho, mu: air.mu, a: air.a } };
-                let mut def = PlanePolarDef { kind, method, velocity: speed, alpha, beta, range: Range { from: a, to: b, step: s }, viscous: !inviscid, fluid, ground_height: ground, derivatives, ..Default::default() };
-                def.llt.stations = llt_stations;
+                let mut def = PlanePolarDef { kind, method, velocity: speed, alpha, beta, range: Range { from: a, to: b, step: s }, viscous, fluid, ground_height: ground, derivatives, ..Default::default() };
                 def.free_wake = free_wake;
                 def.wake_nseg = wake_nseg;
                 def.wake_relax = wake_relax;
@@ -2033,7 +2036,7 @@ fn real_main() -> Result<(), String> {
                     }
                     def.inertia = Some(i);
                 }
-                use foiley_plane::analysis::ControlTarget;
+                use foiley_aero3d::analysis::ControlTarget;
                 for f in &flaps {
                     let v = parse_list(f)?;
                     if v.len() != 3 {
@@ -2062,7 +2065,7 @@ fn real_main() -> Result<(), String> {
                     };
                     write_out(&out, &text, &[&plane_in, &save])?;
                     if let Some(spec) = &response {
-                        use foiley_plane::stability::{forced_response, ControlInput};
+                        use foiley_aero3d::stability::{forced_response, ControlInput};
                         let (kind, arg) = spec.split_once(':').unwrap_or((spec.as_str(), "0.5"));
                         let a: f64 = arg.parse().map_err(|_| "bad --response argument")?;
                         let input = match kind {
@@ -2344,7 +2347,7 @@ fn extract_3d_station_regimes(
     polar: &PlanePolar,
     wing: usize,
     station: Option<&str>,
-) -> Result<(foiley_plane::WingStation, Vec<foiley_plane::StationPoint>), String> {
+) -> Result<(foiley_aero3d::WingStation, Vec<foiley_aero3d::StationPoint>), String> {
     let plane = proj.planes.iter().find(|pl| pl.name == polar.plane);
     let stations = polar.wing_stations(plane, wing);
     if stations.is_empty() {

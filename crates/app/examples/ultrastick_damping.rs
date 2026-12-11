@@ -4,7 +4,7 @@ mod avl;
 use foiley_app::Project;
 use foiley_core::linalg::{DenseMatrix, Lu};
 use foiley_core::{Progress, Vec3};
-use foiley_plane::{geom::WingKind, mesh, stability, vlm::VlmSystem};
+use foiley_aero3d::{geom::WingKind, mesh, stability, vlm::VlmSystem};
 use serde_json::json;
 use std::path::Path;
 

@@ -5,7 +5,7 @@
 
 use foiley_app::jobs::{CadFormat, CadImport, JobKind, JobManager, JobOutput, JobStatus};
 use foiley_core::{LogLevel, Vec3};
-use foiley_plane::{Fuse, Plane};
+use foiley_aero3d::{Fuse, Plane};
 
 const BOX_STEP: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));#2=CARTESIAN_POINT('',(0.,1.,0.));#3=CARTESIAN_POINT('',(1.,0.,0.));#4=CARTESIAN_POINT('',(1.,1.,0.5));\n\
@@ -37,7 +37,7 @@ fn f024_cad_import_is_job() {
     assert!(msg.contains("foiley-import"), "{msg}");
 
     // an STL body fills the requested body and keeps body 0
-    let tet = foiley_plane::cad::write_stl(&[[Vec3::ZERO, Vec3::Y, Vec3::X], [Vec3::ZERO, Vec3::X, Vec3::Z], [Vec3::X, Vec3::Y, Vec3::Z], [Vec3::ZERO, Vec3::Z, Vec3::Y]], "tet");
+    let tet = foiley_aero3d::cad::write_stl(&[[Vec3::ZERO, Vec3::Y, Vec3::X], [Vec3::ZERO, Vec3::X, Vec3::Z], [Vec3::X, Vec3::Y, Vec3::Z], [Vec3::ZERO, Vec3::Z, Vec3::Y]], "tet");
     let good = m.submit("import part.stl", JobKind::CadImport(request(CadFormat::Stl, &tet, 1)));
     assert_eq!(m.wait(good.id, |_| {}), JobStatus::Done);
     let Some(JobOutput::CadImport(r)) = good.take_output() else { panic!("expected a CAD import output") };
@@ -54,7 +54,7 @@ fn f024_cad_import_is_job() {
             let x = i as f64 * 1e-3;
             [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1e-3, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)]
         }).collect();
-        foiley_plane::cad::write_stl(&t, "big")
+        foiley_aero3d::cad::write_stl(&t, "big")
     };
     let j = m.submit("import big.stl", JobKind::CadImport(request(CadFormat::Stl, &big, 0)));
     j.cancel();

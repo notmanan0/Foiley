@@ -2,8 +2,8 @@
 //! tests/data/interchange/make_minimal.py), and the conversion report.
 use foiley_import::legacy_io::{import_into, read_any, ConversionReport};
 use foiley_app::Project;
-use foiley_plane::analysis::{Method, PolarKind, RefDims};
-use foiley_plane::WingKind;
+use foiley_aero3d::analysis::{Method, PolarKind, RefDims};
+use foiley_aero3d::WingKind;
 use std::path::PathBuf;
 
 fn data(name: &str) -> PathBuf {

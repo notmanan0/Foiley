@@ -15,7 +15,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use clap::Parser;
 use foiley_app::Project;
 use foiley_core::Progress;
-use foiley_plane::cad::Tri;
+use foiley_aero3d::cad::Tri;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -75,7 +75,7 @@ fn step(cli: &Cli) -> Result<serde_json::Value, String> {
         write_json(&cli.out, &foiley_app::companion::StepWire { triangles: tris, notes })?;
     } else {
         let name = cli.input.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        std::fs::write(&cli.out, foiley_plane::cad::write_stl(&tris, &name)).map_err(|e| format!("{}: {e}", cli.out.display()))?;
+        std::fs::write(&cli.out, foiley_aero3d::cad::write_stl(&tris, &name)).map_err(|e| format!("{}: {e}", cli.out.display()))?;
         if !cli.json_report {
             eprintln!("{}: {} triangles{}", cli.input.display(), tris.len(), notes.iter().map(|n| format!("; {n}")).collect::<String>());
         }

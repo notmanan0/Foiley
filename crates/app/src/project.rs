@@ -1,7 +1,7 @@
 //! Project model and file exchange.
 
 use foiley_foil2d::{Foil, FoilPolar};
-use foiley_plane::{FoilDb, Plane, PlanePolar};
+use foiley_aero3d::{FoilDb, Plane, PlanePolar};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -98,31 +98,12 @@ impl Project {
     /// Save atomically (write to an exclusively created sibling temp file,
     /// then rename).  Always writes the current format.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
         if is_device_path(path) {
             return Err(format!("{}: cannot save a project to a device", path.display()));
         }
         if path.is_dir() {
             return Err(format!("{}: is a directory", path.display()));
         }
-        let stem = path
-            .file_name()
-            .ok_or_else(|| format!("{}: not a file name", path.display()))?
-            .to_string_lossy();
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let pid = std::process::id();
-        let (file, tmp) = loop {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!(".{stem}.{pid}.{seq}.tmp"));
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-                Ok(f) => break (f, candidate),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("{}: {e}", candidate.display())),
-            }
-        };
         #[derive(Serialize)]
         struct ProjectWire<'a> {
             format: u32,
@@ -132,31 +113,15 @@ impl Project {
             planes: &'a [Plane],
             plane_polars: &'a [PlanePolar],
         }
-        let write_res = (|| -> Result<(), String> {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            if self.format == FORMAT_VERSION {
-                serde_json::to_writer(&mut writer, self).map_err(|e| e.to_string())?;
-            } else {
-                let wire = ProjectWire {
-                    format: FORMAT_VERSION,
-                    name: &self.name,
-                    foils: &self.foils,
-                    foil_polars: &self.foil_polars,
-                    planes: &self.planes,
-                    plane_polars: &self.plane_polars,
-                };
-                serde_json::to_writer(&mut writer, &wire).map_err(|e| e.to_string())?;
-            }
-            writer.flush().map_err(|e| format!("{}: {e}", tmp.display()))
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {e}", path.display())
-        })
+        let wire = ProjectWire {
+            format: FORMAT_VERSION,
+            name: &self.name,
+            foils: &self.foils,
+            foil_polars: &self.foil_polars,
+            planes: &self.planes,
+            plane_polars: &self.plane_polars,
+        };
+        atomic_write_with(path, |w| serde_json::to_writer(w, &wire).map_err(|e| e.to_string()))
     }
 
     pub fn foil(&self, name: &str) -> Option<&Foil> {
@@ -165,18 +130,42 @@ impl Project {
 
     /// Unique name derived from `base`.
     pub fn unique_foil_name(&self, base: &str) -> String {
-        if self.foil(base).is_none() {
-            return base.to_string();
-        }
-        (2..).map(|i| format!("{base} ({i})")).find(|n| self.foil(n).is_none()).unwrap()
+        unique_name(base, |n| self.foil(n).is_some())
     }
 
     /// Unique plane name derived from `base`.
     pub fn unique_plane_name(&self, base: &str) -> String {
-        if self.planes.iter().all(|p| p.name != base) {
-            return base.to_string();
+        unique_name(base, |n| self.planes.iter().any(|p| p.name == n))
+    }
+
+    /// Load missing foils referenced by `plane` from `dirs` (`.dat` files) or generate NACA designations.
+    /// Returns the list of newly added foil labels.
+    pub fn ensure_plane_foils(&mut self, plane: &Plane, dirs: &[&Path]) -> Vec<String> {
+        let mut loaded = Vec::new();
+        for name in plane.foil_names() {
+            if self.foil(&name).is_some() {
+                continue;
+            }
+            let mut found = false;
+            for dir in dirs {
+                let f = dir.join(format!("{name}.dat"));
+                if let Ok(mut foil) = Foil::load(&f) {
+                    foil.name = name.clone();
+                    self.foils.push(foil);
+                    loaded.push(name.clone());
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if let Some(Ok(mut f)) = foiley_foil2d::gen::naca::foil_from_name(&name) {
+                    f.name = name.clone();
+                    self.foils.push(f);
+                    loaded.push(format!("{name} (generated)"));
+                }
+            }
         }
-        (2..).map(|i| format!("{base} ({i})")).find(|n| self.planes.iter().all(|p| p.name != *n)).unwrap()
+        loaded
     }
 
     /// Add or replace a foil (by name).  Replacing a foil's coordinates
@@ -262,7 +251,7 @@ impl Project {
     pub fn import_fuselage(&mut self, path: &Path, plane: usize, scale: Option<f64>, target_triangles: usize) -> Result<String, String> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let (mut tris, mut notes) = match ext.as_str() {
-            "stl" => (foiley_plane::cad::read_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?, vec![]),
+            "stl" => (foiley_aero3d::cad::read_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?, vec![]),
             "step" | "stp" => crate::companion::step_triangles(path, target_triangles, &foiley_core::Progress::none())?,
             _ => return Err("fuselage files must be .stl, .step or .stp".into()),
         };
@@ -277,7 +266,7 @@ impl Project {
         let n = tris.len();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Fuselage".into());
         let pl = self.planes.get_mut(plane).ok_or("no such plane")?;
-        let f = foiley_plane::Fuse::from_triangles(&name, tris, 0.0);
+        let f = foiley_aero3d::Fuse::from_triangles(&name, tris, 0.0);
         let len = f.length();
         pl.fuses.clear();
         pl.fuses.push(f);
@@ -307,65 +296,17 @@ impl Project {
     /// (XFoil polar), .foiley/.json (project, merged).  Returns a summary.
     pub fn import(&mut self, path: &Path) -> Result<String, String> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if matches!(ext.as_str(), "xfl" | "fl5" | "plr") {
-                let imp = crate::interchange::read_interchange(path)?;
-                let (nf, np, npl) = (imp.foils.len(), imp.polars.len(), imp.planes.len());
-                let mut skipped = 0;
-                for f in imp.foils {
-                    // keep names: planes and polars reference foils by name
-                    if self.foil(&f.name).is_none() {
-                        self.foils.push(f);
-                    } else {
-                        skipped += 1;
-                    }
-                }
-                for q in imp.polars {
-                    self.add_foil_polar(q);
-                }
-                for mut pl in imp.planes {
-                    if self.planes.iter().any(|p| p.name == pl.name) {
-                        pl.name = format!("{} (imported)", pl.name);
-                    }
-                    self.planes.push(pl);
-                }
-                let mut msg = format!("{nf} foils, {np} polars, {npl} planes from {}", path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
-                if skipped > 0 {
-                    msg.push_str(&format!(" ({skipped} foils already present were kept)"));
-                }
-                for w in imp.warnings.iter().take(5) {
-                    msg.push_str(&format!("; {w}"));
-                }
-            return Ok(msg);
+        if matches!(ext.as_str(), "xfl" | "fl5" | "plr" | "avl") {
+            let rep = crate::interchange::import_into(self, path)?;
+            return Ok(rep.text());
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         match ext.as_str() {
             "xml" => {
-                let mut pl = foiley_plane::xml::read_plane(&text).map_err(|e| e.to_string())?;
-                // load foils referenced as files next to the xml
+                let mut pl = foiley_aero3d::xml::read_plane(&text).map_err(|e| e.to_string())?;
                 let dir = path.parent().unwrap_or(Path::new("."));
-                let mut loaded = Vec::new();
-                for name in pl.foil_names() {
-                    if self.foil(&name).is_none() {
-                        let f = dir.join(format!("{name}.dat"));
-                        if let Ok(foil) = Foil::load(&f) {
-                            let mut foil = foil;
-                            foil.name = name.clone();
-                            self.foils.push(foil);
-                            loaded.push(name);
-                        }
-                    }
-                }
-                // NACA designations can be generated
-                for name in pl.foil_names() {
-                    if self.foil(&name).is_none() {
-                        if let Some(Ok(mut f)) = foiley_foil2d::gen::naca::foil_from_name(&name) {
-                            f.name = name.clone();
-                            self.foils.push(f);
-                            loaded.push(format!("{name} (generated)"));
-                        }
-                    }
-                }
+                let loaded = self.ensure_plane_foils(&pl, &[dir]);
                 let missing: Vec<String> = pl.foil_names().into_iter().filter(|n| self.foil(n).is_none()).collect();
                 if self.planes.iter().any(|p| p.name == pl.name) {
                     pl.name = format!("{} (imported)", pl.name);
@@ -409,9 +350,7 @@ impl Project {
                         }
                     }
                     let base = plane.name.clone();
-                    if self.planes.iter().any(|p| p.name == base) {
-                        plane.name = (2..).map(|i| format!("{base} ({i})")).find(|name| self.planes.iter().all(|p| p.name != *name)).unwrap();
-                    }
+                    plane.name = self.unique_plane_name(&base);
                     plane_names.insert(base, plane.name.clone());
                     self.planes.push(plane);
                 }
@@ -433,7 +372,55 @@ impl Project {
     }
 }
 
-fn is_device_path(path: &Path) -> bool {
+fn unique_name(base: &str, exists: impl Fn(&str) -> bool) -> String {
+    if !exists(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| format!("{base} ({i})")).find(|n| !exists(n)).unwrap()
+}
+
+/// Write `path` atomically through an exclusively created temporary sibling and rename.
+pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let stem = path.file_name().ok_or_else(|| format!("{}: not a file name", path.display()))?.to_string_lossy();
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let (file, tmp) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{stem}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
+        }
+    };
+    let write_res = (|| -> Result<(), String> {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        write(&mut writer)?;
+        writer.flush().map_err(|e| format!("{}: {e}", tmp.display()))
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// Write raw `bytes` to `path` atomically (direct write for devices/pipes).
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if is_device_path(path) {
+        return std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    atomic_write_with(path, |w| w.write_all(bytes).map_err(|e| format!("{}: {e}", path.display())))
+}
+
+pub fn is_device_path(path: &Path) -> bool {
     let reserved = cfg!(windows)
         && path
             .file_name()

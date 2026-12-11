@@ -14,7 +14,7 @@ pub mod surfaces;
 pub mod tessellate;
 pub mod trim;
 
-pub use foiley_plane::cad::{basis_span, bspline_basis, ders_basis, orient_indexed, NurbsSurface, Tri, MAX_DEGREE};
+pub use foiley_aero3d::cad::{basis_span, bspline_basis, ders_basis, orient_indexed, NurbsSurface, Tri, MAX_DEGREE};
 pub use surfaces::{Curve, Frame, Surface};
 pub use tessellate::{import_step, CadMesh, FaceMesh, StepImport};
 pub use trim::{Domain, Model, ParamLoop, StepOptions};
@@ -120,7 +120,7 @@ mod tests {
         let area: f64 = t.iter().map(|t| 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).norm()).sum();
         // hyperbolic paraboloid z = u v over the unit square
         assert!((area - 1.2807).abs() < 2e-3, "{area}");
-        let (lo, hi) = foiley_plane::cad::bbox(&t);
+        let (lo, hi) = foiley_aero3d::cad::bbox(&t);
         assert!((hi.z - 1.0).abs() < 1e-12 && lo.z.abs() < 1e-12);
     }
 }

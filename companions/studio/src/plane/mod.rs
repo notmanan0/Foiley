@@ -17,11 +17,11 @@ use foiley_app::{CadFormat, CadImport, JobId, JobKind, JobManager};
 use foiley_core::atmosphere::{isa, Fluid};
 use foiley_core::hash::Hash32;
 use foiley_core::{Spacing, Vec3};
-use foiley_plane::analysis::{ControlRange, ControlTarget, ElevatorTrim, ExtraDrag, Method, PlaneOpp, PolarKind, Range, RefDims, Setting, StripResult};
-use foiley_plane::geom::{FuseFrame, PointMass, Wing, WingKind, WingSection};
-use foiley_plane::mesh::{Mesh, MeshOptions};
-use foiley_plane::stability::{modal_initial_state, time_response};
-use foiley_plane::{Plane, PlanePolar, PlanePolarDef};
+use foiley_aero3d::analysis::{ControlRange, ControlTarget, ElevatorTrim, ExtraDrag, Method, PlaneOpp, PolarKind, Range, RefDims, Setting, StripResult};
+use foiley_aero3d::geom::{FuseFrame, PointMass, Wing, WingKind, WingSection};
+use foiley_aero3d::mesh::{Mesh, MeshOptions};
+use foiley_aero3d::stability::{modal_initial_state, time_response};
+use foiley_aero3d::{Plane, PlanePolar, PlanePolarDef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
@@ -350,7 +350,7 @@ fn point_mesh_options(def: &PlanePolarDef, ctrl: f64) -> (MeshOptions, bool) {
         _ => {}
     }
     let has_deflection = extra_flaps.values().any(|v| v.abs() > 1e-12) || tilts.values().any(|v| v.abs() > 1e-12);
-    (foiley_plane::analysis::mesh_options(def, &extra_flaps, &tilts), has_deflection)
+    (foiley_aero3d::analysis::mesh_options(def, &extra_flaps, &tilts), has_deflection)
 }
 
 /// Robust 2nd/98th percentile range over finite `Cp` values. Returns `None` if
@@ -812,10 +812,10 @@ mod view3d_analysis_regressions {
     use foiley_app::{JobManager, Project};
     use foiley_core::progress::Progress;
     use foiley_foil2d::Foil;
-    use foiley_plane::analysis::{Range, run_polar};
-    use foiley_plane::provenance::mesh_hash;
+    use foiley_aero3d::analysis::{Range, run_polar};
+    use foiley_aero3d::provenance::mesh_hash;
 
-    fn coarse_plane_and_db() -> (Plane, foiley_plane::FoilDb, Foil) {
+    fn coarse_plane_and_db() -> (Plane, foiley_aero3d::FoilDb, Foil) {
         let foil = Foil::naca("2412").unwrap();
         let mut plane = Plane::default_plane(&foil.name, &foil.name);
         for wing in &mut plane.wings {
@@ -843,8 +843,8 @@ mod view3d_analysis_regressions {
 
         let polar = run_polar(&plane, &db, &def, &Progress::none(), &|_| {}).unwrap();
         let opp = &polar.points[0];
-        let opts = foiley_plane::analysis::mesh_options(&def, &HashMap::new(), &HashMap::new());
-        let mesh = foiley_plane::mesh::build(&plane, &db, &opts).unwrap();
+        let opts = foiley_aero3d::analysis::mesh_options(&def, &HashMap::new(), &HashMap::new());
+        let mesh = foiley_aero3d::mesh::build(&plane, &db, &opts).unwrap();
 
         // Exact plane + mesh verifies cleanly.
         let hash = mesh_hash(&mesh);
@@ -858,7 +858,7 @@ mod view3d_analysis_regressions {
         // Same-count geometry edit (changing twist preserves exact panel & strip counts) is rejected.
         let mut edited = plane.clone();
         edited.wings[0].sections[0].twist += 3.0;
-        let edited_mesh = foiley_plane::mesh::build(&edited, &db, &opts).unwrap();
+        let edited_mesh = foiley_aero3d::mesh::build(&edited, &db, &opts).unwrap();
         assert_eq!(edited_mesh.panels.len(), mesh.panels.len());
         assert_eq!(edited_mesh.strips.len(), mesh.strips.len());
         assert!(verify_analysis_mesh_match(&edited, &polar, opp, &edited_mesh, mesh_hash(&edited_mesh), None).is_err());
@@ -871,7 +871,7 @@ mod view3d_analysis_regressions {
         project2.foils.push(sym);
         project2.planes.push(plane.clone());
         let db2 = project2.foil_db();
-        let foil_swapped_mesh = foiley_plane::mesh::build(&plane, &db2, &opts).unwrap();
+        let foil_swapped_mesh = foiley_aero3d::mesh::build(&plane, &db2, &opts).unwrap();
         assert_eq!(foil_swapped_mesh.panels.len(), mesh.panels.len());
         assert!(verify_analysis_mesh_match(&plane, &polar, opp, &foil_swapped_mesh, mesh_hash(&foil_swapped_mesh), None).is_err());
 
@@ -923,11 +923,11 @@ mod view3d_analysis_regressions {
     #[test]
     fn llt_overlay_draws_loads_at_the_solver_stations() {
         let (plane, db, _) = coarse_plane_and_db();
-        let mesh = foiley_plane::mesh::build(&plane, &db, &MeshOptions::default()).unwrap();
+        let mesh = foiley_aero3d::mesh::build(&plane, &db, &MeshOptions::default()).unwrap();
         let def = PlanePolarDef { method: Method::Llt, ..Default::default() };
         let manifest = foiley_core::provenance::RunManifest::new(
             foiley_core::provenance::hash_json("foiley.def3d.v1", &def),
-            foiley_plane::provenance::plane_hash(&plane),
+            foiley_aero3d::provenance::plane_hash(&plane),
         );
         let polar = PlanePolar { plane: plane.name.clone(), def: Some(def), manifest: Some(manifest), ..Default::default() };
         let point = PlaneOpp {
@@ -965,7 +965,7 @@ mod view3d_analysis_regressions {
         app.jobs.wait(new, |_| {});
         app.process_jobs();
         let first = app.ensure_base_mesh_hash(options.clone(), &BTreeMap::new()).unwrap();
-        let expected = foiley_plane::mesh::build(&app.project.planes[0], &app.project.foil_db(), &options).unwrap();
+        let expected = foiley_aero3d::mesh::build(&app.project.planes[0], &app.project.foil_db(), &options).unwrap();
         assert_eq!(first, mesh_hash(&expected));
         assert_eq!(app.ensure_base_mesh_hash(options, &BTreeMap::new()), Ok(first));
         assert_eq!(app.jobs.jobs().len(), 2);
@@ -1007,8 +1007,8 @@ mod view3d_analysis_regressions {
     fn overlay_check(app: &App) -> Result<(), &'static str> {
         let polar = &app.project.plane_polars[0];
         let plane = app.project.planes.iter().find(|p| p.name == polar.plane).ok_or("no such plane")?;
-        let options = foiley_plane::analysis::mesh_options(polar.def.as_ref().unwrap(), &HashMap::new(), &HashMap::new());
-        let mesh = foiley_plane::mesh::build(plane, &app.project.foil_db(), &options).unwrap();
+        let options = foiley_aero3d::analysis::mesh_options(polar.def.as_ref().unwrap(), &HashMap::new(), &HashMap::new());
+        let mesh = foiley_aero3d::mesh::build(plane, &app.project.foil_db(), &options).unwrap();
         verify_analysis_mesh_match(plane, polar, &polar.points[0], &mesh, mesh_hash(&mesh), None)
     }
 
@@ -1021,7 +1021,7 @@ mod view3d_analysis_regressions {
         let mut app = App::from_project(project, JobManager::new(1), true);
         let options = MeshOptions::default();
         let none = BTreeMap::new();
-        let expected = mesh_hash(&foiley_plane::mesh::build(&app.project.planes[0], &app.project.foil_db(), &options).unwrap());
+        let expected = mesh_hash(&foiley_aero3d::mesh::build(&app.project.planes[0], &app.project.foil_db(), &options).unwrap());
 
         // "Cancel all" to stop a long analysis while the verification waits
         // for the one compute thread: the mesh is still built, and its hash used
@@ -1068,7 +1068,7 @@ mod view3d_analysis_regressions {
         // a deflected point verifies the undeflected mesh in the background
         let polar = &app.project.plane_polars[0];
         let expected = polar.manifest.as_ref().unwrap().mesh_hash;
-        let options = foiley_plane::analysis::mesh_options(polar.def.as_ref().unwrap(), &HashMap::new(), &HashMap::new());
+        let options = foiley_aero3d::analysis::mesh_options(polar.def.as_ref().unwrap(), &HashMap::new(), &HashMap::new());
         let foils = polar.renamed.foils.clone();
         assert!(!foils.is_empty());
         assert!(app.ensure_base_mesh_hash(options.clone(), &foils).is_err());

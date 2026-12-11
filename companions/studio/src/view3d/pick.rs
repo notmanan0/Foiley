@@ -5,7 +5,7 @@ use crate::view3d::camera::BoundingSphere;
 use crate::widgets::colormap;
 use eframe::egui::Color32;
 use foiley_core::Vec3;
-use foiley_plane::mesh::{Mesh, Panel, PanelKind};
+use foiley_aero3d::mesh::{Mesh, Panel, PanelKind};
 
 /// Which wing or fuselage body is currently highlighted in Plane Design.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

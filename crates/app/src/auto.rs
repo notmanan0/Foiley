@@ -20,9 +20,9 @@ use foiley_core::hash::Hash32;
 use foiley_core::{Progress, Vec3};
 use foiley_foil2d::batch::{re_list_geometric, BatchCase};
 use foiley_foil2d::{AnalysisSettings, Foil, FoilPolar, Sweep};
-use foiley_plane::analysis::{make_system, mesh_options, wind_dir, wind_normal, ControlTarget, Ctx, PolarKind, G};
-use foiley_plane::mesh::build;
-use foiley_plane::{FamilyId, FoilDb, Method, Plane, PlanePolarDef};
+use foiley_aero3d::analysis::{make_system, mesh_options, wind_dir, wind_normal, ControlTarget, Ctx, PolarKind, G};
+use foiley_aero3d::mesh::build;
+use foiley_aero3d::{FamilyId, FoilDb, Method, Plane, PlanePolarDef};
 use std::collections::HashMap;
 
 /// Suffix marking a deflected copy of a foil in an automatic batch.
@@ -381,7 +381,7 @@ pub(crate) fn plan_with_progress(
     foil_defaults: &HashMap<String, AnalysisSettings>,
     progress: &Progress,
 ) -> Result<AutoPlan, String> {
-    if !(def.viscous || def.method == Method::Llt) || count == 0 {
+    if !def.viscous || count == 0 {
         return Ok(AutoPlan::default());
     }
     let cov = required_with_progress(plane, db, def, progress)?;

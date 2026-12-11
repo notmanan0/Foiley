@@ -4,7 +4,7 @@
 //! * flow5 project files (`.fl5`, archive formats 500001 ..= 501000);
 //! * xflr5 / flow5 2D polar files (`.plr`: xflr5 "v1.99+" format 100000+ and
 //!   the flow5 v7 format 500001);
-//! * AVL geometry files (`.avl`, through `foiley_plane::export::import_avl`).
+//! * AVL geometry files (`.avl`, through `foiley_aero3d::export::import_avl`).
 //!
 //! Plane polar *definitions* are imported where they map onto Foiley's
 //! (xflr5 `WPolar`, flow5 v7.50+ `PlanePolar`); their computed points are not.
@@ -50,10 +50,10 @@ use std::path::Path;
 use foiley_core::atmosphere::Fluid;
 use foiley_core::{Spacing, Vec3};
 use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
-use foiley_plane::analysis::{ExtraDrag, Method, PlanePolar, PlanePolarDef, PolarKind, RefDims};
-pub use foiley_plane::export::{ConversionReport, ReportEntry};
-use foiley_plane::geom::{FuseFrame, Inertia, NurbsBody, NurbsFrame};
-use foiley_plane::{Fuse, Plane, PointMass, Wing, WingKind, WingSection};
+use foiley_aero3d::analysis::{ExtraDrag, Method, PlanePolar, PlanePolarDef, PolarKind, RefDims};
+pub use foiley_aero3d::export::{ConversionReport, ReportEntry};
+use foiley_aero3d::geom::{FuseFrame, Inertia, NurbsBody, NurbsFrame};
+use foiley_aero3d::{Fuse, Plane, PointMass, Wing, WingKind, WingSection};
 
 // ---------------------------------------------------------------------------
 // intermediate objects and conversions

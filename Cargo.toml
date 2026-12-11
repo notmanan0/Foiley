@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/core", "crates/foil2d", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli"]
-default-members = ["crates/core", "crates/foil2d", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli"]
+members = ["crates/core", "crates/foil2d", "crates/aero3d", "crates/prop", "crates/app", "crates/cli"]
+default-members = ["crates/core", "crates/foil2d", "crates/aero3d", "crates/prop", "crates/app", "crates/cli"]
 exclude = ["companions"]
 resolver = "2"
 
@@ -12,8 +12,7 @@ license = "GPL-2.0-or-later"
 [workspace.dependencies]
 foiley-core = { path = "crates/core" }
 foiley-foil2d = { path = "crates/foil2d" }
-foiley-plane = { path = "crates/plane" }
-foiley-avl = { path = "crates/avl" }
+foiley-aero3d = { path = "crates/aero3d" }
 foiley-prop = { path = "crates/prop" }
 foiley-app = { path = "crates/app" }
 rayon = "1.10"

@@ -4,9 +4,9 @@
 //! project and returns the conversion report.
 
 use foiley_foil2d::{Foil, FoilPolar};
-use foiley_plane::analysis::PlanePolar;
-pub use foiley_plane::export::{ConversionReport, ReportEntry};
-use foiley_plane::Plane;
+use foiley_aero3d::analysis::PlanePolar;
+pub use foiley_aero3d::export::{ConversionReport, ReportEntry};
+use foiley_aero3d::Plane;
 use std::path::Path;
 
 
@@ -45,7 +45,7 @@ pub fn read_avl(text: &str, dir: Option<&Path>) -> Result<LegacyImport, String> 
             }
         }
     }
-    let a = foiley_plane::export::import_avl(text, &known)?;
+    let a = foiley_aero3d::export::import_avl(text, &known)?;
     let mut imp = LegacyImport { foils: known, planes: vec![a.plane], report: a.report, ..Default::default() };
     // hinged copies replace the loaded files' foils
     for f in a.foils {

@@ -4,7 +4,7 @@
 
 use foiley_app::jobs::{CadFormat, CadImport, JobKind, JobManager, JobOutput, JobStatus};
 use foiley_core::LogLevel;
-use foiley_plane::{Fuse, Plane};
+use foiley_aero3d::{Fuse, Plane};
 
 const BOX_STEP: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
 #1=CARTESIAN_POINT('',(0.,0.,0.));#2=CARTESIAN_POINT('',(0.,1.,0.));#3=CARTESIAN_POINT('',(1.,0.,0.));#4=CARTESIAN_POINT('',(1.,1.,0.5));\n\

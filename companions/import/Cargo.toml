@@ -20,7 +20,7 @@ path = "src/main.rs"
 [dependencies]
 foiley-core = { path = "../../crates/core" }
 foiley-foil2d = { path = "../../crates/foil2d" }
-foiley-plane = { path = "../../crates/plane" }
+foiley-aero3d = { path = "../../crates/aero3d" }
 foiley-app = { path = "../../crates/app" }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }

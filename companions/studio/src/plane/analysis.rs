@@ -418,7 +418,7 @@ impl App {
         let polar = polar.filter(|p| p.plane == plane.name);
         let point = polar.and_then(|p| p.points.get(self.pui.sel_point));
         let foils = polar.map(|p| p.renamed.foils.clone()).unwrap_or_default();
-        let base_options = foiley_plane::analysis::mesh_options(def, &HashMap::new(), &HashMap::new());
+        let base_options = foiley_aero3d::analysis::mesh_options(def, &HashMap::new(), &HashMap::new());
         let (options, baseline) = if let Some(point) = point {
             let (mut options, deflected) = point_mesh_options(def, point.ctrl);
             options.elevator = def.elevator_trim.zip(point.elevator_deg).filter(|(_, deg)| *deg != 0.0).map(|(trim, deg)| (trim.wing, deg));

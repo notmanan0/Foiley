@@ -12,8 +12,7 @@ path = "src/main.rs"
 [dependencies]
 foiley-core.workspace = true
 foiley-foil2d.workspace = true
-foiley-plane.workspace = true
-foiley-avl.workspace = true
+foiley-aero3d.workspace = true
 foiley-prop.workspace = true
 foiley-app.workspace = true
 clap.workspace = true

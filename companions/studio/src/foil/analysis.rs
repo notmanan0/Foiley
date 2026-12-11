@@ -376,7 +376,7 @@ impl App {
 
     /// Resolve the 2D analysis settings (Mach, Ncrit, bottom Ncrit, trips, wake
     /// controls) of the polar family actually used for `foil_name` in `polar`.
-    pub(crate) fn resolve_source_foil_analysis(&mut self, polar: &foiley_plane::PlanePolar, foil_name: &str) -> Option<AnalysisSettings> {
+    pub(crate) fn resolve_source_foil_analysis(&mut self, polar: &foiley_aero3d::PlanePolar, foil_name: &str) -> Option<AnalysisSettings> {
         if foil_name.is_empty() {
             return None;
         }
@@ -395,7 +395,7 @@ impl App {
             return Some(st);
         }
         // Fallback: if the polar definition specifies explicit family settings, carry them.
-        if sel != foiley_plane::FamilySelector::default() {
+        if sel != foiley_aero3d::FamilySelector::default() {
             return Some(AnalysisSettings {
                 mach: sel.mach.unwrap_or(base.mach),
                 ncrit: sel.ncrit.unwrap_or(base.ncrit),
@@ -432,7 +432,7 @@ impl App {
             regimes.iter().map(|sp| sp.to_default_operating_point()).collect()
         } else {
             let regime_map: HashMap<usize, (String, DragGoal)> = regimes.into_iter().map(|r| (r.point_index, (r.label, r.default_goal))).collect();
-            let mut pts: Vec<foiley_plane::StationPoint> = selected_points
+            let mut pts: Vec<foiley_aero3d::StationPoint> = selected_points
                 .iter()
                 .filter_map(|&idx| {
                     let fallback = polar.points.get(idx).map(|o| format!("a={:.1} V={:.1}", o.alpha, o.velocity)).unwrap_or_default();
@@ -698,7 +698,7 @@ impl App {
                             ui.label(RichText::new(format!("{:.0}k", sr.re / 1e3)).small());
                             let tag_txt = regime_tags.get(&idx).map(|s| s.as_str()).unwrap_or("");
                             if sr.out_of_polar {
-                                let env = foiley_plane::foildb::Envelope::from_u8(sr.envelope).label();
+                                let env = foiley_aero3d::foildb::Envelope::from_u8(sr.envelope).label();
                                 let combined = if tag_txt.is_empty() { "clamped".into() } else { format!("{tag_txt} (!)") };
                                 ui.label(RichText::new(combined).small().color(Color32::from_rgb(235, 165, 70)))
                                     .on_hover_text(format!("2D polar lookup at this station was {env}"));

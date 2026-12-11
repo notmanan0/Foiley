@@ -20,8 +20,8 @@ use eframe::egui::{self, Color32, RichText};
 use foiley_app::{JobId, JobKind, JobManager, JobOutput, JobStatus, Project};
 use foiley_core::progress::LogLevel;
 use foiley_foil2d::analysis::PointDetail;
-use foiley_plane::provenance::RenamedLabels;
-use foiley_plane::{FoilDb, Plane, PlanePolar, PlanePolarDef};
+use foiley_aero3d::provenance::RenamedLabels;
+use foiley_aero3d::{FoilDb, Plane, PlanePolar, PlanePolarDef};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
@@ -237,7 +237,7 @@ impl App {
         }
         if run_now && !app.project.planes.is_empty() {
             let plane = app.project.planes[0].clone();
-            app.pui.def.method = foiley_plane::analysis::Method::Panel;
+            app.pui.def.method = foiley_aero3d::analysis::Method::Panel;
             app.pui.def.viscous = false;
             app.module = Module::PlaneAnalysis;
             app.run_3d_public(&plane);
@@ -490,7 +490,7 @@ mod review_regressions {
         let polar = app.jobs.submit("polar", JobKind::FoilPolar { foil: foiley_foil2d::Foil::naca("0012").unwrap(), settings: AnalysisSettings::default(), sweep });
         let plane = app.project.planes[0].clone();
         let db = (*app.foil_db()).clone();
-        let options = foiley_plane::mesh::MeshOptions::default();
+        let options = foiley_aero3d::mesh::MeshOptions::default();
         let mesh = app.jobs.submit("verify mesh", JobKind::MeshHash { plane, db, options, foils: Default::default() });
         app.jobs.cancel_all();
         for job in [&polar, &mesh] {

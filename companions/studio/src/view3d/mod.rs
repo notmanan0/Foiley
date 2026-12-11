@@ -26,7 +26,7 @@ use eframe::egui::{
 };
 use eframe::egui_glow::CallbackFn;
 use foiley_core::Vec3;
-use foiley_plane::mesh::Mesh;
+use foiley_aero3d::mesh::Mesh;
 use std::sync::{Arc, Mutex};
 
 /// 3D overlay primitives drawn with the mesh (lines in 3D, labeled markers on top).
@@ -654,7 +654,7 @@ fn pack_colored_segments(lines: &[(Vec3, Vec3, Color32)]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foiley_plane::mesh::{Mesh, Panel, PanelKind};
+    use foiley_aero3d::mesh::{Mesh, Panel, PanelKind};
 
     fn make_quad(z: f64, wing: usize) -> Panel {
         let nodes = [

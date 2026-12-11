@@ -193,7 +193,7 @@ fn f022_analytic_faces_with_holes_parse() {
     let _ = Vec3::ZERO;
 }
 
-fn bspline_of(m: &Model, fi: usize) -> (&foiley_plane::cad::NurbsSurface, [bool; 2]) {
+fn bspline_of(m: &Model, fi: usize) -> (&foiley_aero3d::cad::NurbsSurface, [bool; 2]) {
     match &m.faces[fi].surface {
         foiley_import::step::Surface::BSpline { s, closed } => (s, *closed),
         s => panic!("not a B-spline: {}", s.kind()),
@@ -489,7 +489,7 @@ fn f022_corpus_area_volume_within_0_1pct() {
     println!("pw5 fuselage: area {a:.6}, reference {aref:.6}");
     assert!(((a - aref) / aref).abs() < 1e-3, "pw5 area {a} vs reference {aref}");
     // and it is the same body as the flow5 STL export of it
-    let stl = foiley_plane::cad::read_stl(&std::fs::read(std::path::Path::new(CAD_DIR).join("pw5_fuse.stl")).unwrap()).unwrap();
+    let stl = foiley_aero3d::cad::read_stl(&std::fs::read(std::path::Path::new(CAD_DIR).join("pw5_fuse.stl")).unwrap()).unwrap();
     // the STL is in the STEP's unit (feet); the STEP import scaled to metres
     let k = foiley_import::step::import_step(&pw5, &StepOptions::default(), &foiley_core::Progress::none()).unwrap().model.length_scale;
     let stl_area: f64 = stl.iter().map(|t| 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).norm()).sum::<f64>() * k * k;

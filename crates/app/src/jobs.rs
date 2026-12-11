@@ -14,9 +14,9 @@ use foiley_core::{hash::Hash32, Progress};
 use foiley_foil2d::analysis::{analyze_point, PointDetail};
 use foiley_foil2d::batch::{run_batch, BatchCase};
 use foiley_foil2d::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
-use foiley_plane::mesh::{build, Mesh, MeshOptions};
-use foiley_plane::cad::Tri;
-use foiley_plane::{run_polar, FoilDb, Fuse, Plane, PlaneOpp, PlanePolar, PlanePolarDef};
+use foiley_aero3d::mesh::{build, Mesh, MeshOptions};
+use foiley_aero3d::cad::Tri;
+use foiley_aero3d::{run_polar, FoilDb, Fuse, Plane, PlaneOpp, PlanePolar, PlanePolarDef};
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -123,7 +123,7 @@ impl CadImportResult {
 pub fn read_cad(req: &CadImport, p: &Progress) -> Result<(Vec<Tri>, Vec<String>), String> {
     p.check().map_err(|e| e.to_string())?;
     let (mut tris, mut notes) = match req.format {
-        CadFormat::Stl => (foiley_plane::cad::read_stl(&req.bytes)?, vec![]),
+        CadFormat::Stl => (foiley_aero3d::cad::read_stl(&req.bytes)?, vec![]),
         CadFormat::Step => {
             crate::companion::step_triangles_from_bytes(&req.bytes, req.target_triangles.max(1), p).map_err(|e| if p.is_cancelled() { "cancelled by user".to_string() } else { e })?
         }
@@ -399,25 +399,7 @@ fn execute(job: &Job, kind: JobKind, notify: &Notify) -> Result<JobOutput, Strin
             Ok(JobOutput::FoilPoint(d))
         }
         JobKind::Batch { foils, cases, settings, sweep } => {
-            let res = run_batch(&foils, &cases, &settings, &sweep, p, &|r| {
-                if let Ok(pol) = &r.polar {
-                    job.partial.lock().unwrap().foil_polars.push(pol.clone());
-                    notify();
-                }
-            });
-            p.check().map_err(|e| e.to_string())?;
-            let mut out = Vec::new();
-            let mut errs = 0;
-            for r in res {
-                match r.polar {
-                    Ok(pol) => out.push(pol),
-                    Err(_) => errs += 1,
-                }
-            }
-            if errs > 0 {
-                p.warn(format!("{errs} polar(s) failed"));
-            }
-            Ok(JobOutput::Batch(out))
+            execute_auto_batches(job, &[crate::auto::AutoBatch { foils, cases, settings, sweep }], p, notify)
         }
         JobKind::AutoPolars { batches } => execute_auto_batches(job, &batches, p, notify),
         JobKind::PrepareAutoPolars { plane, foils, db, def, count, defaults } => {
@@ -470,14 +452,14 @@ fn execute(job: &Job, kind: JobKind, notify: &Notify) -> Result<JobOutput, Strin
         JobKind::Mesh { plane, db, options } => {
             p.stage("Meshing");
             let mesh = build(&plane, &db, &options).map_err(|e| e.to_string())?;
-            let hash = foiley_plane::provenance::mesh_hash(&mesh);
+            let hash = foiley_aero3d::provenance::mesh_hash(&mesh);
             p.set(1.0);
             Ok(JobOutput::Mesh { mesh, hash })
         }
         JobKind::MeshHash { plane, db, options, foils } => {
             p.stage("Verifying base mesh");
             let mesh = build(&plane, &db, &options).map_err(|e| e.to_string())?;
-            let hash = foiley_plane::provenance::mesh_hash_as(&mesh, &foils);
+            let hash = foiley_aero3d::provenance::mesh_hash_as(&mesh, &foils);
             p.set(1.0);
             Ok(JobOutput::MeshHash(hash))
         }

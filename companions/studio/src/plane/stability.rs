@@ -12,7 +12,7 @@ impl App {
                 hint(ui, "Run a 'T7 - stability' polar in 3D analysis (or enable 'stability derivatives at every point'). The plane needs a mass: set wing/fuselage masses or point masses in Plane design > Masses.");
                 if ui.button("Set up a T7 stability analysis").clicked() {
                     self.pui.def.kind = PolarKind::Stability;
-                    self.pui.def.range = foiley_plane::analysis::Range { from: 0.0, to: 0.0, step: 1.0 };
+                    self.pui.def.range = foiley_aero3d::analysis::Range { from: 0.0, to: 0.0, step: 1.0 };
                     self.module = crate::Module::PlaneAnalysis;
                 }
             });
@@ -179,7 +179,7 @@ impl App {
             };
             if forced {
                 if self.pui.resp_cache.as_ref().is_none_or(|c| c.key != key) {
-                    use foiley_plane::stability::{forced_response, ControlInput};
+                    use foiley_aero3d::stability::{forced_response, ControlInput};
                     let input = match self.pui.resp_kind {
                         1 => ControlInput::Step,
                         2 => ControlInput::Pulse { duration: self.pui.resp_arg },

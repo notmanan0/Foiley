@@ -116,8 +116,8 @@ fn repeated_project_import_renames_foil_and_plane_references_consistently() {
     let mut source = Project::new("source");
     source.foils.push(foil.clone());
     source.add_foil_polar(polar(&foil, AnalysisSettings::default()));
-    let plane = foiley_plane::Plane::default_plane(&foil.name, &foil.name);
-    source.plane_polars.push(foiley_plane::PlanePolar { plane: plane.name.clone(), name: "analysis".into(), ..Default::default() });
+    let plane = foiley_aero3d::Plane::default_plane(&foil.name, &foil.name);
+    source.plane_polars.push(foiley_aero3d::PlanePolar { plane: plane.name.clone(), name: "analysis".into(), ..Default::default() });
     source.planes.push(plane);
     let path = std::env::temp_dir().join(format!("foiley_import_identity_{}.foiley", std::process::id()));
     source.save(&path).unwrap();

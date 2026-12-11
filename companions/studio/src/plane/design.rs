@@ -70,9 +70,9 @@ impl App {
                     let plane_now = self.project.planes[self.sel_plane].clone();
                     if ui.button("AVL geometry (.avl + foil files)").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.avl", plane_now.name)).save_file()) {
-                            let mut ok = std::fs::write(&path, foiley_plane::export::avl(&plane_now, &db, 0.0)).is_ok();
+                            let mut ok = std::fs::write(&path, foiley_aero3d::export::avl(&plane_now, &db, 0.0)).is_ok();
                             let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                            for (n, t) in foiley_plane::export::avl_foil_files(&plane_now, &self.project.foils) {
+                            for (n, t) in foiley_aero3d::export::avl_foil_files(&plane_now, &self.project.foils) {
                                 ok &= std::fs::write(dir.join(n), t).is_ok();
                             }
                             self.notify(if ok { format!("wrote {}", path.display()) } else { "export failed".into() }, !ok);
@@ -81,13 +81,13 @@ impl App {
                     }
                     if ui.button("AVL mass file (.mass)").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.mass", plane_now.name)).save_file()) {
-                            let _ = std::fs::write(&path, foiley_plane::export::avl_mass(&plane_now, &db));
+                            let _ = std::fs::write(&path, foiley_aero3d::export::avl_mass(&plane_now, &db));
                         }
                         ui.close();
                     }
                     if ui.button("Panel mesh (.stl)").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.stl", plane_now.name)).save_file()) {
-                            match foiley_plane::export::stl_mesh(&plane_now, &db, self.pui.view_thick) {
+                            match foiley_aero3d::export::stl_mesh(&plane_now, &db, self.pui.view_thick) {
                                 Ok(b) => {
                                     let _ = std::fs::write(&path, b);
                                 }
@@ -98,7 +98,7 @@ impl App {
                     }
                     if ui.button("xflr5 plane XML").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.xml", plane_now.name)).save_file()) {
-                            let _ = std::fs::write(&path, foiley_plane::xml::write_plane(&plane_now));
+                            let _ = std::fs::write(&path, foiley_aero3d::xml::write_plane(&plane_now));
                         }
                         ui.close();
                     }
@@ -500,7 +500,7 @@ pub(crate) fn masses_editor(ui: &mut egui::Ui, p: &mut Plane) {
     }
 }
 
-pub(crate) fn summary(ui: &mut egui::Ui, p: &Plane, db: &foiley_plane::FoilDb) {
+pub(crate) fn summary(ui: &mut egui::Ui, p: &Plane, db: &foiley_aero3d::FoilDb) {
     let i = p.inertia(db);
     egui::Grid::new("summ").striped(true).num_columns(2).show(ui, |ui| {
         let mut row = |a: &str, b: String| {

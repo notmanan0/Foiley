@@ -110,9 +110,9 @@ fn a_preset_that_needs_a_wing_reports_a_plane_without_one() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("foiley-wingless-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut plane = foiley_plane::Plane::default_plane("NACA 0009", "NACA 0009");
+    let mut plane = foiley_aero3d::Plane::default_plane("NACA 0009", "NACA 0009");
     plane.wings.clear();
-    plane.fuses.push(foiley_plane::geom::Fuse::default_pod());
+    plane.fuses.push(foiley_aero3d::geom::Fuse::default_pod());
     let mut project = foiley_app::Project::new("body only");
     project.planes.push(plane);
     let file = dir.join("body_only.foiley");

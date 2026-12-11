@@ -3,7 +3,7 @@
 //! a selected index, with no egui, so `crates/gui/tests/f004b.rs` drives it
 //! without rendering.
 
-use foiley_plane::geom::{Fuse, Plane};
+use foiley_aero3d::geom::{Fuse, Plane};
 
 /// Lateral spacing of a new body from the previous one, m (a new default pod
 /// placed on top of an existing body would interpenetrate it).

@@ -167,7 +167,7 @@ pub struct From3dPicker {
 pub struct SectionOptimOrigin {
     pub plane: String,
     pub polar_name: String,
-    pub polar_def: Option<foiley_plane::PlanePolarDef>,
+    pub polar_def: Option<foiley_aero3d::PlanePolarDef>,
     pub wing: usize,
     pub wing_name: String,
     pub span_pos: f64,
@@ -479,7 +479,7 @@ impl App {
 mod polar_label_regressions {
     use super::*;
     use foiley_app::{JobManager, Project};
-    use foiley_plane::analysis::{Method, PlaneOpp, PlanePolar, PlanePolarDef, PolarKind, StripResult};
+    use foiley_aero3d::analysis::{Method, PlaneOpp, PlanePolar, PlanePolarDef, PolarKind, StripResult};
 
     #[test]
     fn labels_show_exact_re_and_only_disambiguate_settings_collisions() {

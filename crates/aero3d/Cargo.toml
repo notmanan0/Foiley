@@ -1,0 +1,14 @@
+[package]
+name = "foiley-aero3d"
+description = "Foiley 3D aerodynamics: plane geometry and meshing, the vortex-lattice engine (VLM1/VLM2, stability, the AVL 3.52 solver and file formats) and the Galerkin linear-doublet thick-panel engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foiley-core.workspace = true
+foiley-foil2d.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+quick-xml.workspace = true

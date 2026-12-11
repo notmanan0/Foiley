@@ -1,7 +1,7 @@
 //! World-space 3D orbit camera, projection matrices, view presets, and
 //! cursor-anchored zoom math.
 //!
-//! Foiley world coordinates (see `foiley_plane::geom`):
+//! Foiley world coordinates (see `foiley_aero3d::geom`):
 //! - `+X` aft (tail), `-X` forward (nose)
 //! - `+Y` starboard (right wing), `-Y` port (left wing)
 //! - `+Z` up

@@ -4,9 +4,9 @@ use foiley_app::Project;
 use foiley_core::Progress;
 use foiley_foil2d::batch::{re_list_geometric, run_batch};
 use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
-use foiley_plane::analysis::{ControlRange, ControlTarget, ElevatorTrim, PolarKind, Range};
-use foiley_plane::foildb::Envelope;
-use foiley_plane::{run_polar, FamilySelector, Method, PlanePolarDef, WingKind};
+use foiley_aero3d::analysis::{ControlRange, ControlTarget, ElevatorTrim, PolarKind, Range};
+use foiley_aero3d::foildb::Envelope;
+use foiley_aero3d::{run_polar, FamilySelector, Method, PlanePolarDef, WingKind};
 
 fn synth(foil: &str, re: f64, mach: f64, ncrit: f64) -> FoilPolar {
     FoilPolar {

@@ -100,6 +100,43 @@ pub fn distribution(kind: crate::Spacing, n: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Classical 4th-order Runge-Kutta integrator for an N-state ODE `dx/dt = rhs(t, x)`.
+/// Stops early if `blowup` is `Some(lim)` and any state becomes non-finite or `> lim`.
+pub fn rk4_integrate<const N: usize>(
+    x0: [f64; N],
+    t_end: f64,
+    dt: f64,
+    max_steps: usize,
+    blowup: Option<f64>,
+    mut rhs: impl FnMut(f64, &[f64; N]) -> [f64; N],
+) -> Vec<(f64, [f64; N])> {
+    let dt = dt.max(1e-9);
+    let steps = ((t_end / dt).ceil().max(1.0) as usize).min(max_steps);
+    let mut out = Vec::with_capacity(steps.min(4096) + 1);
+    let mut x = x0;
+    out.push((0.0, x));
+    for step in 0..steps {
+        let t = step as f64 * dt;
+        let k1 = rhs(t, &x);
+        let x2 = std::array::from_fn(|i| x[i] + 0.5 * dt * k1[i]);
+        let k2 = rhs(t + 0.5 * dt, &x2);
+        let x3 = std::array::from_fn(|i| x[i] + 0.5 * dt * k2[i]);
+        let k3 = rhs(t + 0.5 * dt, &x3);
+        let x4 = std::array::from_fn(|i| x[i] + dt * k3[i]);
+        let k4 = rhs(t + dt, &x4);
+        for i in 0..N {
+            x[i] += (dt / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+        if let Some(lim) = blowup {
+            if x.iter().any(|v| !v.is_finite() || v.abs() > lim) {
+                break;
+            }
+        }
+        out.push(((step + 1) as f64 * dt, x));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
