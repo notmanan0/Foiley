@@ -16,8 +16,7 @@ pub fn parse_avl(text: &str, base_dir: Option<&Path>) -> Result<AvlAircraft, Str
     if lines.len() < 5 {
         return Err("AVL file too short: missing header lines".into());
     }
-    let mut ac = AvlAircraft::default();
-    ac.name = lines[0].trim().to_string();
+    let mut ac = AvlAircraft { name: lines[0].trim().to_string(), ..Default::default() };
 
     // Line 1: Mach
     let toks1 = nums(lines[1]);
@@ -498,7 +497,7 @@ pub fn parse_run(text: &str) -> Result<Vec<RunCase>, String> {
             let rhs_parts: Vec<&str> = rhs.split('=').collect();
             if rhs_parts.len() == 2 {
                 let con_s = rhs_parts[0].trim();
-                if let Ok(val) = rhs_parts[1].trim().split_whitespace().next().unwrap_or("").parse::<f64>() {
+                if let Ok(val) = rhs_parts[1].split_whitespace().next().unwrap_or("").parse::<f64>() {
                     let var = match var_s.to_ascii_lowercase().as_str() {
                         "alpha" => TrimVar::Alpha,
                         "beta" => TrimVar::Beta,
@@ -525,7 +524,7 @@ pub fn parse_run(text: &str) -> Result<Vec<RunCase>, String> {
             }
         } else if let Some((lhs, rhs)) = line.split_once('=') {
             let key = lhs.trim().to_ascii_lowercase();
-            let val = rhs.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok());
+            let val = rhs.split_whitespace().next().and_then(|s| s.parse::<f64>().ok());
             let Some(v) = val else { continue };
             match key.as_str() {
                 "alpha" => c.alpha_deg = v,

@@ -35,6 +35,7 @@ impl RawLoads {
         Self::from_parts_with_ground(mesh, panel_force, force, moment, sg, tre, vinf, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts_with_ground(mesh: &Mesh, panel_force: Vec<Vec3>, force: Vec3, moment: Vec3, sg: Vec<f64>, tre: Vec<Vec3>, vinf: Vec3, ground: Option<f64>) -> RawLoads {
         let mut strip_force = vec![Vec3::ZERO; mesh.strips.len()];
         for (p, f) in mesh.panels.iter().zip(&panel_force) {

@@ -1,7 +1,7 @@
 [package]
 name = "foiley-studio"
 description = "Foiley Studio - the graphical interface, a companion binary to the headless `foiley` CLI (`foiley studio` runs it)"
-version = "1.3.0"
+version = "2.0.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 autobins = false

@@ -322,7 +322,7 @@ impl MixedLu {
         factor::lu_in_place(mat, &mut fwd, &mut bwd, p, MemStack::new(&mut mem), Default::default());
         for i in 0..n {
             let d = lu32[i * n + i].abs();
-            if !(d > 0.0) {
+            if !d.is_finite() || d <= 0.0 {
                 return Err(LinalgError::Singular { col: i });
             }
         }
@@ -342,7 +342,7 @@ impl MixedLu {
     /// Solve `A X = B` in full `f64` using `f32` LU + up to `max_ref` exact `f64`
     /// iterative-refinement steps. Returns `Ok(max_rel_residual)` or `Err(())`
     /// if the matrix is too ill-conditioned (caller falls back to exact `f64` LU).
-    pub fn solve_many_refined(&self, a: &DenseMatrix, rhs: &mut DenseMatrix, tol: f64, max_ref: usize) -> Result<f64, ()> {
+    pub fn solve_many_refined(&self, a: &DenseMatrix, rhs: &mut DenseMatrix, tol: f64, max_ref: usize) -> Result<f64, LinalgError> {
         let n = self.n;
         let nrhs = rhs.cols;
         if n == 0 || nrhs == 0 {
@@ -366,13 +366,13 @@ impl MixedLu {
             res.data.copy_from_slice(&rhs.data);
             faer::linalg::matmul::matmul(res.as_mut(), Accum::Add, a.as_ref(), x.as_ref(), -1.0, p);
             let mut max_rel = 0.0f64;
-            for k in 0..nrhs {
+            for (k, &bn) in b_norm.iter().enumerate() {
                 let rn = res.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-                max_rel = max_rel.max(rn / b_norm[k]);
+                max_rel = max_rel.max(rn / bn);
             }
             worst = max_rel;
             if !max_rel.is_finite() {
-                return Err(());
+                return Err(LinalgError::NonFinite);
             }
             if max_rel <= tol {
                 rhs.data.copy_from_slice(&x.data);
@@ -391,16 +391,16 @@ impl MixedLu {
         res.data.copy_from_slice(&rhs.data);
         faer::linalg::matmul::matmul(res.as_mut(), Accum::Add, a.as_ref(), x.as_ref(), -1.0, p);
         let mut max_rel = 0.0f64;
-        for k in 0..nrhs {
+        for (k, &bn) in b_norm.iter().enumerate() {
             let rn = res.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-            max_rel = max_rel.max(rn / b_norm[k]);
+            max_rel = max_rel.max(rn / bn);
         }
         if max_rel <= tol * 10.0 && max_rel.is_finite() {
             rhs.data.copy_from_slice(&x.data);
             Ok(max_rel)
         } else {
             let _ = worst;
-            Err(())
+            Err(LinalgError::NoConvergence)
         }
     }
 }

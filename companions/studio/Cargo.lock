@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-aero3d"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "foiley-core",
  "foiley-foil2d",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-app"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "foiley-aero3d",
  "foiley-core",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-core"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "faer",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-foil2d"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "foiley-core",
  "rayon",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-studio"
-version = "1.3.0"
+version = "2.0.0"
 dependencies = [
  "clap",
  "eframe",

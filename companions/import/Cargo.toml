@@ -1,7 +1,7 @@
 [package]
 name = "foiley-import"
 description = "foiley-import: converts xflr5 / flow5 archives (.xfl, .fl5, .plr) to Foiley projects and STEP B-rep bodies to triangles; a companion of the core `foiley` binary"
-version = "1.3.0"
+version = "2.0.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 autobins = false

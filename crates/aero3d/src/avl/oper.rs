@@ -194,20 +194,20 @@ pub fn solve_run_case(sys: &AvlSystem, case: &RunCase) -> Result<(AvlState, AvlS
         }
 
         let mut jac = DenseMatrix::zeros(m, m);
-        for j in 0..m {
-            let eps = match active_vars[j] {
+        for (j, var) in active_vars.iter().enumerate() {
+            let eps = match var {
                 TrimVar::Alpha | TrimVar::Beta | TrimVar::Control(_) => 1e-4,
                 _ => 1e-5,
             };
-            let v0 = get_var(&st, &active_vars[j]);
+            let v0 = get_var(&st, var);
             let mut sp = st.clone();
             let mut sm = st.clone();
-            set_var(&mut sp, &active_vars[j], v0 + eps);
-            set_var(&mut sm, &active_vars[j], v0 - eps);
+            set_var(&mut sp, var, v0 + eps);
+            set_var(&mut sm, var, v0 - eps);
             let sol_p = sys.evaluate(&sp);
             let sol_m = sys.evaluate(&sm);
-            for i in 0..m {
-                let dr = (residual(&sp, &sol_p, active_cons[i]) - residual(&sm, &sol_m, active_cons[i])) / (2.0 * eps);
+            for (i, &con) in active_cons.iter().enumerate() {
+                let dr = (residual(&sp, &sol_p, con) - residual(&sm, &sol_m, con)) / (2.0 * eps);
                 jac.set(i, j, dr);
             }
         }

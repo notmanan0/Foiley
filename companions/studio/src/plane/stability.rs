@@ -197,8 +197,8 @@ impl App {
                 }
                 let cached = self.pui.resp_cache.as_ref().unwrap();
                 Plot::new("resp_forced").height(ui.available_height() - 4.0).legend(Legend::default()).x_axis_label("time (s)").show(ui, |pu| {
-                    for k in 0..4 {
-                        pu.line(Line::new(names[k], PlotPoints::Borrowed(&cached.series[k])).color(series_color(k)));
+                    for (k, &name) in names.iter().enumerate() {
+                        pu.line(Line::new(name, PlotPoints::Borrowed(&cached.series[k])).color(series_color(k)));
                     }
                     if let Some(ref inp) = cached.input {
                         pu.line(Line::new("control input", PlotPoints::Borrowed(inp)).color(Color32::GRAY).style(egui_plot::LineStyle::dashed_dense()));
@@ -220,8 +220,8 @@ impl App {
                 }
                 let cached = self.pui.resp_cache.as_ref().unwrap();
                 Plot::new("resp").height(ui.available_height() - 4.0).legend(Legend::default()).x_axis_label("time (s)").show(ui, |pu| {
-                    for k in 0..4 {
-                        pu.line(Line::new(names[k], PlotPoints::Borrowed(&cached.series[k])).color(series_color(k)));
+                    for (k, &name) in names.iter().enumerate() {
+                        pu.line(Line::new(name, PlotPoints::Borrowed(&cached.series[k])).color(series_color(k)));
                     }
                 });
             }

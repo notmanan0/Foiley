@@ -65,8 +65,8 @@ pub fn paint_cpu(
         let p = &mesh.panels[idx];
         let vcount = if p.is_tri() { 3 } else { 4 };
         let mut eye_verts = [Vec3::ZERO; 4];
-        for i in 0..vcount {
-            eye_verts[i] = cam.world_to_eye(p.nodes[i]);
+        for (dst, &node) in eye_verts.iter_mut().zip(&p.nodes).take(vcount) {
+            *dst = cam.world_to_eye(node);
         }
         let mut clipped_buf = [Vec3::ZERO; 8];
         let polygon: &[Vec3] = if perspective {

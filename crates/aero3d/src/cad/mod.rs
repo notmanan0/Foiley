@@ -155,14 +155,13 @@ impl NurbsSurface {
         if let (Some((iu, nu)), Some((iv, nv))) = (basis_span(&self.ku, self.pu, u), basis_span(&self.kv, self.pv, v)) {
             let mut p = Vec3::ZERO;
             let mut ws = 0.0;
-            for k in 0..=self.pu {
+            for (k, &a) in nu.iter().enumerate().take(self.pu + 1) {
                 let i = iu - self.pu + k;
-                let a = nu[k];
                 let ctrl_row = &self.ctrl[i];
                 let w_row = &self.w[i];
-                for l in 0..=self.pv {
+                for (l, &b) in nv.iter().enumerate().take(self.pv + 1) {
                     let j = iv - self.pv + l;
-                    let w = a * nv[l] * w_row[j];
+                    let w = a * b * w_row[j];
                     p += ctrl_row[j] * w;
                     ws += w;
                 }

@@ -225,15 +225,15 @@ impl AvlSystem {
         for (i, v) in lat.vortices.iter().enumerate() {
             let r = v.ctrl - lat.ref_xyz;
             // Translation unit flows (u, v, w) + slender-body interference
-            for k in 0..3 {
-                let v_body = lat.body_velocity(v.ctrl, e[k], Vec3::ZERO);
-                let v_free = if v.no_albe { Vec3::ZERO } else { e[k] };
+            for (k, &ek) in e.iter().enumerate() {
+                let v_body = lat.body_velocity(v.ctrl, ek, Vec3::ZERO);
+                let v_free = if v.no_albe { Vec3::ZERO } else { ek };
                 rhs.set(i, k, -(v_free + v_body).dot(v.normal));
             }
             // Rotation unit flows (p, q, r about ref_xyz; AVL: V_rel = V_inf - omega x r)
-            for k in 0..3 {
-                let v_rot = -e[k].cross(r);
-                let v_body = lat.body_velocity(v.ctrl, Vec3::ZERO, e[k]);
+            for (k, &ek) in e.iter().enumerate() {
+                let v_rot = -ek.cross(r);
+                let v_body = lat.body_velocity(v.ctrl, Vec3::ZERO, ek);
                 rhs.set(i, 3 + k, -(v_rot + v_body).dot(v.normal));
             }
             // Control unit deflections (1 deg control -> normal rotation d_normal; unit freestream +X)

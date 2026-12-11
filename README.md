@@ -8,7 +8,7 @@ Airfoil, wing and plane design and analysis in Rust. It covers the
 xflr5 / flow5 workflow:
 
 * **2D:** XFoil 6.99, ported line by line (wake, separate top/bottom Ncrit, integrated CDp, file formats). Six committed MIT 6.99 polars run in CI and match at printed precision; the optional 51-case raw-array audit against the double-precision Fortran reports the remaining convergence and rounding differences. See [the upgrade and validation notes](docs/xfoil-6.99.md).
-* **3D:** LLT, VLM1/VLM2 and a 3D panel method.
+* **3D:** VLM1/VLM2 (with near-field yaw moments, compressibility and optional slender-body fuselage), Galerkin linear-doublet `PanelP1`, and integrated AVL 3.52.
 * **Flight dynamics:** stability analysis.
 
 One binary, `foiley`, has two front ends:
@@ -102,7 +102,8 @@ include scripts for recording the review cases.
 |---|---|
 | `crates/foil2d` | the 2D engine and airfoil layer. Engine: the XFoil 6.99 panel method, boundary layer and Newton solver, the XFoil-compatible batch script runner (`script`), design operations (`gdes`) and inverse design (`inverse`: QDES/MDES) as functions. The regression tests can still select 6.97 numerics to compare with the 6.97 Fortran (F015 matrix); Foiley's pipelined, fine-parallel, scalar and AVX2 paths are bit-identical to its own sequential run. Airfoil layer: `Foil` geometry and file I/O (Selig and Lednicer .dat), generators (NACA 4/5-digit, 4-digit modified, 16-, 6- and 6A-series, CST, PARSEC, Kármán–Trefftz, cambered plates; see [docs/airfoil-families.md](docs/airfoil-families.md)), the optimiser (MOPSO/GA), the 2D analysis service with convergence recovery, polar types 1/2/3/4/6, batch polar meshes |
 | `crates/core` | `Vec3`, progress and cancellation handles, dense LU and eigenvalues (faer, multithreaded), interpolation, ISA atmosphere |
-| `crates/plane` | plane/wing/fuselage model (elliptic, NURBS, STL/STEP), reference dimensions, inertia, meshing (thin and thick, quads or triangles, flaps, tips, fuselage), LLT, VLM1, VLM2 with optional free wake, source/doublet panel methods, polar types T1 to T9 (T9: elevator-trimmed glide), trim, stability and control derivatives, modes, time responses, XML/AVL/STL exchange |
+| `crates/aero3d` | plane/wing/fuselage model (elliptic, NURBS, STL/STEP), reference dimensions, inertia, meshing (thin and thick triangles, flaps, tips, fuselage), VLM1/VLM2 (free wake, compressibility, slender-body fuselage, near-field yaw moments), Galerkin linear-doublet `PanelP1`, integrated AVL 3.52 solver, polar types T1 to T9 (T9: elevator-trimmed glide), trim, stability and control derivatives, modes, time responses, XML/AVL/STL exchange |
+| `crates/prop` | QMIL / QPROP / XROTOR propeller design, coupled motor-propeller performance, and tonal acoustics |
 | `crates/app` | project file (`.foiley`, JSON), imports (including xflr5 `.xfl`, flow5 `.fl5`, `.plr`), automatic 2D polar meshes for 3D runs, the background **job manager** |
 | `crates/cli` | the headless `foiley` binary: command line, XFoil mode, start-up routing to the companions |
 | `companions/studio` | `foiley-studio`: Foiley Studio (egui) and `snap`, a workspace of its own run by `foiley studio` |
@@ -155,8 +156,8 @@ foiley plane info glider.xml                     # xflr5 / flow5 XML or a .foile
 foiley plane analyze glider.xml --type t2 --method vlm2 --range=-2:10:1 --strips span.csv
 foiley plane analyze glider.xml --type t7 --gain 1,0,5 --gain 1,1,5 --response doublet:0.5 --response-out r.csv
 foiley plane analyze tests/data/projects/flapped.foiley --type t9 --elevator 1,-10,10 --range 7:21:1 --save trimmed.foiley
-foiley plane analyze glider.xml --method tripanel --inviscid --speed 20 -f json -o out.json
-foiley plane analyze glider.xml --method trilinear --inviscid --range=0:6:2  # Galerkin linear doublets
+foiley plane analyze glider.xml --method panel-p1 --inviscid --speed 20 -f json -o out.json
+foiley plane analyze glider.xml --method panel-p1 --inviscid --range=0:6:2  # Galerkin linear doublets
 foiley plane analyze glider.xml --free-wake 4 --range 2:8:2            # relaxed VLM wake
 foiley plane import-fuselage glider.xml --file body.step --units auto --mass 0.3 --save g.foiley
 foiley plane export g.foiley --avl g.avl --mass g.mass --stl g.stl --xml g.xml
@@ -166,7 +167,7 @@ foiley run docs/examples/glider_study.json       # scripted study (see the examp
 foiley < script.xfoil                            # XFoil-compatible menu mode
 ```
 
-* Missing 2D polars for viscous or LLT 3D runs are computed automatically
+* Missing 2D polars for viscous 3D runs are computed automatically
   over the Reynolds range the analysis needs (`--auto-polars N`).
 * NACA foils referenced by an imported plane are generated automatically,
   in every family Foiley generates.
@@ -347,9 +348,9 @@ in xflr5 and flow5; use VLM or panels for swept or dihedral wings.
 * The source potential matches brute-force numerical integration, and its
   analytic velocity matches the finite-difference gradient.
 
-**3D aerodynamics** (`crates/plane/tests/validation.rs`)
+**3D aerodynamics** (`crates/aero3d/tests/validation.rs`)
 
-The [wind-tunnel regression](crates/plane/tests/wind_tunnel.rs) compares three
+The [wind-tunnel regression](crates/aero3d/tests/wind_tunnel.rs) compares
 inviscid methods with the 6 ft chord, 36 ft span NACA 23012 wing tested at
 Langley (85.5 ft/s, zero-lift Reynolds number 3.362 million). It uses five
 finite-wing angles from −2.6° to 8.4° and the report's aerodynamic center as
@@ -367,7 +368,7 @@ The measured Cm values in this sample range from −0.008 to −0.005, with a
 reported precision of ±0.003. All three methods predict nose-down moments,
 but each exceeds that precision at some angles. This comparison covers
 attached flow on one wing. Run it with
-`cargo test --release -p foiley-plane --test wind_tunnel -- --nocapture`.
+`cargo test --release -p foiley-aero3d --test wind_tunnel -- --nocapture`.
 
 * An aspect-ratio-8 rectangular wing gives CLα ≈ 4.6/rad and span
   efficiency 0.98, consistent with lifting-surface theory. VLM1 and VLM2 agree.
@@ -377,7 +378,7 @@ attached flow on one wing. Run it with
 * With a fuselage, the induced drag stays positive and scales with CL², because
   circulation is carried across the fuselage.
 * Ground effect reduces induced drag and increases lift.
-* Galerkin linear-doublet triangles (`crates/plane/tests/trilinear.rs`) pass
+* Galerkin linear-doublet triangles (`crates/aero3d/tests/trilinear.rs`) pass
   thin-wing lift-slope, trailing-edge pressure, mesh and quadrature refinement,
   symmetry, camber, ground, fuselage and flap checks.
 * The free wake stays within 5% of the rigid-wake lift and trails downwards.

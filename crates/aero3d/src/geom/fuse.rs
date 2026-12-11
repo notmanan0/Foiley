@@ -308,6 +308,7 @@ impl Fuse {
 }
 
 /// Precomputed fuselage section interpolator for fast repeated `section_at` queries.
+#[allow(clippy::large_enum_variant)]
 pub enum FuseSectionCache {
     Empty,
     Elliptic {
