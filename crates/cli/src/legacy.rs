@@ -1,13 +1,13 @@
 //! XFoil-compatible menu mode: reads XFoil commands from stdin, exactly like
 //! the original program (existing batch scripts run unchanged).
 
-use foiley::cli::{Input, Session};
+use foiley_foil2d::script::{Input, Session};
 
 pub fn run(file: Option<String>, verbose: bool) {
     if verbose {
-        foiley::set_verbose(true);
+        foiley_foil2d::set_verbose(true);
     }
     let mut s = Session::new(Input::stdin());
     s.run(file);
-    foiley::flush_out();
+    foiley_foil2d::flush_out();
 }

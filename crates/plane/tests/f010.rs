@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use foiley_core::Vec3;
-use foiley_foil::Foil;
+use foiley_foil2d::Foil;
 use foiley_plane::analysis::ControlTarget;
 use foiley_plane::export::{avl, avl_with_gains, import_avl};
 use foiley_plane::geom::{Plane, Wing, WingKind, WingSection};
@@ -11,7 +11,7 @@ use foiley_plane::FoilDb;
 #[test]
 fn f010_asymmetric_export_two_surfaces() {
     let f = naca0012();
-    let f9 = foiley_foil::Foil::naca("0009").unwrap();
+    let f9 = foiley_foil2d::Foil::naca("0009").unwrap();
     let mut db = db_with(&f);
     db.add_foil(&f9);
     let mut asym = review_rect(&f);

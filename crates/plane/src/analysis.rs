@@ -1084,7 +1084,7 @@ impl PlanePolar {
             alpha_eff: s.alpha_eff,
             out_of_polar: s.out_of_polar,
             envelope: s.envelope,
-            default_goal: foiley_foil::optim::DragGoal::Minimise,
+            default_goal: foiley_foil2d::optim::DragGoal::Minimise,
         })
     }
 
@@ -1097,7 +1097,7 @@ impl PlanePolar {
     /// * Near-duplicate `(Re, local Cl)` points (e.g. T5 sideslip / T7 stability) are collapsed so
     ///   one operating point is never triple-weighted.
     pub fn pick_flight_regimes(&self, wing: usize, span_pos: f64) -> Vec<StationPoint> {
-        use foiley_foil::optim::DragGoal;
+        use foiley_foil2d::optim::DragGoal;
 
         let raw: Vec<(usize, &PlaneOpp, &StripResult)> = self
             .points
@@ -1312,14 +1312,14 @@ pub struct StationPoint {
     pub envelope: u8,
     /// Default drag goal recommended for this regime (`AtMostOriginal` for slow/high-CL).
     #[serde(default)]
-    pub default_goal: foiley_foil::optim::DragGoal,
+    pub default_goal: foiley_foil2d::optim::DragGoal,
 }
 
 impl StationPoint {
     /// Convert this 3D station point into an optimiser operating-point row,
     /// preserving the extracted Reynolds number without clamping.
-    pub fn to_operating_point(&self, goal: foiley_foil::optim::DragGoal, weight: f64) -> foiley_foil::optim::OperatingPoint {
-        foiley_foil::optim::OperatingPoint {
+    pub fn to_operating_point(&self, goal: foiley_foil2d::optim::DragGoal, weight: f64) -> foiley_foil2d::optim::OperatingPoint {
+        foiley_foil2d::optim::OperatingPoint {
             label: self.label.clone(),
             enabled: true,
             re: self.re.round(),
@@ -1330,7 +1330,7 @@ impl StationPoint {
     }
 
     /// Convert using this regime's recommended [`Self::default_goal`] and weight 1.0.
-    pub fn to_default_operating_point(&self) -> foiley_foil::optim::OperatingPoint {
+    pub fn to_default_operating_point(&self) -> foiley_foil2d::optim::OperatingPoint {
         self.to_operating_point(self.default_goal, 1.0)
     }
 }
@@ -1530,7 +1530,7 @@ impl<'a> Ctx<'a> {
     /// Section data of one foil at a flap angle: linear between the two
     /// nearest families of its flap set, then in Re.  The flag is set when
     /// the angle lies outside the deflected families (none, or beyond them).
-    fn section_at(&self, base: FamilyId, flap: f64, re: f64, cl: f64, alpha_eff: f64) -> Option<(foiley_foil::FoilPoint, Envelope, bool)> {
+    fn section_at(&self, base: FamilyId, flap: f64, re: f64, cl: f64, alpha_eff: f64) -> Option<(foiley_foil2d::FoilPoint, Envelope, bool)> {
         let get = |f: FamilyId| if self.def.viscous_from_cl { self.db.at_re_cl(f, re, cl) } else { self.db.at_re_alpha(f, re, alpha_eff) };
         if flap.abs() <= 1e-9 {
             let (p, e) = get(base)?;
@@ -1555,7 +1555,7 @@ impl<'a> Ctx<'a> {
         let (pa, ea) = get(lo.1)?;
         let (pb, eb) = get(hi.1)?;
         let t = (flap - lo.0) / (hi.0 - lo.0);
-        Some((foiley_foil::polar::lerp_point(&pa, &pb, t), ea.combine(eb), false))
+        Some((foiley_foil2d::polar::lerp_point(&pa, &pb, t), ea.combine(eb), false))
     }
 
     /// Viscous drag, transition and section Cm for a strip: interpolated
@@ -2328,18 +2328,18 @@ mod station_tests {
         assert!((regimes[2].cl - 0.18).abs() < 1e-9);
         assert!(regimes[2].re > regimes[1].re && regimes[1].re > regimes[0].re);
 
-        let op = regimes[1].to_operating_point(foiley_foil::optim::DragGoal::Minimise, 1.0);
+        let op = regimes[1].to_operating_point(foiley_foil2d::optim::DragGoal::Minimise, 1.0);
         assert_eq!(op.label, "Cruise");
         assert!((op.cl - 0.58).abs() < 1e-3);
         assert!(op.re > 1.0e5);
-        assert_eq!(regimes[0].default_goal, foiley_foil::optim::DragGoal::AtMostOriginal);
-        assert_eq!(regimes[1].default_goal, foiley_foil::optim::DragGoal::Minimise);
+        assert_eq!(regimes[0].default_goal, foiley_foil2d::optim::DragGoal::AtMostOriginal);
+        assert_eq!(regimes[1].default_goal, foiley_foil2d::optim::DragGoal::Minimise);
     }
 
     #[test]
     fn regime_picking_handles_t4_speed_sweep_t1_t5_short_and_offset_fin() {
         use crate::geom::{Wing, WingKind, WingSection};
-        use foiley_foil::optim::DragGoal;
+        use foiley_foil2d::optim::DragGoal;
 
         let make_pt = |alpha: f64, v: f64, beta: f64, cl: f64, cd: f64, local_cl: f64, y: f64| PlaneOpp {
             alpha,

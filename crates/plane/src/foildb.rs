@@ -2,7 +2,7 @@
 //! shapes for meshing and polar interpolation for viscous drag.
 
 use foiley_core::hash::{Hash32, Hasher};
-use foiley_foil::{Foil, FoilPoint, FoilPolar};
+use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -417,7 +417,7 @@ impl FoilDb {
         let (pa, oa) = f(a)?;
         let (pb, ob) = f(b)?;
         let t = (re - a.re) / (b.re - a.re);
-        Some((foiley_foil::polar::lerp_point(&pa, &pb, t), Envelope::from_flags(false, oa || ob)))
+        Some((foiley_foil2d::polar::lerp_point(&pa, &pb, t), Envelope::from_flags(false, oa || ob)))
     }
 
     /// Linearised lift: (zero-lift angle deg, slope per degree) at a Re.

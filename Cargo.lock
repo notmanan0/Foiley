@@ -409,20 +409,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
-name = "foiley"
-version = "1.3.0"
-dependencies = [
- "foiley",
- "mimalloc",
- "rayon",
-]
-
-[[package]]
 name = "foiley-app"
 version = "1.3.0"
 dependencies = [
  "foiley-core",
- "foiley-foil",
+ "foiley-foil2d",
  "foiley-plane",
  "rayon",
  "serde",
@@ -434,7 +425,7 @@ name = "foiley-avl"
 version = "1.3.0"
 dependencies = [
  "foiley-core",
- "foiley-foil",
+ "foiley-foil2d",
  "foiley-plane",
  "rayon",
  "serde",
@@ -446,11 +437,10 @@ name = "foiley-cli"
 version = "1.3.0"
 dependencies = [
  "clap",
- "foiley",
  "foiley-app",
  "foiley-avl",
  "foiley-core",
- "foiley-foil",
+ "foiley-foil2d",
  "foiley-plane",
  "foiley-prop",
  "mimalloc",
@@ -471,11 +461,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "foiley-foil"
+name = "foiley-foil2d"
 version = "1.3.0"
 dependencies = [
- "foiley",
  "foiley-core",
+ "foiley-foil2d",
+ "mimalloc",
  "rayon",
  "serde",
  "serde_json",
@@ -486,7 +477,7 @@ name = "foiley-plane"
 version = "1.3.0"
 dependencies = [
  "foiley-core",
- "foiley-foil",
+ "foiley-foil2d",
  "quick-xml",
  "rayon",
  "serde",

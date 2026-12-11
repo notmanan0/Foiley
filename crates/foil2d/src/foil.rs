@@ -1,0 +1,695 @@
+//! Airfoil geometry.
+
+use crate::gen::Recipe;
+use crate::FoilError;
+use crate::geom::geopar;
+use crate::spline::{scalc, segspl, seval, sinvrt};
+use crate::xfoil::{XFoil, IBX, IQX};
+use serde::{Deserialize, Serialize};
+
+/// An airfoil: coordinates ordered from the trailing edge along the upper
+/// surface to the leading edge and back along the lower surface
+/// (counter-clockwise, "Selig" order), chord normally 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Foil {
+    pub name: String,
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    /// Trailing-edge flap hinge (x/c, y/t in 0..1), if this foil is used as a
+    /// control surface in a 3D wing.  Deflection is applied by the 3D mesher.
+    #[serde(default)]
+    pub hinge: Option<(f64, f64)>,
+    /// Free-form description / provenance ("NACA 2412", "flap 10 deg"...).
+    #[serde(default)]
+    pub note: String,
+    /// How the shape was generated (NACA designation, CST weights, ...), so
+    /// editors can reopen it.  Operations that change the shape clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<Recipe>,
+}
+
+/// Geometric properties of a foil.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FoilProps {
+    pub points: usize,
+    pub chord: f64,
+    /// max thickness / chord
+    pub thickness: f64,
+    pub x_thickness: f64,
+    /// max camber / chord
+    pub camber: f64,
+    pub x_camber: f64,
+    /// leading-edge radius / chord
+    pub le_radius: f64,
+    /// trailing-edge gap / chord
+    pub te_gap: f64,
+    /// trailing-edge included angle, degrees
+    pub te_angle: f64,
+    /// cross-section area / chord^2
+    pub area: f64,
+}
+
+/// Whether a .dat title must be written in quotes to read back unchanged:
+/// its first two tokens would read as a point, or it is itself quoted.
+fn title_needs_quotes(name: &str) -> bool {
+    let numeric = name.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()).take(2).filter(|t| t.parse::<f64>().is_ok()).count() == 2;
+    numeric || (name.len() >= 2 && name.starts_with('"') && name.ends_with('"'))
+}
+
+/// 1-based copy (index 0 unused) as the XFoil engine expects.
+fn one_based(v: &[f64]) -> Vec<f64> {
+    let mut o = Vec::with_capacity(v.len() + 1);
+    o.push(0.0);
+    o.extend_from_slice(v);
+    o
+}
+
+fn quiet_engine() -> XFoil {
+    crate::set_quiet(true);
+    let mut xf = XFoil::new();
+    xf.verbose = false;
+    xf.par_inner = false;
+    xf
+}
+
+struct SurfaceSpline {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    s: Vec<f64>,
+    xp: Vec<f64>,
+    yp: Vec<f64>,
+    ile: usize,
+}
+
+impl SurfaceSpline {
+    fn new(foil: &Foil) -> Self {
+        let n = foil.n();
+        let x = one_based(&foil.x);
+        let y = one_based(&foil.y);
+        let mut s = vec![0.0; n + 1];
+        let mut xp = vec![0.0; n + 1];
+        let mut yp = vec![0.0; n + 1];
+        scalc(&x, &y, &mut s, n);
+        segspl(&x, &mut xp, &s, n);
+        segspl(&y, &mut yp, &s, n);
+        Self { x, y, s, xp, yp, ile: foil.le_index() + 1 }
+    }
+
+    fn surface_y(&self, xc: f64) -> (f64, f64) {
+        let Self { x, y, s, xp, yp, ile } = self;
+        let ile = *ile;
+        let n = x.len() - 1;
+        let xmin = x[ile];
+        let xmax = x[1].max(x[n]);
+        let xi = xmin + xc.clamp(0.0, 1.0) * (xmax - xmin);
+        let mut su = s[1] + (s[ile] - s[1]) * (1.0 - xc);
+        let mut sl = s[ile] + (s[n] - s[ile]) * xc;
+        sinvrt(&mut su, xi, x, xp, s, n);
+        sinvrt(&mut sl, xi, x, xp, s, n);
+        let su = su.clamp(s[1], s[ile]);
+        let sl = sl.clamp(s[ile], s[n]);
+        (seval(su, y, yp, s, n), seval(sl, y, yp, s, n))
+    }
+}
+
+impl Foil {
+    pub fn new(name: impl Into<String>, x: Vec<f64>, y: Vec<f64>) -> Result<Foil, FoilError> {
+        let f = Foil { name: name.into(), x, y, hinge: None, note: String::new(), recipe: None };
+        f.validate()?;
+        Ok(f)
+    }
+
+    pub fn n(&self) -> usize {
+        self.x.len()
+    }
+
+    /// Check that the geometry is usable by the solvers.
+    pub fn validate(&self) -> Result<(), FoilError> {
+        let n = self.x.len();
+        if n != self.y.len() {
+            return Err(FoilError::Geometry("x and y have different lengths".into()));
+        }
+        if n < 10 {
+            return Err(FoilError::Geometry(format!("only {n} points; at least 10 are needed")));
+        }
+        if n > IBX - 2 {
+            return Err(FoilError::Geometry(format!("{n} points; the maximum is {}", IBX - 2)));
+        }
+        if self.x.iter().chain(&self.y).any(|v| !v.is_finite()) {
+            return Err(FoilError::Geometry("coordinates contain NaN or infinite values".into()));
+        }
+        // lengths, areas and spline sums of larger values overflow
+        if self.x.iter().chain(&self.y).any(|v| v.abs() > 1e6) {
+            return Err(FoilError::Geometry("coordinates larger than 1e6 in magnitude".into()));
+        }
+        let chord = self.x.iter().cloned().fold(f64::MIN, f64::max) - self.x.iter().cloned().fold(f64::MAX, f64::min);
+        if chord <= 1e-9 {
+            return Err(FoilError::Geometry("zero chord".into()));
+        }
+        Ok(())
+    }
+
+    /// A NACA section from its designation: 4-digit ("2412"), 5-digit
+    /// ("23012", reflexed "23112", any design CL "43012"), 4-digit modified
+    /// ("0012-64"), 16-series ("16-212"), 6-series ("63-206", "64(2)-415",
+    /// "65-415 a=0.5") or 6A-series ("64A010"); "closed TE" after a 4- or
+    /// 5-digit code closes its trailing edge.  See [`crate::gen::naca::parse`].
+    ///
+    /// The codes XFoil's NACA command accepts (4-digit, 210xx-250xx) give
+    /// exactly the geometry of earlier Foiley versions.
+    ///
+    /// Codes that do not parse but are digits joined only by separators, as
+    /// Foiley 1.1 read them ("24-12", "23-012", "24_12"), give the section
+    /// of those digits.  Trailing words are not dropped: "2412 mod" is an
+    /// error, not NACA 2412.
+    pub fn naca(code: &str) -> Result<Foil, FoilError> {
+        Recipe::Naca { designation: code.to_string() }.generate(None)
+    }
+
+    /// Generate a foil from a recipe, named `name` (a NACA section keeps its
+    /// designation as the name when `name` is `None`).
+    pub fn from_recipe(recipe: &Recipe, name: Option<&str>) -> Result<Foil, FoilError> {
+        recipe.generate(name)
+    }
+
+    /// Parse a coordinate file (Selig or Lednicer .dat; blanks, tabs or commas).
+    pub fn from_dat(text: &str, fallback_name: &str) -> Result<Foil, FoilError> {
+        let mut name = String::new();
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for line in text.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let nums: Vec<f64> = l.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()).map_while(|t| t.parse::<f64>().ok()).collect();
+            if nums.len() >= 2 {
+                pts.push((nums[0], nums[1]));
+            } else if pts.is_empty() && name.is_empty() {
+                // to_dat quotes a title that would read as numbers, or one
+                // that is itself quoted; anything else is kept as written
+                name = match l.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
+                    Some(inner) if title_needs_quotes(inner) => inner.to_string(),
+                    _ => l.to_string(),
+                };
+            }
+        }
+        if name.is_empty() {
+            name = fallback_name.to_string();
+        }
+        // Lednicer format: first numeric line holds the point counts (> 1).
+        if let Some(&(a, b)) = pts.first() {
+            if a > 1.5 && b > 1.5 && a.fract() == 0.0 && b.fract() == 0.0 {
+                let (nu, nl) = (a as usize, b as usize);
+                let body = &pts[1..];
+                if nu.checked_add(nl).is_some_and(|total| body.len() >= total) {
+                    let upper = &body[..nu];
+                    let lower = &body[nu..nu + nl];
+                    let mut out: Vec<(f64, f64)> = upper.iter().rev().cloned().collect();
+                    let skip = if lower.first().map(|p| (p.0 - upper[0].0).abs() < 1e-9 && (p.1 - upper[0].1).abs() < 1e-9).unwrap_or(false) { 1 } else { 0 };
+                    out.extend(lower[skip..].iter().cloned());
+                    pts = out;
+                } else {
+                    pts.remove(0);
+                }
+            }
+        }
+        // drop consecutive duplicates
+        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
+        let (mut x, mut y): (Vec<f64>, Vec<f64>) = pts.into_iter().unzip();
+        // make counter-clockwise
+        let n = x.len();
+        let mut area = 0.0;
+        for i in 0..n {
+            let j = (i + 1) % n;
+            area += 0.5 * (y[i] + y[j]) * (x[i] - x[j]);
+        }
+        if area < 0.0 {
+            x.reverse();
+            y.reverse();
+        }
+        let mut f = Foil::new(name.trim().to_string(), x, y)?;
+        f.note = "loaded from file".into();
+        Ok(f)
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Foil, FoilError> {
+        let text = std::fs::read_to_string(path).map_err(|e| FoilError::Io(format!("{}: {e}", path.display())))?;
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        Foil::from_dat(&text, &stem)
+    }
+
+    /// Selig-format .dat text.
+    pub fn to_dat(&self) -> String {
+        let mut s = if title_needs_quotes(&self.name) { format!("\"{}\"\n", self.name) } else { format!("{}\n", self.name) };
+        for (x, y) in self.x.iter().zip(&self.y) {
+            s.push_str(&format!("{:10.6} {:10.6}\n", x, y));
+        }
+        s
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), FoilError> {
+        std::fs::write(path, self.to_dat()).map_err(|e| FoilError::Io(format!("{}: {e}", path.display())))
+    }
+
+    /// Build an XFoil engine instance with this foil as the buffer airfoil,
+    /// paneled with `npan` panels (XFoil PANGEN).
+    pub fn engine(&self, pan: &Paneling) -> Result<XFoil, FoilError> {
+        self.validate()?;
+        let mut xf = quiet_engine();
+        let n = self.n();
+        xf.set_buffer(&one_based(&self.x), &one_based(&self.y), n, &self.name);
+        xf.npan = pan.panels.clamp(20, IQX - 6);
+        xf.cvpar = pan.le_bunching;
+        xf.cterat = pan.te_bunching;
+        xf.ctrrat = pan.refined_ratio;
+        xf.pangen(false);
+        if xf.n < 10 {
+            return Err(FoilError::Geometry("paneling failed".into()));
+        }
+        Ok(xf)
+    }
+
+    /// Build an XFoil engine with the panel nodes `input` asks for: PANGEN
+    /// ([`Foil::engine`]) or the coordinates themselves (XFoil LOAD + PCOP).
+    pub fn engine_nodes(&self, input: &NodeInput) -> Result<XFoil, FoilError> {
+        if let NodeInput::Pangen(p) = input {
+            return self.engine(p);
+        }
+        self.validate()?;
+        let n = self.n();
+        if n > IQX - 5 {
+            return Err(FoilError::Geometry(format!("'{}' has {n} points: preserving them as panel nodes allows at most {}; use PANGEN paneling", self.name, IQX - 5)));
+        }
+        let mut xf = quiet_engine();
+        xf.set_buffer(&one_based(&self.x), &one_based(&self.y), n, &self.name);
+        xf.abcopy(false);
+        if xf.n < 10 {
+            return Err(FoilError::Geometry(format!("'{}': fewer than 10 distinct panel nodes", self.name)));
+        }
+        Ok(xf)
+    }
+
+    /// Repanel with XFoil's curvature-based distribution.
+    pub fn repaneled(&self, pan: &Paneling) -> Result<Foil, FoilError> {
+        let xf = self.engine(pan)?;
+        let mut f = self.clone();
+        f.x = xf.x[1..=xf.n].to_vec();
+        f.y = xf.y[1..=xf.n].to_vec();
+        f.note = format!("repaneled ({} panels)", xf.n);
+        // regenerating from the recipe would undo the new paneling
+        f.recipe = None;
+        Ok(f)
+    }
+
+    /// Geometric properties (via XFoil GEOPAR on a spline of the coordinates).
+    pub fn props(&self) -> FoilProps {
+        let n = self.n();
+        if n < 3 || self.validate().is_err() {
+            return FoilProps::default();
+        }
+        let x = one_based(&self.x);
+        let y = one_based(&self.y);
+        let mut s = vec![0.0; n + 1];
+        let mut xp = vec![0.0; n + 1];
+        let mut yp = vec![0.0; n + 1];
+        scalc(&x, &y, &mut s, n);
+        segspl(&x, &mut xp, &s, n);
+        segspl(&y, &mut yp, &s, n);
+        let _q = crate::quiet_scope();
+        let g = geopar(&x, &xp, &y, &yp, &s, n, false);
+        let gap = ((self.x[0] - self.x[n - 1]).powi(2) + (self.y[0] - self.y[n - 1]).powi(2)).sqrt();
+        let ch = if g.chord > 0.0 { g.chord } else { 1.0 };
+        FoilProps {
+            points: n,
+            chord: g.chord,
+            thickness: g.thick / ch,
+            x_thickness: g.xthick,
+            camber: g.cambr / ch,
+            x_camber: g.xcambr,
+            le_radius: g.radle / ch,
+            te_gap: gap / ch,
+            te_angle: g.angte,
+            area: g.area / (ch * ch),
+        }
+    }
+
+    /// Index of the leading-edge point (minimum x).
+    pub fn le_index(&self) -> usize {
+        let mut k = 0;
+        for i in 1..self.n() {
+            if self.x[i] < self.x[k] {
+                k = i;
+            }
+        }
+        k
+    }
+
+    /// y of the upper and lower surfaces at chord position `xc` (0..1, in
+    /// the foil's own x range), by spline inversion.
+    pub fn surface_y(&self, xc: f64) -> (f64, f64) {
+        let _q = crate::quiet_scope();
+        SurfaceSpline::new(self).surface_y(xc)
+    }
+
+    /// Camber and thickness lines at `m+1` cosine-spaced stations:
+    /// returns (x, camber, thickness).
+    pub fn camber_thickness(&self, m: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let xs = foiley_core::interp::distribution(foiley_core::Spacing::Cosine, m);
+        let mut c = Vec::with_capacity(xs.len());
+        let mut t = Vec::with_capacity(xs.len());
+        let _q = crate::quiet_scope();
+        let spline = SurfaceSpline::new(self);
+        for &xc in &xs {
+            let (yu, yl) = spline.surface_y(xc);
+            c.push(0.5 * (yu + yl));
+            t.push(yu - yl);
+        }
+        (xs, c, t)
+    }
+
+    /// Mid-camber line y at chord fraction `xc` (used by the thin-surface 3D solvers).
+    pub fn camber_at(&self, xc: f64) -> f64 {
+        let (u, l) = self.surface_y(xc);
+        0.5 * (u + l)
+    }
+
+    /// Thickness-to-chord ratio t/c at chord fraction `xc` (0..1), measured
+    /// on the normalised foil (unit chord, LE at origin, chord along x).
+    pub fn thickness_at(&self, xc: f64) -> f64 {
+        if self.n() < 3 || self.validate().is_err() {
+            return 0.0;
+        }
+        let n = self.normalized();
+        let (u, l) = n.surface_y(xc.clamp(0.0, 1.0));
+        (u - l).max(0.0)
+    }
+
+    /// Hash of the normalized coordinates (unit chord, LE at the origin,
+    /// de-rotated), quantized to 1e-9 chord.  Name, note and hinge are not
+    /// part of it.
+    pub fn geom_hash(&self) -> foiley_core::hash::Hash32 {
+        let g = if self.n() >= 3 { self.normalized() } else { self.clone() };
+        let mut h = foiley_core::hash::Hasher::new();
+        h.tag("foiley.foil.v1").f64s(&g.x).f64s(&g.y);
+        h.finish()
+    }
+
+    /// Normalise: de-rotate, unit chord, LE at origin.
+    pub fn normalized(&self) -> Foil {
+        let ile = self.le_index();
+        let (xl, yl) = (self.x[ile], self.y[ile]);
+        let n = self.n();
+        let xt = 0.5 * (self.x[0] + self.x[n - 1]);
+        let yt = 0.5 * (self.y[0] + self.y[n - 1]);
+        let ang = (yt - yl).atan2(xt - xl);
+        let ch = ((xt - xl).powi(2) + (yt - yl).powi(2)).sqrt().max(1e-12);
+        let (s, c) = (-ang).sin_cos();
+        let mut f = self.clone();
+        for i in 0..n {
+            let dx = self.x[i] - xl;
+            let dy = self.y[i] - yl;
+            f.x[i] = (c * dx - s * dy) / ch;
+            f.y[i] = (s * dx + c * dy) / ch;
+        }
+        f.note = "normalized".into();
+        f.recipe = None;
+        f
+    }
+
+    /// Linear blend between two foils (`t` = 0 gives `a`, 1 gives `b`),
+    /// done on camber and thickness so the result stays well formed.
+    pub fn interpolate(a: &Foil, b: &Foil, t: f64, name: &str) -> Result<Foil, FoilError> {
+        let m = 100;
+        let (xs, ca, ta) = a.normalized().camber_thickness(m);
+        let (_, cb, tb) = b.normalized().camber_thickness(m);
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for i in (0..=m).rev() {
+            let c = ca[i] + t * (cb[i] - ca[i]);
+            let th = ta[i] + t * (tb[i] - ta[i]);
+            x.push(xs[i]);
+            y.push(c + 0.5 * th);
+        }
+        for i in 1..=m {
+            let c = ca[i] + t * (cb[i] - ca[i]);
+            let th = ta[i] + t * (tb[i] - ta[i]);
+            x.push(xs[i]);
+            y.push(c - 0.5 * th);
+        }
+        let mut f = Foil::new(name, x, y)?;
+        f.note = format!("{:.0}% {} / {:.0}% {}", (1.0 - t) * 100.0, a.name, t * 100.0, b.name);
+        Ok(f)
+    }
+
+    /// Run an XFoil GDES operation on this foil's coordinates (the buffer
+    /// airfoil) and return the result.
+    fn gdes(&self, op: impl FnOnce(&mut XFoil, &mut crate::gdes::GdesState), note: String) -> Result<Foil, FoilError> {
+        self.validate()?;
+        crate::set_quiet(true);
+        let mut xf = XFoil::new();
+        xf.verbose = false;
+        let n = self.n();
+        xf.set_buffer(&one_based(&self.x), &one_based(&self.y), n, &self.name);
+        xf.abcopy(false);
+        let mut st = crate::gdes::GdesState::default();
+        crate::gdes::begin(&xf, &mut st);
+        op(&mut xf, &mut st);
+        let nb = xf.nb;
+        let mut f = self.clone();
+        f.recipe = None;
+        f.x = xf.xb[1..=nb].to_vec();
+        f.y = xf.yb[1..=nb].to_vec();
+        f.note = note;
+        f.validate()?;
+        Ok(f)
+    }
+
+    /// Deflect a trailing-edge flap: hinge at `x_hinge` (x/c) and relative
+    /// height `y_rel` (0 = lower surface, 1 = upper), `deg` positive down.
+    pub fn with_flap(&self, x_hinge: f64, y_rel: f64, deg: f64) -> Result<Foil, FoilError> {
+        if deg == 0.0 {
+            return Ok(self.clone());
+        }
+        if !(0.05..0.98).contains(&x_hinge) {
+            return Err(FoilError::Geometry("flap hinge x/c must be between 0.05 and 0.98".into()));
+        }
+        let mut f = self.gdes(|xf, _| crate::gdes::flap(xf, x_hinge, y_rel, deg), format!("flap {deg:+.1} deg at x/c={x_hinge}"))?;
+        f.hinge = self.hinge;
+        Ok(f)
+    }
+    /// Set the trailing-edge gap (fraction of chord), blended over `blend` (x/c).
+    pub fn with_te_gap(&self, gap: f64, blend: f64) -> Result<Foil, FoilError> {
+        self.gdes(|xf, _| crate::gdes::te_gap(xf, gap, blend), format!("TE gap {gap}"))
+    }
+    /// Scale the leading-edge radius by `factor`, blended to `blend` (x/c).
+    pub fn with_le_radius(&self, factor: f64, blend: f64) -> Result<Foil, FoilError> {
+        self.gdes(|xf, _| crate::gdes::le_radius(xf, factor, blend), format!("LE radius x{factor}"))
+    }
+    /// Scale thickness and camber.
+    ///
+    /// XFoil's TFAC pairs each point with the point at the same x on the
+    /// other surface.  On a blunt trailing edge cut at a slant (a cambered
+    /// plate, say) one side can run past the other and the result is
+    /// wrecked; that is reported as an error instead of returned.
+    pub fn scaled_tc(&self, tfac: f64, cfac: f64) -> Result<Foil, FoilError> {
+        let f = self.gdes(|xf, st| crate::gdes::scale_thickness_camber(xf, st, tfac, cfac), format!("thickness x{tfac}, camber x{cfac}"))?;
+        let (before, after) = (self.props(), f.props());
+        let close = |got: f64, want: f64| (got - want).abs() <= 0.1 * want.abs() + 2e-3;
+        if !close(after.chord, before.chord) || !close(after.thickness, tfac * before.thickness) || !close(after.camber, cfac * before.camber) {
+            return Err(FoilError::Geometry(format!(
+                "XFoil's thickness/camber scaling did not work on '{}' (it gave t/c {:.2}%, camber {:.2}%); for a generated foil, generate it again at the new size",
+                self.name,
+                after.thickness * 100.0,
+                after.camber * 100.0
+            )));
+        }
+        Ok(f)
+    }
+    /// Set absolute max thickness and camber (chord fractions); `None` keeps.
+    pub fn with_tc(&self, t: Option<f64>, c: Option<f64>) -> Result<Foil, FoilError> {
+        let p = self.props();
+        let tf = t.map(|v| if p.thickness > 0.0 { v / p.thickness } else { 1.0 }).unwrap_or(1.0);
+        let cf = c.map(|v| if p.camber.abs() > 1e-9 { v / p.camber } else { 1.0 }).unwrap_or(1.0);
+        if c.is_some() && p.camber.abs() <= 1e-9 && c.unwrap().abs() > 1e-9 {
+            return Err(FoilError::Geometry("cannot set the camber of a symmetric foil by scaling; use interpolation with a cambered foil".into()));
+        }
+        self.scaled_tc(tf, cf)
+    }
+    /// Move the points of max thickness / max camber to new chord positions.
+    pub fn with_high_points(&self, x_thick: f64, x_camber: f64) -> Result<Foil, FoilError> {
+        self.gdes(|xf, st| crate::gdes::move_high_points(xf, st, x_thick, x_camber), format!("max t at {x_thick}, max c at {x_camber}"))
+    }
+    /// Rotate so that the chord line is horizontal.
+    pub fn derotated(&self) -> Result<Foil, FoilError> {
+        self.gdes(|xf, _| crate::gdes::derotate(xf), "derotated".into())
+    }
+}
+
+/// XFoil PANGEN paneling parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Paneling {
+    /// number of panel nodes (XFoil default 160, max 364)
+    pub panels: usize,
+    /// panel bunching by curvature (LE), 0..~2 (default 1)
+    pub le_bunching: f64,
+    /// TE/LE panel density ratio (default 0.15)
+    pub te_bunching: f64,
+    /// refined-area/LE panel density ratio (default 0.2)
+    pub refined_ratio: f64,
+}
+
+impl Default for Paneling {
+    fn default() -> Self {
+        Paneling { panels: 160, le_bunching: 1.0, te_bunching: 0.15, refined_ratio: 0.2 }
+    }
+}
+
+/// Where the solver's panel nodes come from (`AnalysisSettings::paneling`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NodeInput {
+    /// XFoil PANE: PANGEN repanels the input coordinates by curvature
+    Pangen(Paneling),
+    /// XFoil LOAD + PCOP: the input coordinates are the panel nodes
+    /// (repeated consecutive points are dropped, as PCOP does)
+    Preserve,
+}
+
+impl Default for NodeInput {
+    fn default() -> Self {
+        NodeInput::Pangen(Paneling::default())
+    }
+}
+
+impl NodeInput {
+    /// PANGEN parameters, if any.
+    pub fn pangen(&self) -> Option<&Paneling> {
+        match self {
+            NodeInput::Pangen(p) => Some(p),
+            NodeInput::Preserve => None,
+        }
+    }
+}
+
+/// Serialized as the PANGEN parameters (as `Paneling` was before) or as the
+/// string "preserve".
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum NodeInputRepr {
+    Pangen(Paneling),
+    Mode(String),
+}
+
+impl Serialize for NodeInput {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            NodeInput::Pangen(p) => NodeInputRepr::Pangen(*p),
+            NodeInput::Preserve => NodeInputRepr::Mode("preserve".into()),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeInput {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match NodeInputRepr::deserialize(d)? {
+            NodeInputRepr::Pangen(p) => Ok(NodeInput::Pangen(p)),
+            NodeInputRepr::Mode(m) if m.eq_ignore_ascii_case("preserve") => Ok(NodeInput::Preserve),
+            NodeInputRepr::Mode(m) => Err(serde::de::Error::custom(format!("unknown paneling '{m}' (expected PANGEN parameters or \"preserve\")"))),
+        }
+    }
+}
+
+/// FNV-1a (64 bit) over the IEEE bits of the node coordinates, in order
+/// x1, y1, x2, y2, ...: identical nodes give the same hash on every platform.
+pub fn node_hash(x: &[f64], y: &[f64]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (a, b) in x.iter().zip(y) {
+        for v in [a.to_bits(), b.to_bits()] {
+            for byte in v.to_le_bytes() {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn naca_props() {
+        let f = Foil::naca("2412").unwrap();
+        let p = f.props();
+        assert!((p.thickness - 0.12).abs() < 2e-3, "{p:?}");
+        assert!((p.camber - 0.02).abs() < 1e-3, "{p:?}");
+        assert!((p.x_camber - 0.4).abs() < 0.03, "{p:?}");
+        let (u, l) = f.surface_y(0.3);
+        assert!(u > 0.07 && l < -0.03, "{u} {l}");
+        assert!((f.thickness_at(0.3) - 0.12).abs() < 2e-3, "t(0.3) = {}", f.thickness_at(0.3));
+        // thickness_at is invariant under scaling and translation
+        let mut scaled = f.clone();
+        for i in 0..scaled.n() {
+            scaled.x[i] = scaled.x[i] * 2.5 + 1.0;
+            scaled.y[i] = scaled.y[i] * 2.5 - 0.5;
+        }
+        assert!((scaled.thickness_at(0.3) - f.thickness_at(0.3)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn batched_surface_samples_match_single_station_bits() {
+        for code in ["2412", "0009"] {
+            let f = Foil::naca(code).unwrap().normalized();
+            let (xs, camber, thickness) = f.camber_thickness(120);
+            assert_eq!(xs.len(), 121);
+            for (i, &x) in xs.iter().enumerate() {
+                let (u, l) = f.surface_y(x);
+                assert_eq!(camber[i].to_bits(), (0.5 * (u + l)).to_bits());
+                assert_eq!(thickness[i].to_bits(), (u - l).to_bits());
+            }
+        }
+    }
+    #[test]
+    fn dat_roundtrip_and_ops() {
+        let f = Foil::naca("0012").unwrap();
+        let g = Foil::from_dat(&f.to_dat(), "x").unwrap();
+        assert_eq!(g.n(), f.n());
+        let t = f.scaled_tc(1.5, 1.0).unwrap();
+        assert!((t.props().thickness - 0.18).abs() < 3e-3);
+        let fl = f.with_flap(0.75, 0.5, 10.0).unwrap();
+        // flap down -> TE moves down
+        assert!(fl.y[0] < -0.03, "{}", fl.y[0]);
+        let r = f.repaneled(&Paneling { panels: 120, ..Default::default() }).unwrap();
+        assert_eq!(r.n(), 120);
+        let m = Foil::interpolate(&f, &Foil::naca("4412").unwrap(), 0.5, "mix").unwrap();
+        assert!((m.props().camber - 0.02).abs() < 2e-3);
+    }
+    #[test]
+    fn numeric_titles_round_trip_and_huge_counts_do_not_panic() {
+        let mut f = Foil::naca("2412").unwrap();
+        for name in ["10 10", "1.5, 2", "\"quoted\"", "\"10 10\"", "NACA 2412", "\"My Foil\""] {
+            f.name = name.into();
+            let g = Foil::from_dat(&f.to_dat(), "x").unwrap();
+            assert_eq!((g.name.as_str(), g.n()), (name, f.n()), "{name}");
+        }
+        // a title written quoted by another program keeps its quotes
+        let txt = format!("\"My Foil\"\n{}", f.to_dat().split_once('\n').unwrap().1);
+        assert_eq!(Foil::from_dat(&txt, "x").unwrap().name, "\"My Foil\"");
+        // absurd coordinates are rejected, and props never panics on them
+        let mut big = Foil::naca("0012").unwrap();
+        big.y[3] = 1e300;
+        assert!(big.validate().is_err());
+        assert_eq!(big.props(), FoilProps::default());
+        let txt = "9223372036854775808 9223372036854775808\n0 0\n0.5 0.1\n1 0\n0.5 -0.1\n0 0\n0.2 0.05\n0.4 0.06\n0.6 0.05\n0.8 0.03\n1 0.01\n";
+        let _ = Foil::from_dat(txt, "x");
+    }
+
+    #[test]
+    fn lednicer() {
+        let txt = "TEST\n3. 3.\n\n0 0\n0.5 0.1\n1 0\n\n0 0\n0.5 -0.1\n1 0\n";
+        let r = Foil::from_dat(txt, "x");
+        // too few points -> error but parsed without panic
+        assert!(r.is_err());
+    }
+}

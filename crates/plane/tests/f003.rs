@@ -1,7 +1,7 @@
 //! F003: flap-deflected polars.
 mod common;
 use common::*;
-use foiley_foil::FoilPolar;
+use foiley_foil2d::FoilPolar;
 use foiley_plane::analysis::*;
 use foiley_plane::FoilDb;
 

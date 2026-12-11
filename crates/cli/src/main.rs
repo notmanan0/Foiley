@@ -16,11 +16,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use foiley_app::{auto, JobKind, JobManager, JobOutput, Project};
 use foiley_core::atmosphere::{isa, Fluid};
 use foiley_core::Vec3;
-use foiley_foil::analysis::PolarType;
-use foiley_foil::batch::BatchCase;
-use foiley_foil::foil::Paneling;
-use foiley_foil::{AnalysisSettings, Foil, FoilPolar, Sweep};
-use foiley_foil::gen::naca;
+use foiley_foil2d::analysis::PolarType;
+use foiley_foil2d::batch::BatchCase;
+use foiley_foil2d::foil::Paneling;
+use foiley_foil2d::{AnalysisSettings, Foil, FoilPolar, Sweep};
+use foiley_foil2d::gen::naca;
 use foiley_plane::analysis::{ElevatorTrim, Method, PolarKind, Range, RefDims};
 use foiley_plane::geom::Inertia;
 use foiley_plane::{Plane, PlanePolar, PlanePolarDef};
@@ -268,7 +268,7 @@ impl SolverOpts {
             xtr_bot: x[1],
             viscous: !self.inviscid,
             max_iter: self.iter,
-            paneling: if self.keep_nodes { foiley_foil::foil::NodeInput::Preserve } else { foiley_foil::foil::NodeInput::Pangen(Paneling { panels: self.panels, ..Default::default() }) },
+            paneling: if self.keep_nodes { foiley_foil2d::foil::NodeInput::Preserve } else { foiley_foil2d::foil::NodeInput::Pangen(Paneling { panels: self.panels, ..Default::default() }) },
             recover: !self.no_recover,
             from_zero: !self.no_from_zero,
             parallel: !self.sequential,
@@ -594,8 +594,8 @@ enum GenFamily {
 }
 
 /// The recipe a `foil generate` command describes.
-fn gen_recipe(family: &GenFamily) -> Result<foiley_foil::Recipe, String> {
-    use foiley_foil::gen::{cst::Cst, kt::KarmanTrefftz, parsec::Parsec, plate, Recipe};
+fn gen_recipe(family: &GenFamily) -> Result<foiley_foil2d::Recipe, String> {
+    use foiley_foil2d::gen::{cst::Cst, kt::KarmanTrefftz, parsec::Parsec, plate, Recipe};
     let three = |s: &Option<String>, what: &str, n: usize| -> Result<Option<Vec<f64>>, String> {
         match s {
             None => Ok(None),
@@ -1214,7 +1214,7 @@ fn ensure_polars(mgr: &mut JobManager, ui: &mut Ui, proj: &mut Project, plane: &
 
 /// `foil polar --details DIR`: one file per polar point, exactly what
 /// `foil point -f json` writes, named by alpha.
-fn write_point_details(dir: &Path, polar: &FoilPolar, details: &[foiley_foil::analysis::PointDetail]) -> Result<usize, String> {
+fn write_point_details(dir: &Path, polar: &FoilPolar, details: &[foiley_foil2d::analysis::PointDetail]) -> Result<usize, String> {
     // A point solved by two marching chunks (the start of the up and down
     // marches) has two details; take the one whose point the polar kept.
     let files = polar
@@ -1495,7 +1495,7 @@ fn real_main() -> Result<(), String> {
                 }
                 let res = if re.contains(':') {
                     let (a, b, n) = parse_range(&re)?;
-                    foiley_foil::batch::re_list_geometric(a, b, n as usize)
+                    foiley_foil2d::batch::re_list_geometric(a, b, n as usize)
                 } else {
                     parse_list(&re)?
                 };
@@ -1549,7 +1549,7 @@ fn real_main() -> Result<(), String> {
                 if let Some(p) = &save {
                     preflight_output(p, false)?;
                 }
-                use foiley_foil::optim::{Algorithm, Goal, Objective, ObjectiveSpec, OptimSettings, Parameterization};
+                use foiley_foil2d::optim::{Algorithm, Goal, Objective, ObjectiveSpec, OptimSettings, Parameterization};
                 let proj = load_project(&src.project)?;
                 // Pre-load an existing separate --save project up front so a corrupt
                 // or unreadable target fails before running XFoil.
@@ -1712,7 +1712,7 @@ fn real_main() -> Result<(), String> {
             }
             FoilCmd::Inverse { src, alpha, mode, segment, scale, bump, smooth, iterations, speed_csv, out } => {
                 guard_paths(&[&out, &speed_csv], &[&src.project, &src.foil_file()])?;
-                use foiley_foil::inverse::{modify, InverseMode, ModKind, Modification};
+                use foiley_foil2d::inverse::{modify, InverseMode, ModKind, Modification};
                 let proj = load_project(&src.project)?;
                 let foil = resolve_foil(&src.foil, &proj)?;
                 let mode = if mode.to_lowercase().starts_with('f') { InverseMode::Full } else { InverseMode::Mixed };
@@ -1728,7 +1728,7 @@ fn real_main() -> Result<(), String> {
                     (_, _, true) => ModKind::Smooth,
                     _ => return Err("give --scale, --bump or --smooth".into()),
                 };
-                let pan = foiley_foil::foil::Paneling::default();
+                let pan = foiley_foil2d::foil::Paneling::default();
                 let d0 = match run_job(&mut mgr, &mut ui, "speed distribution", JobKind::Inverse { foil: foil.clone(), alpha, mode, paneling: pan, target: None, iterations })? {
                     JobOutput::Inverse(_, d) => d,
                     _ => unreachable!(),
@@ -1762,7 +1762,7 @@ fn real_main() -> Result<(), String> {
                 let recipe = gen_recipe(&family)?;
                 let f = Foil::from_recipe(&recipe, name.as_deref()).map_err(|e| e.to_string())?;
                 if let GenFamily::Kt { exact: Some(list), .. } = &family {
-                    if let foiley_foil::Recipe::KarmanTrefftz(k) = &recipe {
+                    if let foiley_foil2d::Recipe::KarmanTrefftz(k) = &recipe {
                         eprintln!("  exact inviscid solution (conformal map):");
                         for a in parse_list(list)? {
                             let s = k.exact(a).map_err(|e| e.to_string())?;
@@ -1786,9 +1786,9 @@ fn real_main() -> Result<(), String> {
                 guard_paths(&[&out], &[&src.project, &src.foil_file()])?;
                 let proj = load_project(&src.project)?;
                 let foil = resolve_foil(&src.foil, &proj)?;
-                let (cst, fit) = foiley_foil::gen::cst::Cst::fit(&foil, order).map_err(|e| e.to_string())?;
+                let (cst, fit) = foiley_foil2d::gen::cst::Cst::fit(&foil, order).map_err(|e| e.to_string())?;
                 eprintln!("  {}: CST order {order}, fit error rms {:.2e}, max {:.2e} (chord fractions)", foil.name, fit.rms, fit.max);
-                let recipe = foiley_foil::Recipe::Cst(cst.clone());
+                let recipe = foiley_foil2d::Recipe::Cst(cst.clone());
                 if json {
                     println!("{}", serde_json::to_string_pretty(&recipe).map_err(|e| e.to_string())?);
                 } else if out.is_none() {
@@ -1806,7 +1806,7 @@ fn real_main() -> Result<(), String> {
                 guard_paths(&[&out], &[&src.project, &src.foil_file()])?;
                 let proj = load_project(&src.project)?;
                 let mut f = resolve_foil(&src.foil, &proj)?;
-                let e = |r: Result<Foil, foiley_foil::FoilError>| r.map_err(|e| e.to_string());
+                let e = |r: Result<Foil, foiley_foil2d::FoilError>| r.map_err(|e| e.to_string());
                 if normalize {
                     f = f.normalized();
                 }
@@ -2140,7 +2140,7 @@ fn real_main() -> Result<(), String> {
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            let mut prepared_cache: std::collections::HashMap<String, (Foil, foiley_foil::analysis::PreparedFoil)> = std::collections::HashMap::new();
+            let mut prepared_cache: std::collections::HashMap<String, (Foil, foiley_foil2d::analysis::PreparedFoil)> = std::collections::HashMap::new();
             for line in stdin.lock().lines() {
                 let Ok(raw) = line else { break };
                 let trimmed = raw.trim();
@@ -2171,13 +2171,13 @@ fn real_main() -> Result<(), String> {
                             Ok(pair.clone())
                         } else {
                             Foil::naca(name).and_then(|f| {
-                                let pf = foiley_foil::analysis::PreparedFoil::new(&f, &st.paneling, st.wake_length)?;
+                                let pf = foiley_foil2d::analysis::PreparedFoil::new(&f, &st.paneling, st.wake_length)?;
                                 prepared_cache.insert(name.to_string(), (f.clone(), pf.clone()));
                                 Ok((f, pf))
                             })
                         };
                         match entry {
-                            Ok((f, pf)) => match foiley_foil::analysis::analyze_with_prepared(&f, &pf, &st, &Sweep::Alpha { from: alpha, to: alpha, step: 1.0 }, &foiley_core::Progress::none()) {
+                            Ok((f, pf)) => match foiley_foil2d::analysis::analyze_with_prepared(&f, &pf, &st, &Sweep::Alpha { from: alpha, to: alpha, step: 1.0 }, &foiley_core::Progress::none()) {
                                 Ok((pol, _)) => serde_json::json!({ "ok": true, "point": pol.points.first() }),
                                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
                             },
@@ -2247,7 +2247,7 @@ enum Step {
         #[serde(default)]
         from_3d: Option<From3dSpec>,
         #[serde(default)]
-        settings: foiley_foil::optim::OptimSettings,
+        settings: foiley_foil2d::optim::OptimSettings,
     },
     /// copy a plane under a new name, optionally replacing a wing foil
     CopyPlane {
@@ -2293,7 +2293,7 @@ fn csv_escape(s: &str) -> String {
 }
 
 /// Parse `--spar "x/c,min_tc"` (fraction or `%`).
-fn parse_spar(spec: &str) -> Result<foiley_foil::optim::SparConstraint, String> {
+fn parse_spar(spec: &str) -> Result<foiley_foil2d::optim::SparConstraint, String> {
     let parts: Vec<&str> = spec.split([',', ':']).map(|t| t.trim()).collect();
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
         return Err("--spar needs x/c,min_tc (e.g. 0.30,0.115 or 0.30,11.5%)".into());
@@ -2307,7 +2307,7 @@ fn parse_spar(spec: &str) -> Result<foiley_foil::optim::SparConstraint, String> 
     if !sx.is_finite() || !mt.is_finite() {
         return Err("--spar values must be finite".into());
     }
-    Ok(foiley_foil::optim::SparConstraint { x: sx, min_thickness: mt })
+    Ok(foiley_foil2d::optim::SparConstraint { x: sx, min_thickness: mt })
 }
 
 /// Resolve a 3D polar with strip results from `proj`.
@@ -2390,8 +2390,8 @@ fn extract_3d_station_regimes(
 }
 
 /// Parse `--op "[label:]Re:CL[:goal[:weight]]"`.
-fn parse_op_point(spec: &str) -> Result<foiley_foil::optim::OperatingPoint, String> {
-    use foiley_foil::optim::{DragGoal, OperatingPoint};
+fn parse_op_point(spec: &str) -> Result<foiley_foil2d::optim::OperatingPoint, String> {
+    use foiley_foil2d::optim::{DragGoal, OperatingPoint};
     let parts: Vec<&str> = spec.split(':').map(|t| t.trim()).collect();
     if parts.len() < 2 {
         return Err(format!("--op '{spec}' needs [label:]Re:CL[:min|max-orig|<=CD|=CD[:weight]]"));
@@ -2428,7 +2428,7 @@ fn parse_op_point(spec: &str) -> Result<foiley_foil::optim::OperatingPoint, Stri
     Ok(OperatingPoint { label, enabled: true, re, cl, goal, weight })
 }
 
-fn print_multipoint_summary(r: &foiley_foil::optim::OptimResult, spar: Option<foiley_foil::optim::SparConstraint>) {
+fn print_multipoint_summary(r: &foiley_foil2d::optim::OptimResult, spar: Option<foiley_foil2d::optim::SparConstraint>) {
     eprintln!("  {} evaluations, {} Pareto design(s)", r.evaluations, r.pareto.len());
     eprintln!("  {:14} {:>9} {:>7} {:>11} {:>9} {:>9} {:>16} {:>7}", "Point", "Re", "CL", "Goal", "Orig CD", "Cand CD", "Delta", "alpha");
     let base_ops = r.baseline.as_ref().map(|b| b.op_points.as_slice()).unwrap_or(&[]);
@@ -2665,7 +2665,7 @@ fn main() {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
-    use foiley_foil::optim::DragGoal;
+    use foiley_foil2d::optim::DragGoal;
 
     #[test]
     fn parse_op_point_and_spar_and_csv_escape() {

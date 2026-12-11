@@ -1,7 +1,7 @@
 //! Fixtures shared by the per-finding test files.
 #![allow(dead_code)]
 use foiley_core::{Progress, Vec3};
-use foiley_foil::{Foil, FoilPoint, FoilPolar};
+use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
 use foiley_plane::analysis::*;
 use foiley_plane::geom::*;
 use foiley_plane::FoilDb;

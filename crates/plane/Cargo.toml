@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 foiley-core.workspace = true
-foiley-foil.workspace = true
+foiley-foil2d.workspace = true
 rayon.workspace = true
 serde.workspace = true
 quick-xml.workspace = true

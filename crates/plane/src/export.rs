@@ -7,7 +7,7 @@ use crate::geom::{Plane, Wing, WingKind, WingSection};
 use crate::mesh::{build, FlapInfo, MeshOptions};
 use crate::PlaneError;
 use foiley_core::{Spacing, Vec3, DEG};
-use foiley_foil::Foil;
+use foiley_foil2d::Foil;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -278,7 +278,7 @@ pub fn avl_with_gains(plane: &Plane, db: &FoilDb, mach: f64, gains: &[(ControlTa
 
 /// Foil files referenced by `AFILE` entries: (file name, .dat text).
 /// Uses the same NACA-or-file decision as [`avl_with_gains`].
-pub fn avl_foil_files(plane: &Plane, foils: &[foiley_foil::Foil]) -> Vec<(String, String)> {
+pub fn avl_foil_files(plane: &Plane, foils: &[foiley_foil2d::Foil]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let files = avl_file_names(plane);
     for n in plane.foil_names() {
@@ -878,8 +878,8 @@ mod tests {
     #[test]
     fn avl_has_surfaces() {
         let mut db = FoilDb::new();
-        db.add_foil(&foiley_foil::Foil::naca("2412").unwrap());
-        db.add_foil(&foiley_foil::Foil::naca("0009").unwrap());
+        db.add_foil(&foiley_foil2d::Foil::naca("2412").unwrap());
+        db.add_foil(&foiley_foil2d::Foil::naca("0009").unwrap());
         let p = Plane::default_plane("NACA 2412", "NACA 0009");
         let t = avl(&p, &db, 0.0);
         assert_eq!(t.matches("SURFACE").count(), 3);
@@ -892,9 +892,9 @@ mod tests {
     #[test]
     fn a_foil_reshaped_under_a_naca_name_is_exported_as_a_file() {
         // Studio's "Replace selected" keeps the name "NACA 2412" on a CST shape
-        let mut cst = foiley_foil::Foil::from_recipe(&foiley_foil::Recipe::Cst(Default::default()), Some("NACA 2412")).unwrap();
+        let mut cst = foiley_foil2d::Foil::from_recipe(&foiley_foil2d::Recipe::Cst(Default::default()), Some("NACA 2412")).unwrap();
         cst.name = "NACA 2412".into();
-        let tail = foiley_foil::Foil::naca("0009").unwrap();
+        let tail = foiley_foil2d::Foil::naca("0009").unwrap();
         let mut db = FoilDb::new();
         db.add_foil(&cst);
         db.add_foil(&tail);
@@ -910,9 +910,9 @@ mod tests {
     #[test]
     fn foils_whose_file_names_collide_get_their_own_files() {
         let mk = |name: &str, w: f64| {
-            let mut c = foiley_foil::gen::cst::Cst::default();
+            let mut c = foiley_foil2d::gen::cst::Cst::default();
             c.upper[0] = w;
-            let mut f = foiley_foil::Foil::from_recipe(&foiley_foil::Recipe::Cst(c), Some(name)).unwrap();
+            let mut f = foiley_foil2d::Foil::from_recipe(&foiley_foil2d::Recipe::Cst(c), Some(name)).unwrap();
             f.name = name.into();
             f
         };

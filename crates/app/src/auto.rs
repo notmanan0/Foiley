@@ -18,8 +18,8 @@
 
 use foiley_core::hash::Hash32;
 use foiley_core::{Progress, Vec3};
-use foiley_foil::batch::{re_list_geometric, BatchCase};
-use foiley_foil::{AnalysisSettings, Foil, FoilPolar, Sweep};
+use foiley_foil2d::batch::{re_list_geometric, BatchCase};
+use foiley_foil2d::{AnalysisSettings, Foil, FoilPolar, Sweep};
 use foiley_plane::analysis::{make_system, mesh_options, wind_dir, wind_normal, ControlTarget, Ctx, PolarKind, G};
 use foiley_plane::mesh::build;
 use foiley_plane::{FamilyId, FoilDb, Method, Plane, PlanePolarDef};

@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 foiley-core = { path = "../../crates/core" }
-foiley-foil = { path = "../../crates/foil" }
+foiley-foil2d = { path = "../../crates/foil2d" }
 foiley-plane = { path = "../../crates/plane" }
 foiley-app = { path = "../../crates/app" }
 rayon = "1.10"

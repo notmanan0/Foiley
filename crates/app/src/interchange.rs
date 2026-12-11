@@ -3,7 +3,7 @@
 //! converts to a Foiley project.  [`import_into`] merges any of them into a
 //! project and returns the conversion report.
 
-use foiley_foil::{Foil, FoilPolar};
+use foiley_foil2d::{Foil, FoilPolar};
 use foiley_plane::analysis::PlanePolar;
 pub use foiley_plane::export::{ConversionReport, ReportEntry};
 use foiley_plane::Plane;

@@ -3,7 +3,7 @@
 //! still shown; a geometry edit does not.
 use foiley_app::Project;
 use foiley_core::Progress;
-use foiley_foil::Foil;
+use foiley_foil2d::Foil;
 use foiley_plane::analysis::{mesh_options, Range};
 use foiley_plane::geom::Fuse;
 use foiley_plane::mesh::build;

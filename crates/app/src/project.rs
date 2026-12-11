@@ -1,6 +1,6 @@
 //! Project model and file exchange.
 
-use foiley_foil::{Foil, FoilPolar};
+use foiley_foil2d::{Foil, FoilPolar};
 use foiley_plane::{FoilDb, Plane, PlanePolar};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -359,7 +359,7 @@ impl Project {
                 // NACA designations can be generated
                 for name in pl.foil_names() {
                     if self.foil(&name).is_none() {
-                        if let Some(Ok(mut f)) = foiley_foil::gen::naca::foil_from_name(&name) {
+                        if let Some(Ok(mut f)) = foiley_foil2d::gen::naca::foil_from_name(&name) {
                             f.name = name.clone();
                             self.foils.push(f);
                             loaded.push(format!("{name} (generated)"));

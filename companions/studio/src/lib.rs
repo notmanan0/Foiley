@@ -19,7 +19,7 @@ mod widgets;
 use eframe::egui::{self, Color32, RichText};
 use foiley_app::{JobId, JobKind, JobManager, JobOutput, JobStatus, Project};
 use foiley_core::progress::LogLevel;
-use foiley_foil::analysis::PointDetail;
+use foiley_foil2d::analysis::PointDetail;
 use foiley_plane::provenance::RenamedLabels;
 use foiley_plane::{FoilDb, Plane, PlanePolar, PlanePolarDef};
 use std::collections::{HashMap, VecDeque};
@@ -435,7 +435,7 @@ fn import_file(p: &mut Project, f: &std::path::Path) -> Result<String, String> {
 #[cfg(test)]
 mod review_regressions {
     use super::*;
-    use foiley_foil::{AnalysisSettings, FoilPoint, FoilPolar};
+    use foiley_foil2d::{AnalysisSettings, FoilPoint, FoilPolar};
 
     fn app() -> App {
         App::from_project(Project::starter(), JobManager::new(1), true)
@@ -486,8 +486,8 @@ mod review_regressions {
     fn superseded_background_jobs_are_hidden_and_not_logged() {
         let mut app = app();
         // the long polar holds the one compute thread, so both are cancelled before they finish
-        let sweep = foiley_foil::Sweep::Alpha { from: -10.0, to: 15.0, step: 0.05 };
-        let polar = app.jobs.submit("polar", JobKind::FoilPolar { foil: foiley_foil::Foil::naca("0012").unwrap(), settings: AnalysisSettings::default(), sweep });
+        let sweep = foiley_foil2d::Sweep::Alpha { from: -10.0, to: 15.0, step: 0.05 };
+        let polar = app.jobs.submit("polar", JobKind::FoilPolar { foil: foiley_foil2d::Foil::naca("0012").unwrap(), settings: AnalysisSettings::default(), sweep });
         let plane = app.project.planes[0].clone();
         let db = (*app.foil_db()).clone();
         let options = foiley_plane::mesh::MeshOptions::default();
@@ -656,7 +656,7 @@ mod review_regressions {
         let mut app = app();
         let plane = app.project.planes[0].clone();
         let target = PolarTarget::new(&plane);
-        app.submit("automatic batch".into(), JobKind::Batch { foils: vec![], cases: vec![], settings: AnalysisSettings::default(), sweep: foiley_foil::Sweep::AlphaList(vec![]) }, Pending::AutoPolarsThen(Box::new((plane, PlanePolarDef::default(), target))));
+        app.submit("automatic batch".into(), JobKind::Batch { foils: vec![], cases: vec![], settings: AnalysisSettings::default(), sweep: foiley_foil2d::Sweep::AlphaList(vec![]) }, Pending::AutoPolarsThen(Box::new((plane, PlanePolarDef::default(), target))));
         let id = app.pending[0].id;
         app.jobs.wait(id, |_| {});
         assert!(app.jobs.get(id).unwrap().has_output());

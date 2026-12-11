@@ -42,8 +42,8 @@ companions/studio/target/release/foiley-studio   # GUI
 
 `foiley studio` runs `foiley-studio` from the same directory as `foiley`
 (else from `PATH`), so copy it next to `foiley` to launch Studio through the
-CLI. Keeping the windowing stack out of `foiley` cut a piped `QUIT` from
-76.6 ms to the script-entry floor (see `docs/refactor-v2.md`).
+CLI. `foiley` itself links no windowing or GL code (a piped `QUIT` takes
+about 7 ms; see `docs/refactor-v2.md`).
 
 How a start is routed (`crates/cli/src/launch.rs`):
 
@@ -100,9 +100,8 @@ include scripts for recording the review cases.
 
 | crate | contents |
 |---|---|
-| `foiley` (repo root, `src/`) | the XFoil 6.99 engine: panel method, boundary layer, Newton solver, GDES/QDES/MDES. The regression tests can still select 6.97 numerics to compare with the 6.97 Fortran (F015 matrix); Foiley's pipelined, fine-parallel, scalar and AVX2 paths are bit-identical to its own sequential run. |
+| `crates/foil2d` | the 2D engine and airfoil layer. Engine: the XFoil 6.99 panel method, boundary layer and Newton solver, the XFoil-compatible batch script runner (`script`), design operations (`gdes`) and inverse design (`inverse`: QDES/MDES) as functions. The regression tests can still select 6.97 numerics to compare with the 6.97 Fortran (F015 matrix); Foiley's pipelined, fine-parallel, scalar and AVX2 paths are bit-identical to its own sequential run. Airfoil layer: `Foil` geometry and file I/O (Selig and Lednicer .dat), generators (NACA 4/5-digit, 4-digit modified, 16-, 6- and 6A-series, CST, PARSEC, Kármán–Trefftz, cambered plates; see [docs/airfoil-families.md](docs/airfoil-families.md)), the optimiser (MOPSO/GA), the 2D analysis service with convergence recovery, polar types 1/2/3/4/6, batch polar meshes |
 | `crates/core` | `Vec3`, progress and cancellation handles, dense LU and eigenvalues (faer, multithreaded), interpolation, ISA atmosphere |
-| `crates/foil` | `Foil` geometry and file I/O (Selig and Lednicer .dat), generators (NACA 4/5-digit, 4-digit modified, 16-, 6- and 6A-series, CST, PARSEC, Kármán–Trefftz, cambered plates; see [docs/airfoil-families.md](docs/airfoil-families.md)), every XFoil design operation as a function, inverse design (QDES/MDES), the optimiser (MOPSO/GA), the 2D analysis service with convergence recovery, polar types 1/2/3/4/6, batch polar meshes |
 | `crates/plane` | plane/wing/fuselage model (elliptic, NURBS, STL/STEP), reference dimensions, inertia, meshing (thin and thick, quads or triangles, flaps, tips, fuselage), LLT, VLM1, VLM2 with optional free wake, source/doublet panel methods, polar types T1 to T9 (T9: elevator-trimmed glide), trim, stability and control derivatives, modes, time responses, XML/AVL/STL exchange |
 | `crates/app` | project file (`.foiley`, JSON), imports (including xflr5 `.xfl`, flow5 `.fl5`, `.plr`), automatic 2D polar meshes for 3D runs, the background **job manager** |
 | `crates/cli` | the headless `foiley` binary: command line, XFoil mode, start-up routing to the companions |

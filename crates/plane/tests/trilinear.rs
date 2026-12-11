@@ -1,6 +1,6 @@
 //! Regressions for the lifting-surface failure that kernel-only checks miss.
 use foiley_core::{Progress, Spacing, Vec3};
-use foiley_foil::Foil;
+use foiley_foil2d::Foil;
 use foiley_plane::analysis::*;
 use foiley_plane::geom::*;
 use foiley_plane::{mesh, FoilDb};

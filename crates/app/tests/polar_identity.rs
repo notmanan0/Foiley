@@ -1,6 +1,6 @@
 //! Regression: rounded polar labels are presentation, never storage identity.
 use foiley_app::Project;
-use foiley_foil::{AnalysisSettings, Foil, FoilPoint, FoilPolar};
+use foiley_foil2d::{AnalysisSettings, Foil, FoilPoint, FoilPolar};
 
 fn polar(foil: &Foil, settings: AnalysisSettings) -> FoilPolar {
     let mut p = FoilPolar {

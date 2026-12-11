@@ -95,7 +95,7 @@ fn f009_unsupported_settings_rejected() {
 #[test]
 fn g06_no_nonfinite_points() {
     let f = naca0012();
-    let f9 = foiley_foil::Foil::naca("0009").unwrap();
+    let f9 = foiley_foil2d::Foil::naca("0009").unwrap();
     let mut db = db_with(&f);
     db.add_foil(&f9);
     for name in [&f.name, &f9.name] {

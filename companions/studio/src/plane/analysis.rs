@@ -375,7 +375,7 @@ impl App {
         plane: &Plane,
         mut def: PlanePolarDef,
         auto_polars: usize,
-        foil_defaults: &HashMap<String, foiley_foil::AnalysisSettings>,
+        foil_defaults: &HashMap<String, foiley_foil2d::AnalysisSettings>,
     ) {
         if def.name.is_empty() {
             def.name = def.auto_name();

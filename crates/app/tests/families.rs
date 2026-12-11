@@ -2,8 +2,8 @@
 //! without recipes still load, and planes naming any NACA family get their
 //! foils generated on import.
 use foiley_app::Project;
-use foiley_foil::gen::cst::Cst;
-use foiley_foil::{Foil, Recipe};
+use foiley_foil2d::gen::cst::Cst;
+use foiley_foil2d::{Foil, Recipe};
 use foiley_plane::Plane;
 
 fn temp(name: &str) -> std::path::PathBuf {

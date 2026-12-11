@@ -3,7 +3,7 @@
 
 use crate::model::*;
 use foiley_core::Vec3;
-use foiley_foil::Foil;
+use foiley_foil2d::Foil;
 use std::f64::consts::PI;
 
 const FOUR_PI: f64 = 4.0 * PI;

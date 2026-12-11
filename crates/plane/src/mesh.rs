@@ -911,7 +911,7 @@ impl Mesh {
 mod tests {
     use super::*;
     use crate::geom::{Wing, WingSection};
-    use foiley_foil::Foil;
+    use foiley_foil2d::Foil;
 
     fn db() -> FoilDb {
         let mut d = FoilDb::new();

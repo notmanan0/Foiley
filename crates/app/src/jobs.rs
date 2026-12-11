@@ -11,9 +11,9 @@
 //! * partial results (finished points / polars) are published as they come.
 
 use foiley_core::{hash::Hash32, Progress};
-use foiley_foil::analysis::{analyze_point, PointDetail};
-use foiley_foil::batch::{run_batch, BatchCase};
-use foiley_foil::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
+use foiley_foil2d::analysis::{analyze_point, PointDetail};
+use foiley_foil2d::batch::{run_batch, BatchCase};
+use foiley_foil2d::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
 use foiley_plane::mesh::{build, Mesh, MeshOptions};
 use foiley_plane::cad::Tri;
 use foiley_plane::{run_polar, FoilDb, Fuse, Plane, PlaneOpp, PlanePolar, PlanePolarDef};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 pub type JobId = u64;
 
 /// A target speed distribution for an inverse job and the node range it
-/// modifies (`None`: the whole surface), as `foiley_foil::inverse::modify` returns.
+/// modifies (`None`: the whole surface), as `foiley_foil2d::inverse::modify` returns.
 pub type InverseTarget = (Vec<f64>, Option<(usize, usize)>);
 
 /// What to compute.  Inputs are owned copies.
@@ -44,8 +44,8 @@ pub enum JobKind {
     /// Hash a mesh for comparison with a 3D polar's manifest; `foils` maps
     /// renamed foils to the names the polar ran with.
     MeshHash { plane: Plane, db: FoilDb, options: MeshOptions, foils: BTreeMap<String, String> },
-    Optimise { foil: Foil, settings: foiley_foil::optim::OptimSettings },
-    Inverse { foil: Foil, alpha: f64, mode: foiley_foil::inverse::InverseMode, paneling: foiley_foil::foil::Paneling, target: Option<InverseTarget>, iterations: usize },
+    Optimise { foil: Foil, settings: foiley_foil2d::optim::OptimSettings },
+    Inverse { foil: Foil, alpha: f64, mode: foiley_foil2d::inverse::InverseMode, paneling: foiley_foil2d::foil::Paneling, target: Option<InverseTarget>, iterations: usize },
     /// Read and tessellate an STL / STEP body (F024).
     CadImport(CadImport),
 }
@@ -173,9 +173,9 @@ pub enum JobOutput {
     PlanePolar(Box<PlanePolar>),
     Mesh { mesh: Mesh, hash: Hash32 },
     MeshHash(Hash32),
-    Optimise(foiley_foil::optim::OptimResult),
+    Optimise(foiley_foil2d::optim::OptimResult),
     /// (new foil if a target was given, speed distribution)
-    Inverse(Option<Foil>, foiley_foil::inverse::SpeedDist),
+    Inverse(Option<Foil>, foiley_foil2d::inverse::SpeedDist),
     CadImport(CadImportResult),
 }
 
@@ -199,7 +199,7 @@ pub struct Partial {
     pub plane_points: Vec<PlaneOpp>,
     pub foil_polars: Vec<FoilPolar>,
     /// optimiser state after each iteration
-    pub optim: Option<foiley_foil::optim::OptimResult>,
+    pub optim: Option<foiley_foil2d::optim::OptimResult>,
 }
 
 pub struct Job {
@@ -438,7 +438,7 @@ fn execute(job: &Job, kind: JobKind, notify: &Notify) -> Result<JobOutput, Strin
             Ok(JobOutput::PlanePolar(Box::new(pol)))
         }
         JobKind::Optimise { foil, settings } => {
-            let r = foiley_foil::optim::optimise(&foil, &settings, p, &|_, res| {
+            let r = foiley_foil2d::optim::optimise(&foil, &settings, p, &|_, res| {
                 job.partial.lock().unwrap().optim = Some(res.clone());
                 notify();
             })
@@ -449,9 +449,9 @@ fn execute(job: &Job, kind: JobKind, notify: &Notify) -> Result<JobOutput, Strin
         JobKind::Inverse { foil, alpha, mode, paneling, target, iterations } => {
             p.stage("Inverse design");
             let out = match target {
-                None => (None, foiley_foil::inverse::speed_distribution(&foil, alpha, mode, &paneling).map_err(|e| e.to_string())?),
+                None => (None, foiley_foil2d::inverse::speed_distribution(&foil, alpha, mode, &paneling).map_err(|e| e.to_string())?),
                 Some((t, seg)) => {
-                    let (f, d) = foiley_foil::inverse::solve(&foil, alpha, mode, &paneling, &t, seg, iterations).map_err(|e| e.to_string())?;
+                    let (f, d) = foiley_foil2d::inverse::solve(&foil, alpha, mode, &paneling, &t, seg, iterations).map_err(|e| e.to_string())?;
                     (Some(f), d)
                 }
             };
@@ -548,7 +548,7 @@ mod tests {
     fn running_batch_job_cancels_promptly() {
         let mut m = JobManager::new(0);
         let foils = vec![Foil::naca("4412").unwrap()];
-        let cases = foiley_foil::batch::re_list_geometric(5e4, 1e6, 40).into_iter().flat_map(|re| [7.0, 8.0, 9.0].map(|ncrit| BatchCase { re, mach: 0.0, ncrit })).collect();
+        let cases = foiley_foil2d::batch::re_list_geometric(5e4, 1e6, 40).into_iter().flat_map(|re| [7.0, 8.0, 9.0].map(|ncrit| BatchCase { re, mach: 0.0, ncrit })).collect();
         let j = m.submit("batch", JobKind::Batch { foils, cases, settings: AnalysisSettings::default(), sweep: Sweep::Alpha { from: -10.0, to: 12.0, step: 0.5 } });
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(j.status(), JobStatus::Running);

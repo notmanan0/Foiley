@@ -1,0 +1,23 @@
+[package]
+name = "foiley-foil2d"
+description = "Foiley's 2D engine (a Rust port of XFoil 6.99 with multithreading and SIMD) and airfoil layer: geometry, generators, design operations, inverse design, robust analysis, batch meshes and the optimiser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+foiley-core.workspace = true
+rayon.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+mimalloc.workspace = true
+# the crate's own tests (tests/f015.rs) run with the raw-bit hook
+foiley-foil2d = { path = ".", features = ["rawdump"] }
+
+[features]
+# per-phase timers (examples/cost_profile.rs, bench/review_cost.py)
+phase-timing = ["rawdump"]
+# raw-bit dump of every stored point to $RAWDUMP (finding F015; src/rawdump.rs)
+rawdump = []

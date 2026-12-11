@@ -4,7 +4,7 @@
 //! about the measured aerodynamic center. Figure 4 gives test 42-2's speed.
 
 use foiley_core::{Progress, Vec3};
-use foiley_foil::Foil;
+use foiley_foil2d::Foil;
 use foiley_plane::geom::Inertia;
 use foiley_plane::{run_polar, FoilDb, Method, Plane, PlanePolarDef, PolarKind, Wing, WingKind, WingSection};
 

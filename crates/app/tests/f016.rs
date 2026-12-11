@@ -3,7 +3,7 @@ use foiley_app::project::FORMAT_VERSION;
 use foiley_app::Project;
 use foiley_core::provenance::hash_json;
 use foiley_core::Progress;
-use foiley_foil::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
+use foiley_foil2d::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
 use foiley_plane::analysis::Range;
 use foiley_plane::provenance::{mesh_hash, plane_hash};
 use foiley_plane::{run_polar, Method, Plane, PlanePolarDef};

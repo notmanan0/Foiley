@@ -2,8 +2,8 @@
 use foiley_app::auto::{self, deflected_name, AutoPlan};
 use foiley_app::Project;
 use foiley_core::Progress;
-use foiley_foil::batch::{re_list_geometric, run_batch};
-use foiley_foil::{Foil, FoilPoint, FoilPolar};
+use foiley_foil2d::batch::{re_list_geometric, run_batch};
+use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
 use foiley_plane::analysis::{ControlRange, ControlTarget, ElevatorTrim, PolarKind, Range};
 use foiley_plane::foildb::Envelope;
 use foiley_plane::{run_polar, FamilySelector, Method, PlanePolarDef, WingKind};

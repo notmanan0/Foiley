@@ -2,7 +2,7 @@
 //! checks.  Run with `cargo test --release -p foiley-plane`.
 
 use foiley_core::{Progress, Spacing, Vec3};
-use foiley_foil::{analyze, AnalysisSettings, Foil, Sweep};
+use foiley_foil2d::{analyze, AnalysisSettings, Foil, Sweep};
 use foiley_plane::analysis::*;
 use foiley_plane::geom::*;
 use foiley_plane::FoilDb;

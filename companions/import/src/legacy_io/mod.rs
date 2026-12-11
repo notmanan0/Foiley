@@ -49,7 +49,7 @@ use std::path::Path;
 
 use foiley_core::atmosphere::Fluid;
 use foiley_core::{Spacing, Vec3};
-use foiley_foil::{Foil, FoilPoint, FoilPolar};
+use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
 use foiley_plane::analysis::{ExtraDrag, Method, PlanePolar, PlanePolarDef, PolarKind, RefDims};
 pub use foiley_plane::export::{ConversionReport, ReportEntry};
 use foiley_plane::geom::{FuseFrame, Inertia, NurbsBody, NurbsFrame};

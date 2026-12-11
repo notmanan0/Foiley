@@ -18,7 +18,7 @@ fn only_a_split_bottom_ncrit_forms_another_family() {
     let mut db = db_with(&f);
     db.add_polar(&synth_polar(&f.name, "legacy", 1e6, 9.0, 0.01));
     let mut new = synth_polar(&f.name, "new", 2e6, 9.0, 0.01);
-    new.settings = Some(foiley_foil::AnalysisSettings { wake_length: 2.5, ..Default::default() });
+    new.settings = Some(foiley_foil2d::AnalysisSettings { wake_length: 2.5, ..Default::default() });
     new.ncrit_bot = Some(9.0);
     db.add_polar(&new);
     assert_eq!(db.families_of(&f.name).len(), 1);
@@ -102,7 +102,7 @@ fn f002_family_key_has_geometry_hash() {
     let id = db.resolve(&f.name, &FamilySelector::default()).unwrap().unwrap();
     let h0 = db.family(id).key.foil_geom_hash;
     assert_eq!(h0, foiley_plane::foildb::foil_geom_hash(&f));
-    let mut g = foiley_foil::Foil::naca("2412").unwrap();
+    let mut g = foiley_foil2d::Foil::naca("2412").unwrap();
     g.name = f.name.clone();
     db.add_foil(&g);
     let id = db.resolve(&f.name, &FamilySelector::default()).unwrap().unwrap();

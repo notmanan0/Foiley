@@ -271,7 +271,7 @@ impl App {
                 heading(ui, "Modify (preview, then apply)");
                 hint(ui, "Each operation shows a preview (orange). Apply replaces the foil (its polars are cleared because they no longer match); 'Save as new' keeps the original.");
                 let mut preview: Option<Result<Foil, String>> = None;
-                let e = |r: Result<Foil, foiley_foil::FoilError>| r.map_err(|e| e.to_string());
+                let e = |r: Result<Foil, foiley_foil2d::FoilError>| r.map_err(|e| e.to_string());
                 section(ui, "Trailing-edge flap", true, |ui| {
                     egui::Grid::new("flap").num_columns(2).show(ui, |ui| {
                         num(ui, "hinge x/c", &mut self.fui.flap[0], 0.01, 0.05..=0.98, "chordwise hinge position");

@@ -593,7 +593,7 @@ mod tests {
     use crate::geom::{Plane, Wing, WingKind, WingSection};
     use crate::mesh::{build, MeshOptions};
     use crate::FoilDb;
-    use foiley_foil::Foil;
+    use foiley_foil2d::Foil;
 
     fn triangle() -> Triangle {
         Triangle::new(&Panel::tri(Vec3::new(-0.2, 0.1, 0.3), Vec3::new(1.3, 0.2, 0.4), Vec3::new(0.1, 0.9, -0.2), PanelKind::Fuse, 0, None)).unwrap()

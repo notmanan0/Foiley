@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use foiley_core::{Progress, Vec3};
-use foiley_foil::FoilPolar;
+use foiley_foil2d::FoilPolar;
 use foiley_plane::analysis::*;
 use foiley_plane::evaluator::Evaluator;
 use foiley_plane::geom::Plane;
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 /// The default glider (NACA 0012 wing, 0009 tail) and a database with both foils.
 fn glider() -> (Plane, FoilDb) {
     let f = naca0012();
-    let f9 = foiley_foil::Foil::naca("0009").unwrap();
+    let f9 = foiley_foil2d::Foil::naca("0009").unwrap();
     let mut db = db_with(&f);
     db.add_foil(&f9);
     (Plane::default_plane(&f.name, &f9.name), db)

@@ -145,7 +145,7 @@ impl App {
                 // accept only for the foil the job was computed for, still
                 // selected and unchanged (and, for a speed distribution, with
                 // the same solver settings)
-                let same_foil = self.sel_foil.as_deref() == Some(key.foil.as_str()) && self.project.foil(&key.foil).is_some_and(|f| foiley_foil::foil::node_hash(&f.x, &f.y) == key.hash);
+                let same_foil = self.sel_foil.as_deref() == Some(key.foil.as_str()) && self.project.foil(&key.foil).is_some_and(|f| foiley_foil2d::foil::node_hash(&f.x, &f.y) == key.hash);
                 let same_settings = self.fui.inv_mode == key.mode && self.fui.inv_alpha == key.alpha && self.fui.repanel == key.paneling;
                 if !same_foil || (foil.is_none() && !same_settings) {
                     self.notify(format!("{title}: discarded, the foil or the inverse settings changed while it ran"), false);

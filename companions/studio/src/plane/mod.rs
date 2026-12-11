@@ -308,7 +308,7 @@ fn plane_key(p: &Plane, o: &MeshOptions, project: &foiley_app::Project) -> u64 {
         // The database uses the last foil with this name. Use the exact
         // nodes here because the polar geometry hash quantizes coordinates.
         project.foils.iter().rfind(|foil| foil.name == name).map(|foil| {
-            (foiley_foil::foil::node_hash(&foil.x, &foil.y), foil.hinge.map(|(x, y)| (x.to_bits(), y.to_bits())))
+            (foiley_foil2d::foil::node_hash(&foil.x, &foil.y), foil.hinge.map(|(x, y)| (x.to_bits(), y.to_bits())))
         }).hash(&mut h);
     }
     h.finish()
@@ -677,7 +677,7 @@ mod plot_regressions {
 mod mesh_cache_regressions {
     use super::*;
     use foiley_app::{JobManager, JobOutput, Project};
-    use foiley_foil::{Foil, FoilPoint, FoilPolar};
+    use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
     use std::sync::Arc;
 
     #[test]
@@ -811,7 +811,7 @@ mod view3d_analysis_regressions {
     use crate::view3d::{NavPreset, OrbitMode};
     use foiley_app::{JobManager, Project};
     use foiley_core::progress::Progress;
-    use foiley_foil::Foil;
+    use foiley_foil2d::Foil;
     use foiley_plane::analysis::{Range, run_polar};
     use foiley_plane::provenance::mesh_hash;
 
@@ -1025,7 +1025,7 @@ mod view3d_analysis_regressions {
 
         // "Cancel all" to stop a long analysis while the verification waits
         // for the one compute thread: the mesh is still built, and its hash used
-        let sweep = foiley_foil::Sweep::Alpha { from: -10.0, to: 15.0, step: 0.05 };
+        let sweep = foiley_foil2d::Sweep::Alpha { from: -10.0, to: 15.0, step: 0.05 };
         let long = app.jobs.submit("long polar", JobKind::FoilPolar { foil: Foil::naca("0012").unwrap(), settings: Default::default(), sweep });
         assert_eq!(app.ensure_base_mesh_hash(options.clone(), &none), Err("verifying base mesh…"));
         let job = app.pui.base_mesh_hash.as_ref().unwrap().job.unwrap();

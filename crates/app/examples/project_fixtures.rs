@@ -8,7 +8,7 @@
 //! the current code with no suffix.  `INVENTORY.txt` lists them all.
 
 use foiley_core::Progress;
-use foiley_foil::{analyze, AnalysisSettings, Foil, Sweep};
+use foiley_foil2d::{analyze, AnalysisSettings, Foil, Sweep};
 use foiley_plane::analysis::{PolarKind, Range};
 use foiley_plane::{run_polar, Method, Plane, PlanePolarDef};
 use foiley_app::Project;

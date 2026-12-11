@@ -185,7 +185,7 @@ fn boom(name: &str, y: f64) -> Fuse {
 
 /// Central pod (trims the wing root) plus two tail booms below a raised tailplane
 /// (kept out of the main-wing wake sheet).
-fn twin_boom(f: &foiley_foil::Foil) -> Plane {
+fn twin_boom(f: &foiley_foil2d::Foil) -> Plane {
     let mut p = review_rect(f);
     p.fuses = vec![Fuse::default_pod(), boom("left boom", -1.5), boom("right boom", 1.5)];
     let mut root = WingSection::new(0.0, 0.5, 0.0, &f.name);
