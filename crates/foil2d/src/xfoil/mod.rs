@@ -128,8 +128,11 @@ fn v3(n: usize) -> [Vec<f64>; 3] {
 /// Complete solver state.
 #[derive(Clone, Debug)]
 pub struct XFoil {
-    #[cfg(feature = "phase-timing")]
-    pub review_wakes: Option<std::sync::Arc<crate::phase_timing::ReviewWakes>>,
+    /// wake packets shared with other engines on this geometry (fixed-speed meshes)
+    pub wake_cache: Option<std::sync::Arc<crate::wake_cache::WakeCache>>,
+    /// give up a Newton iteration that has stopped converging (library
+    /// analyses, not script mode or `FOILEY_EXACT=1`); see [`Stall`]
+    pub stall: Option<crate::wake_cache::Stall>,
     pub solver_version: SolverVersion,
     pub name: String,
     pub prefix: String,
@@ -387,8 +390,8 @@ impl XFoil {
 
     pub fn new() -> Self {
         let mut xf = XFoil {
-            #[cfg(feature = "phase-timing")]
-            review_wakes: None,
+            wake_cache: None,
+            stall: None,
             solver_version: SolverVersion::default(),
             name: String::new(),
             prefix: String::new(),

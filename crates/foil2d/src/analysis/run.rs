@@ -12,6 +12,8 @@ use super::*;
 #[derive(Clone)]
 pub struct PreparedFoil {
     base: XFoil,
+    /// wake packets shared by every Reynolds number of fixed-speed polars
+    wakes: std::sync::Arc<crate::wake_cache::WakeCache>,
     pub nodes: usize,
     pub node_hash: u64,
     pub geom_hash: foiley_core::hash::Hash32,
@@ -24,12 +26,16 @@ impl PreparedFoil {
         let node_hash = node_hash(&xf.x[1..=xf.n], &xf.y[1..=xf.n]);
         xf.set_wake_length(wake_length);
         let _ = catch_unwind(AssertUnwindSafe(|| xf.prepare_inviscid_surface()));
-        Ok(PreparedFoil { base: xf, nodes, node_hash, geom_hash: foil.geom_hash() })
+        let wakes = crate::wake_cache::WakeCache::new(crate::wake_cache::DEFAULT_BYTES);
+        Ok(PreparedFoil { base: xf, wakes, nodes, node_hash, geom_hash: foil.geom_hash() })
     }
 
     pub fn configure(&self, st: &AnalysisSettings, re: f64) -> XFoil {
         let mut xf = self.base.clone();
         configure_engine_params(&mut xf, st, re);
+        if st.polar_type == PolarType::FixedSpeed && !crate::wake_cache::exact_mode() {
+            xf.wake_cache = Some(self.wakes.clone());
+        }
         xf
     }
 }
@@ -64,9 +70,8 @@ pub(crate) fn configure_engine_params(xf: &mut XFoil, st: &AnalysisSettings, re:
     xf.lblini = false;
     xf.lipan = false;
     xf.lwake = false;
-    #[cfg(feature = "phase-timing")]
-    if st.polar_type == PolarType::FixedSpeed && std::env::var_os("FOILEY_REVIEW_WAKES").is_some() {
-        xf.review_wakes = Some(crate::phase_timing::ReviewWakes::for_fixed_geometry(xf));
+    if !crate::wake_cache::exact_mode() && std::env::var("FOILEY_STALL").map_or(true, |v| v != "0") {
+        xf.stall = Some(crate::wake_cache::Stall::default());
     }
 }
 

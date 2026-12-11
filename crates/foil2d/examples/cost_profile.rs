@@ -26,12 +26,16 @@ fn main() {
             }
             _ => panic!("use short, mesh, or script"),
         };
+        let mut dump = String::new();
         let mut signature = 0u64;
         let mut saved = 0;
         let mut failed = 0;
         for polar in polars {
             saved += polar.points.len();
             failed += polar.failed.len();
+            for p in &polar.points {
+                dump += &format!("{}|{} {:?} {:?} {:?} {:?} {:?} {:?}\n", polar.foil, polar.re, p.alpha, p.cl, p.cd, p.cm, p.xtr_top, p.xtr_bot);
+            }
             for p in polar.points {
                 for x in [p.alpha, p.cl, p.cd, p.cm, p.xtr_top, p.xtr_bot] {
                     signature = signature.wrapping_mul(1099511628211).wrapping_add(x.to_bits());
@@ -39,6 +43,9 @@ fn main() {
             }
         }
         println!("rows {saved} failed {failed} signature {signature:016x}");
+        if let Ok(path) = std::env::var("FOILEY_DUMP_POINTS") {
+            std::fs::write(path, dump).unwrap();
+        }
     }
     println!("wall_ns {}", start.elapsed().as_nanos());
     #[cfg(feature = "phase-timing")]

@@ -244,11 +244,11 @@ impl XFoil {
         const EPS1: f64 = 1.0e-4;
         // Preserve tolerance-based wake retention and initialise each engine's
         // surface back-substitutions before borrowing another engine's wake.
-        #[cfg(feature = "phase-timing")]
-        let cache = self.review_wakes.as_ref().filter(|_| !self.lwake && self.lalfa).cloned();
-        #[cfg(feature = "phase-timing")]
+        let cache = self.wake_cache.as_ref().filter(|_| !self.lwake && self.lalfa).cloned();
         if self.ladij {
-            if let Some(pack) = cache.as_ref().and_then(|c| c.get(self.alfa)) {
+            if let Some(pack) = cache.as_ref().and_then(|c| c.get(self)) {
+                #[cfg(feature = "phase-timing")]
+                crate::phase_timing::wake_hit();
                 self.install_wake((*pack).clone());
             }
         }
@@ -290,8 +290,9 @@ impl XFoil {
         }
         if !self.lwdij || !self.ladij {
             self.qdcalc();
-            #[cfg(feature = "phase-timing")]
-            if let Some(cache) = cache { cache.save(self); }
+            if let Some(cache) = cache {
+                cache.save(self);
+            }
         }
         if self.verbose {
             crate::outln!("\n Solving BL system ...");
@@ -302,6 +303,7 @@ impl XFoil {
         // any wake rebuild or precomputed wake installation. STMOVE changes
         // the station mapping only when stagnation crosses a panel boundary.
         let mut reuse_uem = false;
+        let mut history: Vec<f64> = Vec::new();
         for iter in 1..=niter {
             self.viscal_iters = iter;
             self.setbl_with_uem(reuse_uem);
@@ -361,6 +363,12 @@ impl XFoil {
                 self.mvisc = self.minf;
                 conv = true;
                 break;
+            }
+            if let Some(stall) = self.stall {
+                history.push(self.rmsbl);
+                if stall.hopeless(&history) {
+                    break;
+                }
             }
         }
         if !conv && self.verbose {

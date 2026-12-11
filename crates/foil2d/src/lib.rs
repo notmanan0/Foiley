@@ -47,6 +47,7 @@ pub mod script;
 pub mod simd;
 pub mod spline;
 pub mod sweep;
+pub mod wake_cache;
 pub mod xfoil;
 
 

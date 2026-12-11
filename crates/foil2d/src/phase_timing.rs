@@ -3,9 +3,6 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use crate::xfoil::{WakePack, XFoil};
 
 #[derive(Clone, Copy)]
 pub enum Phase {
@@ -81,30 +78,6 @@ pub fn iterations(converged: bool, n: usize) {
     }
 }
 
-// Experimental, process-lifetime table only enabled by the mesh example.
-// Register a fixed geometry once per fresh engine. No geometry is mutable
-// after setup in the fixed-speed workloads admitted by that example.
-#[derive(Debug, Default)]
-pub struct ReviewWakes(Mutex<HashMap<u64, Arc<WakePack>>>);
-impl ReviewWakes {
-    pub fn for_fixed_geometry(xf: &XFoil) -> Arc<Self> {
-        static FOILS: OnceLock<Mutex<HashMap<Vec<u64>, Arc<ReviewWakes>>>> = OnceLock::new();
-        let mut key = vec![xf.n as u64, xf.solver_version as u64, xf.sharp as u64,
-                           xf.waklen.to_bits(), xf.chord.to_bits(), xf.qinf.to_bits()];
-        for field in [&xf.x, &xf.y, &xf.xp, &xf.yp, &xf.nx, &xf.ny, &xf.s, &xf.apanel] {
-            key.extend(field[1..=xf.n].iter().map(|v| v.to_bits()));
-        }
-        FOILS.get_or_init(Default::default).lock().unwrap().entry(key).or_default().clone()
-    }
-    pub fn get(&self, alfa: f64) -> Option<Arc<WakePack>> {
-        let found = self.0.lock().unwrap().get(&alfa.to_bits()).cloned();
-        if found.is_some() { HITS.fetch_add(1, Relaxed); }
-        found
-    }
-    pub fn save(&self, xf: &XFoil) {
-        self.0.lock().unwrap().entry(xf.alfa.to_bits()).or_insert_with(|| {
-            SAVED.fetch_add(1, Relaxed);
-            Arc::new(xf.wake_pack())
-        });
-    }
+pub fn wake_hit() {
+    HITS.fetch_add(1, Relaxed);
 }
