@@ -57,7 +57,7 @@ fn f010b_minimal_xfl_and_fl5_load() {
     assert_eq!(f.plane_polars.len(), 1);
     let d = f.plane_polars[0].def.as_ref().unwrap();
     assert_eq!((f.plane_polars[0].plane.as_str(), d.name.as_str()), ("Flow mini", "T6 flap sweep"));
-    assert_eq!((d.kind, d.method), (PolarKind::Control, Method::TriPanel));
+    assert_eq!((d.kind, d.method), (PolarKind::Control, Method::PanelP1));
     assert!(close(d.velocity, 15.0) && close(d.alpha, 2.0) && !d.include_fuse && !d.viscous_from_cl);
     assert_eq!(d.flaps, vec![((0, 1), 5.0)]);
     assert_eq!(d.reference, RefDims::Planform);

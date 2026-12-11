@@ -31,63 +31,22 @@ pub const fn c(re: f64, im: f64) -> C64 {
 }
 
 impl C64 {
-    #[inline]
-    pub fn conj(self) -> C64 {
-        c(self.re, -self.im)
-    }
-    #[inline]
-    pub fn abs(self) -> f64 {
-        self.re.hypot(self.im)
-    }
-    #[inline]
-    pub fn exp(self) -> C64 {
-        let e = self.re.exp();
-        c(e * self.im.cos(), e * self.im.sin())
-    }
-    #[inline]
-    pub fn ln(self) -> C64 {
-        c(self.abs().ln(), self.im.atan2(self.re))
-    }
+    #[inline] pub fn conj(self) -> C64 { c(self.re, -self.im) }
+    #[inline] pub fn abs(self) -> f64 { self.re.hypot(self.im) }
+    #[inline] pub fn exp(self) -> C64 { let e = self.re.exp(); c(e * self.im.cos(), e * self.im.sin()) }
+    #[inline] pub fn ln(self) -> C64 { c(self.abs().ln(), self.im.atan2(self.re)) }
     /// complex * real
-    #[inline]
-    pub fn sc(self, r: f64) -> C64 {
-        c(self.re * r, self.im * r)
-    }
+    #[inline] pub fn sc(self, r: f64) -> C64 { c(self.re * r, self.im * r) }
     /// complex / real
-    #[inline]
-    pub fn dr(self, r: f64) -> C64 {
-        c(self.re / r, self.im / r)
-    }
+    #[inline] pub fn dr(self, r: f64) -> C64 { c(self.re / r, self.im / r) }
 }
 
-impl Add for C64 {
-    type Output = C64;
-    #[inline]
-    fn add(self, b: C64) -> C64 {
-        c(self.re + b.re, self.im + b.im)
-    }
-}
-impl Sub for C64 {
-    type Output = C64;
-    #[inline]
-    fn sub(self, b: C64) -> C64 {
-        c(self.re - b.re, self.im - b.im)
-    }
-}
-impl Neg for C64 {
-    type Output = C64;
-    #[inline]
-    fn neg(self) -> C64 {
-        c(-self.re, -self.im)
-    }
-}
-impl Mul for C64 {
-    type Output = C64;
-    #[inline]
-    fn mul(self, b: C64) -> C64 {
-        c(self.re * b.re - self.im * b.im, self.re * b.im + self.im * b.re)
-    }
-}
+impl Add for C64 { type Output = C64; #[inline] fn add(self, b: C64) -> C64 { c(self.re + b.re, self.im + b.im) } }
+impl Sub for C64 { type Output = C64; #[inline] fn sub(self, b: C64) -> C64 { c(self.re - b.re, self.im - b.im) } }
+impl Neg for C64 { type Output = C64; #[inline] fn neg(self) -> C64 { c(-self.re, -self.im) } }
+impl Mul for C64 { type Output = C64; #[inline] fn mul(self, b: C64) -> C64 { c(self.re * b.re - self.im * b.im, self.re * b.im + self.im * b.re) } }
+impl AddAssign for C64 { #[inline] fn add_assign(&mut self, b: C64) { *self = *self + b; } }
+impl SubAssign for C64 { #[inline] fn sub_assign(&mut self, b: C64) { *self = *self - b; } }
 impl Div for C64 {
     type Output = C64;
     /// Smith's algorithm, as GCC expands complex division for Fortran.
@@ -103,18 +62,6 @@ impl Div for C64 {
             let div = bi * ratio + br;
             c((ai * ratio + ar) / div, (ai - ar * ratio) / div)
         }
-    }
-}
-impl AddAssign for C64 {
-    #[inline]
-    fn add_assign(&mut self, b: C64) {
-        *self = *self + b;
-    }
-}
-impl SubAssign for C64 {
-    #[inline]
-    fn sub_assign(&mut self, b: C64) {
-        *self = *self - b;
     }
 }
 

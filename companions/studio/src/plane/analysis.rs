@@ -117,11 +117,8 @@ impl App {
         hint(
             ui,
             match d.method {
-                Method::Llt => "Fast and nonlinear (captures stall from the 2D polars); main wing only, no sweep/dihedral effects.",
-                Method::Vlm1 | Method::Vlm2 => "Thin-surface vortex lattice: whole plane, fuselage ignored. Good default for performance and stability.",
-                Method::Panel => "Thick surfaces with source/doublet panels; includes the fuselage. Slower; use fewer panels.",
-                Method::TriPanel => "Like 3D panels, on triangles (as flow5). STL/STEP fuselages need a triangle method: this one or linear doublets.",
-                Method::TriLinear => "Linear doublets on triangles with Galerkin testing and a linear trailing-edge wake. Three unknowns per triangle; use a coarser mesh initially.",
+                Method::Vlm1 | Method::Vlm2 => "Thin-surface vortex lattice: whole plane, optional slender-body fuselage. Good default for performance and stability.",
+                Method::PanelP1 => "Thick-surface Galerkin linear-doublet panels on triangles with a linear trailing-edge wake; includes fuselages (and STL/STEP).",
             },
         );
         egui::Grid::new("def3").num_columns(2).show(ui, |ui| {
@@ -208,7 +205,7 @@ impl App {
             }
             egui::Grid::new("aero3").num_columns(2).show(ui, |ui| {
                 check(ui, "viscous drag from 2D polars", &mut d.viscous, "adds profile drag interpolated from the foils' polars at each strip's Re and CL");
-                if d.viscous || d.method == Method::Llt {
+                if d.viscous {
                     int(ui, "auto polar mesh (Re count)", &mut self.pui.auto_polars, 0..=20, "missing 2D polars are computed automatically over the Re range of this analysis (0 = never)");
                     check(ui, "interpolate by CL (xflr5)", &mut d.viscous_from_cl, "unchecked: interpolate by the section's effective angle of attack");
                     if d.kind != PolarKind::TrimmedGlide {
@@ -220,10 +217,6 @@ impl App {
                     check(ui, "include fuselage panels", &mut d.include_fuse, "model the fuselage surface in the panel method");
                     num(ui, "wake length (x MAC)", &mut d.wake_length, 1.0, 1.0..=200.0, "length of the flat wake behind the trailing edges");
                     int(ui, "wake panels", &mut d.wake_panels, 1..=50, "panels per wake column");
-                }
-                if d.method == Method::Llt {
-                    int(ui, "LLT stations", &mut d.llt.stations, 8..=200, "spanwise stations");
-                    int(ui, "LLT max iterations", &mut d.llt.max_iter, 10..=5000, "");
                 }
                 let mut ge = d.ground_height.is_some();
                 if widgets::check_on(ui, on_ground, "ground effect", &mut ge, "mirror image below the plane") {
@@ -394,7 +387,7 @@ impl App {
         if def.kind == PolarKind::TrimmedGlide && self.pui.plots == DEFAULT_3D_PLOTS {
             self.pui.plots = TRIMMED_GLIDE_PLOTS;
         }
-        if (def.viscous || def.method == Method::Llt) && auto_polars > 0 {
+        if def.viscous && auto_polars > 0 {
             // Always run auto-polar planning on a worker thread so the UI never
             // freezes during VLM2 meshing/LU factorization for T1..T9.
             let job = JobKind::PrepareAutoPolars { plane: plane.clone(), foils: self.project.foils.clone(), db, def: def.clone(), count: auto_polars, defaults: foil_defaults.clone() };
@@ -456,7 +449,7 @@ impl App {
                 let verified = verify_analysis_mesh_match(plane, polar, point, mesh, hash, preview.base_mesh_hash);
                 let (cp_range, overlay) = if verified.is_ok() {
                     (
-                        if preview.method == Method::Llt { None } else { cp_display_range(&point.cp) },
+                        cp_display_range(&point.cp),
                         result_overlay(plane, mesh, point, preview.method),
                     )
                 } else {

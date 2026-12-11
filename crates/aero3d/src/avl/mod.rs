@@ -1,6 +1,7 @@
 //! `foiley-avl`: Full Athena Vortex Lattice (AVL 3.52) solver, 12-state flight dynamics,
 //! slender-body modeling, file formats, and interactive CLI integrated into Foiley.
 
+pub mod body;
 pub mod bridge;
 pub mod cli;
 pub mod dynamics;

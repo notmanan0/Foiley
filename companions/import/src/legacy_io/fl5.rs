@@ -462,12 +462,9 @@ pub(crate) fn fl5_polar3d_v750(r: &mut Rd) -> Res<RawWPolar> {
     r.skip_i32s(20, w)?;
     r.skip_f64s(20, w)?;
     p.method = match method {
-        1 => Some(Method::Llt),
+        1 | 3 => Some(Method::Vlm2),
         2 => Some(Method::Vlm1),
-        3 => Some(Method::Vlm2),
-        4 => Some(Method::Panel),
-        5 => Some(Method::TriLinear),
-        6 => Some(Method::TriPanel),
+        4 | 5 | 6 => Some(Method::PanelP1),
         _ => None,
     };
     p.kind_code = ty;

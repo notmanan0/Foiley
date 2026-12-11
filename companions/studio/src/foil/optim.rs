@@ -50,11 +50,7 @@ impl App {
             .and_then(|p| p.def.clone())
             .or_else(|| origin.polar_def.clone())
             .ok_or_else(|| format!("source 3D polar '{}' definition is no longer available", origin.polar_name))?;
-        let target_wing = if def.method == foiley_aero3d::Method::Llt && origin.wing == 0 {
-            source_plane.wings.iter().position(|w| w.kind == foiley_aero3d::WingKind::Main).unwrap_or(0)
-        } else {
-            origin.wing
-        };
+        let target_wing = origin.wing;
         let wing = source_plane
             .wings
             .get(target_wing)

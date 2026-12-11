@@ -228,8 +228,8 @@ pub(crate) fn xfl_wpolar(r: &mut Rd) -> Res<RawWPolar> {
         }
     }
     p.method = match method {
-        1 => Some(Method::Llt),
-        3 => Some(Method::Panel),
+        1 => Some(Method::Vlm2),
+        3 => Some(Method::PanelP1),
         2 => Some(if vlm1 { Method::Vlm1 } else { Method::Vlm2 }),
         _ => None,
     };

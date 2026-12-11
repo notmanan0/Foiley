@@ -61,9 +61,9 @@ const SOLVER_CALLS: [&str; 7] = ["loads(", "solve", "analyse(", "trim(", "build(
 #[test]
 fn no_silent_ok() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let analysis = std::fs::read_to_string(root.join("src/analysis.rs")).unwrap();
+    let analysis = std::fs::read_to_string(root.join("src/analysis/runner.rs")).unwrap();
     let mut hits = Vec::new();
-    for (file, src, names) in [("analysis.rs", &analysis, &["solve_point", "run_polar", "run_control", "run_stability"][..])] {
+    for (file, src, names) in [("analysis/runner.rs", &analysis, &["solve_point", "run_polar", "run_control", "run_stability"][..])] {
         for name in names {
             for (k, line) in fn_body(src, name).lines().enumerate() {
                 let solver = SOLVER_CALLS.iter().any(|c| line.contains(c));

@@ -17,7 +17,7 @@ use foiley_app::{CadFormat, CadImport, JobId, JobKind, JobManager};
 use foiley_core::atmosphere::{isa, Fluid};
 use foiley_core::hash::Hash32;
 use foiley_core::{Spacing, Vec3};
-use foiley_aero3d::analysis::{ControlRange, ControlTarget, ElevatorTrim, ExtraDrag, Method, PlaneOpp, PolarKind, Range, RefDims, Setting, StripResult};
+use foiley_aero3d::analysis::{ControlRange, ControlTarget, ElevatorTrim, ExtraDrag, Method, PlaneOpp, PolarKind, Range, RefDims, Setting};
 use foiley_aero3d::geom::{FuseFrame, PointMass, Wing, WingKind, WingSection};
 use foiley_aero3d::mesh::{Mesh, MeshOptions};
 use foiley_aero3d::stability::{modal_initial_state, time_response};
@@ -386,10 +386,6 @@ fn verify_analysis_mesh_match(
     if !polar.matches_plane_geometry(plane) {
         return Err("plane edited since this polar ran — geometry-only view");
     }
-    let method = polar.def.as_ref().map(|d| d.method);
-    if method == Some(Method::Llt) {
-        return Ok(());
-    }
     let Some(expected_hash) = manifest.mesh_hash else {
         return Err("polar has no mesh hash — geometry-only view");
     };
@@ -421,36 +417,7 @@ fn verify_analysis_mesh_match(
     Ok(())
 }
 
-fn llt_station_nearest(strips: &[StripResult], span: f64) -> Option<&StripResult> {
-    let next = strips.partition_point(|strip| strip.span_pos < span);
-    match (next.checked_sub(1).and_then(|i| strips.get(i)), strips.get(next)) {
-        (Some(a), Some(b)) if span - a.span_pos <= b.span_pos - span => Some(a),
-        (a, b) => b.or(a),
-    }
-}
-
-/// Draw LLT loads at their signed span stations on the main wing.
-fn llt_lift_vectors(wing: &Wing, strips: &[StripResult], scale: f64, color: Color32) -> Vec<(Vec3, Vec3, Color32)> {
-    let port = wing.frames(true);
-    let starboard = wing.frames(false);
-    strips.iter().filter_map(|strip| {
-        let left = strip.span_pos < 0.0;
-        let span = strip.span_pos.abs();
-        if (left && !wing.two_sided) || !span.is_finite() || span < wing.sections.first()?.y || span > wing.sections.last()?.y {
-            return None;
-        }
-        let i = wing.sections.partition_point(|section| section.y < span).saturating_sub(1);
-        let a = &wing.sections[i];
-        let b = &wing.sections[i + 1];
-        let t = (span - a.y) / (b.y - a.y);
-        let frames = if left { &port } else { &starboard };
-        let anchor = frames[i].q4.lerp(frames[i + 1].q4, t);
-        let normal = frames[i].cu.lerp(frames[i + 1].cu, t).normalized();
-        Some((anchor, anchor + normal * (strip.lift_per_span * scale), color))
-    }).collect()
-}
-
-fn result_overlay(plane: &Plane, mesh: &Mesh, opp: &PlaneOpp, method: Method) -> Overlay {
+fn result_overlay(plane: &Plane, mesh: &Mesh, opp: &PlaneOpp, _method: Method) -> Overlay {
     let mut overlay = Overlay::default();
     overlay.points.push((opp.cog, Color32::YELLOW, "CoG".into()));
     if let Some(np) = opp.stability.as_ref().map(|s| s.x_np).filter(|x| x.is_finite()) {
@@ -470,13 +437,9 @@ fn result_overlay(plane: &Plane, mesh: &Mesh, opp: &PlaneOpp, method: Method) ->
         let max_lift = opp.strips.iter().map(|s| s.lift_per_span.abs()).fold(0.0, f64::max).max(1e-9);
         let scale = 0.15 * wing.planform_span() / max_lift;
         let color = Color32::from_rgb(120, 230, 120);
-        if method == Method::Llt {
-            overlay.lines.extend(llt_lift_vectors(wing, &opp.strips, scale, color));
-        } else {
-            overlay.lines.extend(mesh.strips.iter().zip(&opp.strips).map(|(s, r)| {
-                (s.c4, s.c4 + s.normal * (r.lift_per_span * scale), color)
-            }));
-        }
+        overlay.lines.extend(mesh.strips.iter().zip(&opp.strips).map(|(s, r)| {
+            (s.c4, s.c4 + s.normal * (r.lift_per_span * scale), color)
+        }));
     }
     overlay
 }
@@ -505,19 +468,7 @@ fn format_panel_hover(plane: &Plane, mesh: &Mesh, panel_idx: usize, verified_opp
                 parts.push(format!("{label} n/a"));
             }
         }
-        let strip = p.strip.and_then(|i| {
-            if method == Method::Llt {
-                let strip = mesh.strips.get(i)?;
-                let wing = plane.wings.get(strip.wing)?;
-                if std::ptr::eq(wing, plane.main_wing()?) {
-                    llt_station_nearest(&opp.strips, strip.span_pos)
-                } else {
-                    None
-                }
-            } else {
-                opp.strips.get(i)
-            }
-        });
+        let strip = p.strip.and_then(|i| opp.strips.get(i));
         if let Some(sr) = strip {
             parts.push(format!("y={:.3} m", sr.span_pos));
             parts.push(format!("Cl {:.4}", sr.cl));
@@ -921,27 +872,31 @@ mod view3d_analysis_regressions {
     }
 
     #[test]
-    fn llt_overlay_draws_loads_at_the_solver_stations() {
+    fn vlm_overlay_draws_loads_at_the_mesh_strips() {
         let (plane, db, _) = coarse_plane_and_db();
         let mesh = foiley_aero3d::mesh::build(&plane, &db, &MeshOptions::default()).unwrap();
-        let def = PlanePolarDef { method: Method::Llt, ..Default::default() };
-        let manifest = foiley_core::provenance::RunManifest::new(
+        let def = PlanePolarDef { method: Method::Vlm2, ..Default::default() };
+        let mut manifest = foiley_core::provenance::RunManifest::new(
             foiley_core::provenance::hash_json("foiley.def3d.v1", &def),
             foiley_aero3d::provenance::plane_hash(&plane),
         );
+        manifest.mesh_hash = Some(mesh_hash(&mesh));
         let polar = PlanePolar { plane: plane.name.clone(), def: Some(def), manifest: Some(manifest), ..Default::default() };
         let point = PlaneOpp {
-            strips: [-0.8, 0.25, 0.9].map(|span_pos| StripResult { span_pos, lift_per_span: 30.0, ..Default::default() }).to_vec(),
+            strips: mesh
+                .strips
+                .iter()
+                .map(|s| foiley_aero3d::analysis::StripResult { wing: s.wing, span_pos: s.span_pos, chord: s.chord, lift_per_span: 30.0, ..Default::default() })
+                .collect(),
             ..Default::default()
         };
-        assert_ne!(point.strips.len(), mesh.strips.len());
         assert!(verify_analysis_mesh_match(&plane, &polar, &point, &mesh, mesh_hash(&mesh), None).is_ok());
-        let overlay = result_overlay(&plane, &mesh, &point, Method::Llt);
+        let overlay = result_overlay(&plane, &mesh, &point, Method::Vlm2);
         assert_eq!(overlay.points[0].2, "CoG");
-        assert_eq!(overlay.lines.len(), 3);
-        for ((start, end, _), station) in overlay.lines.iter().zip(&point.strips) {
-            assert!((start.y - station.span_pos).abs() < 1e-9);
-            assert!(end.z > start.z);
+        assert_eq!(overlay.lines.len(), mesh.strips.len());
+        for ((start, end, _), s) in overlay.lines.iter().zip(&mesh.strips) {
+            assert!((start.y - s.c4.y).abs() < 1e-9);
+            assert!((*end - *start).dot(s.normal) > 0.0);
         }
     }
 

@@ -347,7 +347,7 @@ fn map_wpolar(p: RawWPolar, wings: usize, rep: &mut ConversionReport) -> PlanePo
         Some(m) => d.method = m,
         None => rep.approx(format!("{id}: analysis method"), format!("unknown {src} method; imported as VLM2")),
     }
-    if p.thin && matches!(d.method, Method::Panel | Method::TriPanel | Method::TriLinear) {
+    if p.thin && d.method == Method::PanelP1 {
         rep.approx(format!("{id}: thin-surface panels"), "Foiley's panel methods model thick wing surfaces");
     }
     if p.qinf > 0.0 && p.qinf.is_finite() {

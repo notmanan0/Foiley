@@ -141,7 +141,10 @@ fn f009_cli_and_gui_share_supports_table() {
     files.sort();
     assert!(files.len() >= 2, "{}", dir.display());
     let gui: String = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
-    let cli = std::fs::read_to_string(root.join("crates/cli/src/main.rs")).unwrap();
+    let cli: String = ["crates/cli/src/main.rs", "crates/cli/src/cmd/plane.rs", "crates/cli/src/script.rs"]
+        .iter()
+        .map(|f| std::fs::read_to_string(root.join(f)).unwrap())
+        .collect();
     assert!(gui.contains(".supports("), "GUI does not consult Method::supports");
     assert!(gui.contains("clear_unsupported()"), "GUI does not clear unsupported settings");
     assert!(gui.contains("def.validate()"), "GUI does not validate before running");

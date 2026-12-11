@@ -237,7 +237,7 @@ impl App {
         }
         if run_now && !app.project.planes.is_empty() {
             let plane = app.project.planes[0].clone();
-            app.pui.def.method = foiley_aero3d::analysis::Method::Panel;
+            app.pui.def.method = foiley_aero3d::analysis::Method::PanelP1;
             app.pui.def.viscous = false;
             app.module = Module::PlaneAnalysis;
             app.run_3d_public(&plane);

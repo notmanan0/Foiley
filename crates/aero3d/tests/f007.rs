@@ -117,12 +117,13 @@ fn block<'a>(src: &'a str, head: &str) -> &'a str {
 fn no_direct_sys_loads() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
-    let analysis = read("analysis.rs");
+    let ctx = read("analysis/context.rs");
+    let runner = read("analysis/runner.rs");
     // the System dispatch itself is the one place allowed to call loads
-    let system_impl = block(&analysis, "impl<'a> System<'a> {");
-    let analysis = analysis.replace(system_impl, "");
+    let system_impl = block(&ctx, "impl<'a> System<'a> {");
+    let ctx_clean = ctx.replace(system_impl, "");
     let mut hits = Vec::new();
-    for (file, src) in [("analysis.rs", analysis), ("stability.rs", read("stability.rs"))] {
+    for (file, src) in [("analysis/context.rs", ctx_clean), ("analysis/runner.rs", runner.clone()), ("stability.rs", read("stability.rs"))] {
         for (k, line) in src.lines().enumerate() {
             let code = line.split("//").next().unwrap();
             let direct_loads = code.match_indices(".loads(").any(|(i, _)| !code[..i].ends_with("ev"));
@@ -133,9 +134,8 @@ fn no_direct_sys_loads() {
     }
     assert!(hits.is_empty(), "direct solver calls outside the evaluator:\n{}", hits.join("\n"));
     // and the evaluator really is used by every driver
-    let analysis = read("analysis.rs");
     for name in ["fn solve_point(", "fn run_control(", "fn run_stability(", "fn evaluate("] {
-        let body = block(&analysis, name);
+        let body = block(&runner, name);
         assert!(body.contains("ev.loads(") || body.contains("evaluate(") || body.contains("Evaluator::new("), "{name} bypasses the evaluator");
     }
     let stab = read("stability.rs");
