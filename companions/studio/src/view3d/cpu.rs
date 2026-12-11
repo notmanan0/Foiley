@@ -81,7 +81,7 @@ pub fn paint_cpu(
         }
         let mut pts = [Pos2::ZERO; 8];
         for i in 0..plen {
-            pts[i] = project_eye(cam, polygon[i], rect, perspective);
+            pts[i] = cam.eye_to_screen(polygon[i], rect, perspective);
         }
         let mut area = 0.0f32;
         for i in 1..(plen - 1) {
@@ -210,25 +210,6 @@ fn shade_color(
     Color32::from_rgb(ch(base.r()), ch(base.g()), ch(base.b()))
 }
 
-fn project_eye(cam: &Camera, e: Vec3, rect: Rect, perspective: bool) -> Pos2 {
-    let w = (rect.width() as f64).max(1.0);
-    let h = (rect.height() as f64).max(1.0);
-    let aspect = w / h;
-    let (ndc_x, ndc_y) = if perspective {
-        let depth = (-e.z).max(1e-6);
-        let f = 1.0 / (0.5 * cam.fov_y_rad).tan();
-        ((e.x * f / aspect) / depth, (e.y * f) / depth)
-    } else {
-        let half_h = cam.target_half_height().max(1e-6);
-        let half_w = half_h * aspect;
-        (e.x / half_w, e.y / half_h)
-    };
-    Pos2::new(
-        (rect.left() as f64 + (ndc_x * 0.5 + 0.5) * w) as f32,
-        (rect.top() as f64 + (0.5 - ndc_y * 0.5) * h) as f32,
-    )
-}
-
 /// Stack-allocated Sutherland-Hodgman polygon clip against `-e.z >= near`.
 #[inline]
 fn clip_poly_near_stack(verts: &[Vec3], near: f64, out: &mut [Vec3; 8]) -> usize {
@@ -332,8 +313,8 @@ fn project_eye_segment(
         }
     }
     Some([
-        project_eye(cam, ea, rect, perspective),
-        project_eye(cam, eb, rect, perspective),
+        cam.eye_to_screen(ea, rect, perspective),
+        cam.eye_to_screen(eb, rect, perspective),
     ])
 }
 

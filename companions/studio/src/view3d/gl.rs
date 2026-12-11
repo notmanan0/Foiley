@@ -44,25 +44,69 @@ struct GlPrograms {
     mesh_program: glow::Program,
     mesh_u_mvp: Option<glow::UniformLocation>,
     mesh_u_view_dir: Option<glow::UniformLocation>,
-    mesh_vao: glow::VertexArray,
-    mesh_vbo: glow::Buffer,
-    mesh_key: Option<MeshBufferKey>,
-    mesh_vertex_count: i32,
-
-    edge_program: glow::Program,
-    edge_u_mvp: Option<glow::UniformLocation>,
-    edge_u_color: Option<glow::UniformLocation>,
-    edge_vao: glow::VertexArray,
-    edge_vbo: glow::Buffer,
-    edge_key: Option<u64>,
-    edge_vertex_count: i32,
+    mesh: CachedBuf<MeshBufferKey>,
+    /// panel edges, drawn with the line program and a constant colour
+    edge: CachedBuf<u64>,
 
     line_program: glow::Program,
     line_u_mvp: Option<glow::UniformLocation>,
-    line_vao: glow::VertexArray,
-    line_vbo: glow::Buffer,
+    line: VaoBuf,
     present_program: glow::Program,
     present_texture: Option<glow::UniformLocation>,
+}
+
+/// A vertex array with one interleaved float buffer.
+#[derive(Clone, Copy)]
+struct VaoBuf {
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+}
+
+impl VaoBuf {
+    /// Attribute `i` has `sizes[i]` floats, interleaved in that order.
+    unsafe fn new(gl: &glow::Context, what: &str, sizes: &[i32]) -> Result<Self, String> {
+        let vao = gl.create_vertex_array().map_err(|e| format!("create {what} vao: {e}"))?;
+        let vbo = gl.create_buffer().map_err(|e| format!("create {what} vbo: {e}"))?;
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        let stride = 4 * sizes.iter().sum::<i32>();
+        let mut offset = 0;
+        for (i, &n) in sizes.iter().enumerate() {
+            gl.enable_vertex_attrib_array(i as u32);
+            gl.vertex_attrib_pointer_f32(i as u32, n, glow::FLOAT, false, stride, 4 * offset);
+            offset += n;
+        }
+        Ok(Self { vao, vbo })
+    }
+
+    unsafe fn upload(&self, gl: &glow::Context, data: &[f32], usage: u32) {
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), usage);
+    }
+
+    unsafe fn delete(&self, gl: &glow::Context) {
+        gl.delete_vertex_array(self.vao);
+        gl.delete_buffer(self.vbo);
+    }
+}
+
+/// A static buffer uploaded only when its key changes.
+struct CachedBuf<K> {
+    buf: VaoBuf,
+    key: Option<K>,
+    count: i32,
+}
+
+impl<K> CachedBuf<K> {
+    fn new(buf: VaoBuf) -> Self {
+        Self { buf, key: None, count: 0 }
+    }
+
+    unsafe fn upload(&mut self, gl: &glow::Context, data: &[f32], key: K, count: i32) {
+        self.buf.upload(gl, data, glow::STATIC_DRAW);
+        self.key = Some(key);
+        self.count = count;
+    }
 }
 
 struct GlTarget {
@@ -194,12 +238,12 @@ impl GlRenderer {
 
     /// Check whether the current cached GPU mesh buffer already matches `key`.
     pub fn has_mesh_buffer(&self, key: MeshBufferKey) -> bool {
-        self.programs.as_ref().and_then(|p| p.mesh_key) == Some(key)
+        self.programs.as_ref().and_then(|p| p.mesh.key) == Some(key)
     }
 
     /// Check whether the current cached GPU edge buffer already matches `mesh_key`.
     pub fn has_edge_buffer(&self, mesh_key: u64) -> bool {
-        self.programs.as_ref().and_then(|p| p.edge_key) == Some(mesh_key)
+        self.programs.as_ref().and_then(|p| p.edge.key) == Some(mesh_key)
     }
 
     /// Compile shaders before the first viewport frame.
@@ -262,16 +306,10 @@ impl GlRenderer {
 
             // Upload cached mesh/edge buffers only when invalidated.
             if let Some(ref data) = frame.tri_upload {
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(progs.mesh_vbo));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), glow::STATIC_DRAW);
-                progs.mesh_key = Some(frame.mesh_buf_key);
-                progs.mesh_vertex_count = frame.tri_vertex_count;
+                progs.mesh.upload(gl, data, frame.mesh_buf_key, frame.tri_vertex_count);
             }
             if let Some(ref data) = frame.edge_upload {
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(progs.edge_vbo));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), glow::STATIC_DRAW);
-                progs.edge_key = Some(frame.edge_mesh_key);
-                progs.edge_vertex_count = frame.edge_vertex_count;
+                progs.edge.upload(gl, data, frame.edge_mesh_key, frame.edge_vertex_count);
             }
 
             // Render with the canvas projection even when only part of the canvas is visible.
@@ -300,7 +338,7 @@ impl GlRenderer {
 
             // 2) Filled panels with polygon offset pushing filled surfaces slightly away
             //    so perimeter edges drawn next never z-fight or bleed through from behind.
-            if progs.mesh_vertex_count > 0 {
+            if progs.mesh.count > 0 {
                 gl.depth_func(glow::LESS);
                 gl.depth_mask(true);
                 gl.enable(glow::POLYGON_OFFSET_FILL);
@@ -309,21 +347,23 @@ impl GlRenderer {
                 gl.use_program(Some(progs.mesh_program));
                 gl.uniform_matrix_4_f32_slice(progs.mesh_u_mvp.as_ref(), false, &frame.view_proj);
                 gl.uniform_3_f32_slice(progs.mesh_u_view_dir.as_ref(), &frame.view_dir);
-                gl.bind_vertex_array(Some(progs.mesh_vao));
-                gl.draw_arrays(glow::TRIANGLES, 0, progs.mesh_vertex_count);
+                gl.bind_vertex_array(Some(progs.mesh.buf.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, progs.mesh.count);
 
                 gl.disable(glow::POLYGON_OFFSET_FILL);
             }
 
             // 3) Panel perimeter edges (depth test LEQUAL, depth write OFF)
-            if frame.show_edges && progs.edge_vertex_count > 0 {
+            if frame.show_edges && progs.edge.count > 0 {
                 gl.depth_func(glow::LEQUAL);
                 gl.depth_mask(false);
-                gl.use_program(Some(progs.edge_program));
-                gl.uniform_matrix_4_f32_slice(progs.edge_u_mvp.as_ref(), false, &frame.view_proj);
-                gl.uniform_4_f32_slice(progs.edge_u_color.as_ref(), &frame.edge_color);
-                gl.bind_vertex_array(Some(progs.edge_vao));
-                gl.draw_arrays(glow::LINES, 0, progs.edge_vertex_count);
+                gl.use_program(Some(progs.line_program));
+                gl.uniform_matrix_4_f32_slice(progs.line_u_mvp.as_ref(), false, &frame.view_proj);
+                // the edge buffer has positions only: the colour attribute
+                // is disabled in its vertex array, so this constant applies
+                gl.vertex_attrib_4_f32_slice(1, &frame.edge_color);
+                gl.bind_vertex_array(Some(progs.edge.buf.vao));
+                gl.draw_arrays(glow::LINES, 0, progs.edge.count);
             }
 
             // 4) Depth-tested 3D overlay lines (wake, lift vectors)
@@ -349,7 +389,7 @@ impl GlRenderer {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(target.color));
             gl.uniform_1_i32(progs.present_texture.as_ref(), 0);
-            gl.bind_vertex_array(Some(progs.mesh_vao));
+            gl.bind_vertex_array(Some(progs.mesh.buf.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
 
             // egui_glow restores the rest of its painting state after the callback.
@@ -370,14 +410,10 @@ impl GlRenderer {
         if let Some(p) = self.programs.take() {
             unsafe {
                 gl.delete_program(p.mesh_program);
-                gl.delete_vertex_array(p.mesh_vao);
-                gl.delete_buffer(p.mesh_vbo);
-                gl.delete_program(p.edge_program);
-                gl.delete_vertex_array(p.edge_vao);
-                gl.delete_buffer(p.edge_vbo);
+                p.mesh.buf.delete(gl);
+                p.edge.buf.delete(gl);
                 gl.delete_program(p.line_program);
-                gl.delete_vertex_array(p.line_vao);
-                gl.delete_buffer(p.line_vbo);
+                p.line.delete(gl);
                 gl.delete_program(p.present_program);
             }
         }
@@ -396,9 +432,8 @@ unsafe fn draw_colored_lines(
     }
     gl.use_program(Some(progs.line_program));
     gl.uniform_matrix_4_f32_slice(progs.line_u_mvp.as_ref(), false, view_proj);
-    gl.bind_vertex_array(Some(progs.line_vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(progs.line_vbo));
-    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, f32_as_bytes(data), glow::STREAM_DRAW);
+    gl.bind_vertex_array(Some(progs.line.vao));
+    progs.line.upload(gl, data, glow::STREAM_DRAW);
     gl.draw_arrays(glow::LINES, 0, vert_count);
 }
 
@@ -512,52 +547,11 @@ unsafe fn init_gl(gl: &glow::Context) -> Result<GlPrograms, String> {
     )?;
     let mesh_u_mvp = gl.get_uniform_location(mesh_program, "u_mvp");
     let mesh_u_view_dir = gl.get_uniform_location(mesh_program, "u_view_dir");
-    let mesh_vao = gl
-        .create_vertex_array()
-        .map_err(|e| format!("create mesh vao: {e}"))?;
-    let mesh_vbo = gl
-        .create_buffer()
-        .map_err(|e| format!("create mesh vbo: {e}"))?;
-    gl.bind_vertex_array(Some(mesh_vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(mesh_vbo));
-    let stride = 9 * 4;
-    gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
-    gl.enable_vertex_attrib_array(1);
-    gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 3 * 4);
-    gl.enable_vertex_attrib_array(2);
-    gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 6 * 4);
+    let mesh = VaoBuf::new(gl, "mesh", &[3, 3, 3])?;
 
-    // 2) Uniform-color edge shader
-    let edge_vs = format!(
-        "{header}
-        in vec3 a_pos;
-        uniform mat4 u_mvp;
-        void main() {{
-            gl_Position = u_mvp * vec4(a_pos, 1.0);
-        }}"
-    );
-    let edge_fs = format!(
-        "{header}{frag_prec}
-        uniform vec4 u_color;
-        out vec4 o_color;
-        void main() {{
-            o_color = u_color;
-        }}"
-    );
-    let edge_program = link_program(gl, &edge_vs, &edge_fs, &[(0, "a_pos")])?;
-    let edge_u_mvp = gl.get_uniform_location(edge_program, "u_mvp");
-    let edge_u_color = gl.get_uniform_location(edge_program, "u_color");
-    let edge_vao = gl
-        .create_vertex_array()
-        .map_err(|e| format!("create edge vao: {e}"))?;
-    let edge_vbo = gl
-        .create_buffer()
-        .map_err(|e| format!("create edge vbo: {e}"))?;
-    gl.bind_vertex_array(Some(edge_vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(edge_vbo));
-    gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 3 * 4, 0);
+    // 2) Panel edges: positions only, drawn by the line shader with a
+    //    constant colour attribute
+    let edge = VaoBuf::new(gl, "edge", &[3])?;
 
     // 3) Per-vertex RGBA line shader (grid, wake, lift vectors, hover outline)
     let line_vs = format!(
@@ -581,19 +575,7 @@ unsafe fn init_gl(gl: &glow::Context) -> Result<GlPrograms, String> {
     );
     let line_program = link_program(gl, &line_vs, &line_fs, &[(0, "a_pos"), (1, "a_color")])?;
     let line_u_mvp = gl.get_uniform_location(line_program, "u_mvp");
-    let line_vao = gl
-        .create_vertex_array()
-        .map_err(|e| format!("create line vao: {e}"))?;
-    let line_vbo = gl
-        .create_buffer()
-        .map_err(|e| format!("create line vbo: {e}"))?;
-    gl.bind_vertex_array(Some(line_vao));
-    gl.bind_buffer(glow::ARRAY_BUFFER, Some(line_vbo));
-    let lstride = 7 * 4;
-    gl.enable_vertex_attrib_array(0);
-    gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, lstride, 0);
-    gl.enable_vertex_attrib_array(1);
-    gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, lstride, 3 * 4);
+    let line = VaoBuf::new(gl, "line", &[3, 4])?;
 
     gl.bind_vertex_array(None);
     gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -603,21 +585,11 @@ unsafe fn init_gl(gl: &glow::Context) -> Result<GlPrograms, String> {
         mesh_program,
         mesh_u_mvp,
         mesh_u_view_dir,
-        mesh_vao,
-        mesh_vbo,
-        mesh_key: None,
-        mesh_vertex_count: 0,
-        edge_program,
-        edge_u_mvp,
-        edge_u_color,
-        edge_vao,
-        edge_vbo,
-        edge_key: None,
-        edge_vertex_count: 0,
+        mesh: CachedBuf::new(mesh),
+        edge: CachedBuf::new(edge),
         line_program,
         line_u_mvp,
-        line_vao,
-        line_vbo,
+        line,
         present_program,
         present_texture,
     })

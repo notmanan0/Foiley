@@ -1,5 +1,5 @@
 //! `foiley` - the one Foiley binary: command-line interface, XFoil script
-//! mode and Foiley Studio (`foiley studio`, see `launch.rs`).
+//! mode; `foiley studio` starts the `foiley-studio` companion (see `launch.rs`).
 //!
 //! Run `foiley --help` or `foiley <command> --help` for every option.
 //! Without a command and with a script piped on stdin, Foiley behaves
@@ -8,12 +8,9 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(feature = "gui")]
 mod launch;
 mod legacy;
 mod progress_ui;
-#[cfg(feature = "snap")]
-mod snap;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use foiley_app::{auto, JobKind, JobManager, JobOutput, Project};
@@ -128,7 +125,6 @@ enum Cmd {
         save: Option<PathBuf>,
     },
     /// Open Foiley Studio, the graphical interface (also `foiley <file>`, or start foiley from the desktop)
-    #[cfg(feature = "gui")]
     #[command(visible_alias = "gui")]
     Studio {
         /// files to open: .foiley project, xflr5 .xfl / flow5 .fl5 project, .plr polars, plane XML, AVL geometry, foil .dat
@@ -140,12 +136,15 @@ enum Cmd {
         #[arg(long)]
         run: bool,
     },
-    /// Capture Foiley Studio images and motion traces without opening a window
-    #[cfg(feature = "snap")]
-    Snap(snap::SnapArgs),
+    /// Capture Foiley Studio images and motion traces without opening a window (`foiley snap --help`)
+    #[command(disable_help_flag = true)]
+    Snap {
+        /// arguments of `foiley-studio snap`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
 }
 
-#[cfg(feature = "gui")]
 #[derive(Clone, Copy, ValueEnum)]
 enum StudioModule {
     /// foil design
@@ -160,19 +159,6 @@ enum StudioModule {
     Analysis3d,
     /// stability
     Stability,
-}
-
-#[cfg(feature = "gui")]
-impl From<StudioModule> for foiley_gui::Module {
-    fn from(m: StudioModule) -> Self {
-        match m {
-            StudioModule::Foil => Self::FoilDesign,
-            StudioModule::Analysis2d => Self::FoilAnalysis,
-            StudioModule::Plane => Self::PlaneDesign,
-            StudioModule::Analysis3d => Self::PlaneAnalysis,
-            StudioModule::Stability => Self::Stability,
-        }
-    }
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -1251,7 +1237,6 @@ fn write_point_details(dir: &Path, polar: &FoilPolar, details: &[foiley_foil::an
 
 /// Subcommand names and aliases, for telling a command from a file name
 /// without building the full `clap::Command` tree twice on every invocation.
-#[cfg(feature = "gui")]
 const COMMAND_NAMES: &[&str] = &[
     "xfoil",
     "avl",
@@ -1267,50 +1252,33 @@ const COMMAND_NAMES: &[&str] = &[
     "help",
 ];
 
-/// The subcommand `args` invoke: the first argument after the global
-/// options, parsed by clap from `Cli`'s own global option definitions.
-#[cfg(feature = "snap")]
-fn invoked_subcommand(args: &[OsString]) -> Option<String> {
-    let cli = <Cli as clap::CommandFactory>::command();
-    let globals = clap::Command::new("foiley")
-        .args(cli.get_arguments().filter(|arg| arg.is_global_set()).cloned())
-        .allow_external_subcommands(true)
-        .disable_help_flag(true)
-        .disable_version_flag(true);
-    globals.try_get_matches_from(args).ok()?.subcommand_name().map(String::from)
-}
-
 fn real_main() -> Result<(), String> {
-    #[cfg_attr(not(feature = "gui"), allow(unused_mut))]
     let mut args: Vec<OsString> = std::env::args_os().collect();
-    #[cfg(feature = "gui")]
     launch::route(&mut args, COMMAND_NAMES);
-    let cli = Cli::try_parse_from(&args).unwrap_or_else(|error| {
-        // `foiley snap` documents exit status 1 for argument errors
-        #[cfg(feature = "snap")]
-        if error.use_stderr() && invoked_subcommand(&args).as_deref() == Some("snap") {
-            let _ = error.print();
-            std::process::exit(1);
-        }
-        error.exit()
-    });
+    let cli = Cli::try_parse_from(&args).unwrap_or_else(|error| error.exit());
     let Some(cmd) = cli.cmd else {
         if !std::io::stdin().is_terminal() {
             legacy::run(None, cli.verbose);
             return Ok(());
         }
-        let gui = if cfg!(feature = "gui") { " `foiley studio` opens the graphical interface." } else { "" };
-        return Err(format!("no command given. Try `foiley --help`, or pipe an XFoil script on stdin (or use `foiley xfoil`).{gui}"));
+        return Err("no command given. Try `foiley --help`, or pipe an XFoil script on stdin (or use `foiley xfoil`). `foiley studio` opens the graphical interface.".into());
     };
-    // Studio runs its own job manager
-    #[cfg(feature = "gui")]
+    // Studio (and its snap tool) is the `foiley-studio` companion binary
     let cmd = match cmd {
-        Cmd::Studio { files, module, run } => return launch::studio(foiley_gui::Launch { files, module: module.map(Into::into), run, threads: cli.threads }),
-        #[cfg(feature = "snap")]
-        Cmd::Snap(snap) => {
-            snap.run(cli.threads);
-            return Ok(());
+        Cmd::Studio { files, module, run } => {
+            let mut a: Vec<OsString> = Vec::new();
+            if let Some(m) = module {
+                a.push("--module".into());
+                a.push(m.to_possible_value().expect("module name").get_name().into());
+            }
+            if run {
+                a.push("--run".into());
+            }
+            a.push("--".into());
+            a.extend(files.into_iter().map(OsString::from));
+            return launch::studio(cli.threads, a);
         }
+        Cmd::Snap { args } => return launch::studio(cli.threads, std::iter::once(OsString::from("snap")).chain(args).collect()),
         cmd => cmd,
     };
     let mut mgr = JobManager::new(cli.threads);
@@ -2223,10 +2191,7 @@ fn real_main() -> Result<(), String> {
             }
         }
         Cmd::Run { script } => run_script(&mut mgr, &mut ui, &script)?,
-        #[cfg(feature = "gui")]
-        Cmd::Studio { .. } => unreachable!("Studio returned above"),
-        #[cfg(feature = "snap")]
-        Cmd::Snap(_) => unreachable!("snap returned above"),
+        Cmd::Studio { .. } | Cmd::Snap { .. } => unreachable!("Studio returned above"),
     }
     Ok(())
 }
@@ -2732,27 +2697,5 @@ mod parse_tests {
         // CSV escaping
         assert_eq!(csv_escape("cd_0_Cruise"), "cd_0_Cruise");
         assert_eq!(csv_escape("cd_0_a,b\"c"), "\"cd_0_a,b\"\"c\"");
-    }
-}
-
-#[cfg(all(test, feature = "snap"))]
-mod tests {
-    use super::*;
-
-    fn args(line: &str) -> Vec<OsString> {
-        std::iter::once("foiley").chain(line.split_whitespace()).map(OsString::from).collect()
-    }
-
-    #[test]
-    fn the_invoked_subcommand_follows_the_global_options() {
-        let sub = |line| invoked_subcommand(&args(line));
-        assert_eq!(sub("snap --bogus").as_deref(), Some("snap"));
-        assert_eq!(sub("--threads 2 -qv snap --bogus").as_deref(), Some("snap"));
-        assert_eq!(sub("--threads=2 --json-progress snap").as_deref(), Some("snap"));
-        // a file or value called "snap" is not the snap command
-        assert_eq!(sub("run snap --bogus").as_deref(), Some("run"));
-        assert_eq!(sub("plane polar snap --bogus").as_deref(), Some("plane"));
-        assert_eq!(sub("--threads snap run").as_deref(), None);
-        assert_eq!(sub("").as_deref(), None);
     }
 }

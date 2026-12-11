@@ -13,29 +13,5 @@ fn main() {
         // `real_main` dispatches every subcommand in one frame; unoptimised
         // builds overflow MSVC's default 1 MB main-thread stack. 8 MB matches Linux.
         println!("cargo:rustc-link-arg-bin=foiley=/STACK:8388608");
-        // Delay-load GUI, OpenGL, COM, Shell and UI Automation DLLs so CLI and
-        // XFoil/AVL script runs do not pay ~60 ms of Win32/GPU loader overhead
-        // before `main()` when Foiley Studio is never opened.
-        println!("cargo:rustc-link-arg-bin=foiley=delayimp.lib");
-        println!("cargo:rustc-link-arg-bin=foiley=/IGNORE:4199");
-        for dll in [
-            "opengl32.dll",
-            "uiautomationcore.dll",
-            "shell32.dll",
-            "shlwapi.dll",
-            "ole32.dll",
-            "oleaut32.dll",
-            "dwmapi.dll",
-            "uxtheme.dll",
-            "imm32.dll",
-            "gdi32.dll",
-            "user32.dll",
-            "comdlg32.dll",
-            "comctl32.dll",
-            "d3d11.dll",
-            "dxgi.dll",
-        ] {
-            println!("cargo:rustc-link-arg-bin=foiley=/DELAYLOAD:{dll}");
-        }
     }
 }

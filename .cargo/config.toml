@@ -2,4 +2,4 @@
 rustflags = ["-C", "target-cpu=native"]
 
 [alias]
-snap = "run -p foiley-cli --features snap -- snap"
+snap = "run --manifest-path companions/studio/Cargo.toml --features snap -- snap"

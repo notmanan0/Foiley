@@ -62,7 +62,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build
-        run: cargo build --profile dist --locked -p foiley-cli --no-default-features --features gui
+        run: |
+          cargo build --profile dist --locked -p foiley-cli
+          cargo build --profile dist --locked --manifest-path companions/studio/Cargo.toml
 
       - name: Smoke test
         run: |
@@ -82,10 +84,10 @@ jobs:
           mkdir -p "staging/$name" dist
           cp README.md LICENSE "staging/$name/"
           if [ "$RUNNER_OS" = Windows ]; then
-            cp target/dist/foiley.exe "staging/$name/"
+            cp target/dist/foiley.exe companions/studio/target/dist/foiley-studio.exe "staging/$name/"
             (cd staging && 7z a -tzip "../dist/$name.zip" "$name")
           else
-            cp target/dist/foiley "staging/$name/"
+            cp target/dist/foiley companions/studio/target/dist/foiley-studio "staging/$name/"
             tar -C staging -czf "dist/$name.tar.gz" "$name"
           fi
 

@@ -1,6 +1,6 @@
 use super::StudioModule;
 use clap::{Args, ValueEnum};
-use foiley_gui::snap::{self, Crop, Options, Preset};
+use foiley_studio::snap::{self, Crop, Options, Preset};
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -90,7 +90,7 @@ fn size_parser(value: &str) -> Result<[u32; 2], String> {
 
 impl SnapArgs {
     pub fn run(self, threads: usize) {
-        let launch = foiley_gui::Launch {
+        let launch = foiley_studio::Launch {
             files: self.files,
             module: self.module.map(Into::into),
             run: self.run,

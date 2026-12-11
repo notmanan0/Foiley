@@ -1,6 +1,6 @@
 #![cfg(feature = "snap")]
 
-use foiley_gui::snap::{self, Options, Preset, SnapError};
+use foiley_studio::snap::{self, Options, Preset, SnapError};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -118,7 +118,7 @@ fn a_preset_that_needs_a_wing_reports_a_plane_without_one() {
     let file = dir.join("body_only.foiley");
     project.save(&file).unwrap();
     let result = snap::run(Options {
-        launch: foiley_gui::Launch {
+        launch: foiley_studio::Launch {
             files: vec![file],
             ..Default::default()
         },

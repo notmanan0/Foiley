@@ -3,64 +3,54 @@
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
-/// A labelled numeric field in a two-column grid, with hover help.
-pub fn num(ui: &mut Ui, label: &str, v: &mut f64, speed: f64, range: std::ops::RangeInclusive<f64>, help: &str) -> bool {
-    let l = ui.label(label);
+use std::ops::RangeInclusive;
+
+/// A labelled drag field in a two-column grid row: hover `help`, a `unit`
+/// suffix, greyed out unless `on`; `keep` never changes a value it is shown
+/// (a loaded recipe keeps values outside the drag range until edited).
+#[allow(clippy::too_many_arguments)]
+pub fn grid_drag<T: egui::emath::Numeric>(ui: &mut Ui, on: bool, label: &str, v: &mut T, speed: f64, range: RangeInclusive<T>, unit: &str, keep: bool, help: &str) -> bool {
+    let l = ui.add_enabled(on, egui::Label::new(label));
     if !help.is_empty() {
         l.on_hover_text(help);
     }
-    let r = ui.add(egui::DragValue::new(v).speed(speed).range(range).max_decimals(6));
+    let mut d = egui::DragValue::new(v).speed(speed).range(range).suffix(unit).clamp_existing_to_range(!keep);
+    if !T::INTEGRAL {
+        d = d.max_decimals(6);
+    }
+    let r = ui.add_enabled(on, d).on_disabled_hover_text("not supported by this method / polar type");
     let r = if help.is_empty() { r } else { r.on_hover_text(help) };
     ui.end_row();
     r.changed()
+}
+
+/// A labelled numeric field in a two-column grid, with hover help.
+pub fn num(ui: &mut Ui, label: &str, v: &mut f64, speed: f64, range: RangeInclusive<f64>, help: &str) -> bool {
+    grid_drag(ui, true, label, v, speed, range, "", false, help)
 }
 
 /// Same with a unit suffix.
-pub fn num_u(ui: &mut Ui, label: &str, v: &mut f64, speed: f64, range: std::ops::RangeInclusive<f64>, unit: &str, help: &str) -> bool {
-    let l = ui.label(label);
-    if !help.is_empty() {
-        l.on_hover_text(help);
-    }
-    let r = ui.add(egui::DragValue::new(v).speed(speed).range(range).suffix(unit).max_decimals(6));
-    let r = if help.is_empty() { r } else { r.on_hover_text(help) };
-    ui.end_row();
-    r.changed()
+pub fn num_u(ui: &mut Ui, label: &str, v: &mut f64, speed: f64, range: RangeInclusive<f64>, unit: &str, help: &str) -> bool {
+    grid_drag(ui, true, label, v, speed, range, unit, false, help)
 }
 
-/// `num` that never changes a value it is shown (a loaded recipe keeps
-/// values outside the drag range until the user edits them).
-pub fn num_keep(ui: &mut Ui, label: &str, v: &mut f64, speed: f64, range: std::ops::RangeInclusive<f64>, help: &str) -> bool {
-    let l = ui.label(label);
-    if !help.is_empty() {
-        l.on_hover_text(help);
-    }
-    let r = ui.add(egui::DragValue::new(v).speed(speed).range(range).clamp_existing_to_range(false).max_decimals(6));
-    let r = if help.is_empty() { r } else { r.on_hover_text(help) };
-    ui.end_row();
-    r.changed()
+/// `num` that never changes a value it is shown.
+pub fn num_keep(ui: &mut Ui, label: &str, v: &mut f64, speed: f64, range: RangeInclusive<f64>, help: &str) -> bool {
+    grid_drag(ui, true, label, v, speed, range, "", true, help)
 }
 
 /// `int` that never changes a value it is shown.
-pub fn int_keep(ui: &mut Ui, label: &str, v: &mut usize, range: std::ops::RangeInclusive<usize>, help: &str) -> bool {
-    let l = ui.label(label);
-    if !help.is_empty() {
-        l.on_hover_text(help);
-    }
-    let r = ui.add(egui::DragValue::new(v).range(range).clamp_existing_to_range(false));
-    let r = if help.is_empty() { r } else { r.on_hover_text(help) };
-    ui.end_row();
-    r.changed()
+pub fn int_keep(ui: &mut Ui, label: &str, v: &mut usize, range: RangeInclusive<usize>, help: &str) -> bool {
+    grid_drag(ui, true, label, v, 1.0, range, "", true, help)
 }
 
-pub fn int(ui: &mut Ui, label: &str, v: &mut usize, range: std::ops::RangeInclusive<usize>, help: &str) -> bool {
-    let l = ui.label(label);
-    if !help.is_empty() {
-        l.on_hover_text(help);
-    }
-    let r = ui.add(egui::DragValue::new(v).range(range));
-    let r = if help.is_empty() { r } else { r.on_hover_text(help) };
-    ui.end_row();
-    r.changed()
+pub fn int(ui: &mut Ui, label: &str, v: &mut usize, range: RangeInclusive<usize>, help: &str) -> bool {
+    grid_drag(ui, true, label, v, 1.0, range, "", false, help)
+}
+
+/// Three drag fields for x, y, z on one line.
+pub fn vec3_drag(ui: &mut Ui, v: &mut foiley_core::Vec3, speed: f64) -> bool {
+    ui.horizontal(|ui| [&mut v.x, &mut v.y, &mut v.z].into_iter().fold(false, |c, x| ui.add(egui::DragValue::new(x).speed(speed)).changed() | c)).inner
 }
 
 /// `check`, greyed out when `on` is false.
@@ -73,14 +63,8 @@ pub fn check_on(ui: &mut Ui, on: bool, label: &str, v: &mut bool, help: &str) ->
 
 /// `num_u`, greyed out when `on` is false.
 #[allow(clippy::too_many_arguments)]
-pub fn num_u_on(ui: &mut Ui, on: bool, label: &str, v: &mut f64, speed: f64, range: std::ops::RangeInclusive<f64>, unit: &str, help: &str) -> bool {
-    let l = ui.add_enabled(on, egui::Label::new(label));
-    if !help.is_empty() {
-        l.on_hover_text(help);
-    }
-    let r = ui.add_enabled(on, egui::DragValue::new(v).speed(speed).range(range).suffix(unit).max_decimals(6)).on_disabled_hover_text("not supported by this method / polar type");
-    ui.end_row();
-    r.changed()
+pub fn num_u_on(ui: &mut Ui, on: bool, label: &str, v: &mut f64, speed: f64, range: RangeInclusive<f64>, unit: &str, help: &str) -> bool {
+    grid_drag(ui, on, label, v, speed, range, unit, false, help)
 }
 
 /// `pick` with some entries greyed out (`enabled[i] == false`).

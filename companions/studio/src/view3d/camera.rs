@@ -574,13 +574,19 @@ impl Camera {
     ) -> Option<(Pos2, f64)> {
         let e = self.world_to_eye(p);
         let depth = -e.z;
+        if perspective && depth <= near * 0.999 {
+            return None;
+        }
+        Some((self.eye_to_screen(e, rect, perspective), depth))
+    }
+
+    /// Screen position of an eye-space point (no near-plane clipping).
+    pub fn eye_to_screen(&self, e: Vec3, rect: Rect, perspective: bool) -> Pos2 {
         let w = (rect.width() as f64).max(1.0);
         let h = (rect.height() as f64).max(1.0);
         let aspect = w / h;
         let (ndc_x, ndc_y) = if perspective {
-            if depth <= near * 0.999 {
-                return None;
-            }
+            let depth = (-e.z).max(1e-6);
             let f = 1.0 / (0.5 * self.fov_y_rad).tan();
             ((e.x * f / aspect) / depth, (e.y * f) / depth)
         } else {
@@ -588,9 +594,10 @@ impl Camera {
             let half_w = half_h * aspect;
             (e.x / half_w, e.y / half_h)
         };
-        let sx = rect.left() as f64 + (ndc_x * 0.5 + 0.5) * w;
-        let sy = rect.top() as f64 + (0.5 - ndc_y * 0.5) * h;
-        Some((Pos2::new(sx as f32, sy as f32), depth))
+        Pos2::new(
+            (rect.left() as f64 + (ndc_x * 0.5 + 0.5) * w) as f32,
+            (rect.top() as f64 + (0.5 - ndc_y * 0.5) * h) as f32,
+        )
     }
 
     #[cfg(feature = "snap")]

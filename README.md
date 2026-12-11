@@ -25,22 +25,29 @@ One binary, `foiley`, has two front ends:
 
 Builds for Windows, Linux (x86-64 and aarch64) and macOS (Apple silicon) are
 on the [releases page](https://github.com/notmanan0/Foiley/releases). Each
-archive holds the one `foiley` binary. On Windows, double-click `foiley.exe`
-for Foiley Studio; anywhere, `foiley --help` lists the commands.
+archive holds the headless `foiley` binary and the `foiley-studio`
+companion next to it. On Windows, double-click `foiley.exe` for Foiley
+Studio; anywhere, `foiley --help` lists the commands.
 
 To build from source (current stable Rust):
 
 ```
-cargo build --release
-target/release/foiley studio            # GUI
+cargo build --release                   # headless `foiley` (no GUI or GL code)
+cargo build --release --manifest-path companions/studio/Cargo.toml
 target/release/foiley --help            # CLI
+companions/studio/target/release/foiley-studio   # GUI
 ```
+
+`foiley studio` runs `foiley-studio` from the same directory as `foiley`
+(else from `PATH`), so copy it next to `foiley` to launch Studio through the
+CLI. Keeping the windowing stack out of `foiley` cut a piped `QUIT` from
+76.6 ms to the script-entry floor (see `docs/refactor-v2.md`).
 
 How a start is routed (`crates/cli/src/launch.rs`):
 
 | start | opens |
 |---|---|
-| `foiley studio [files] [--module 2d]` (alias `gui`) | Studio |
+| `foiley studio [files] [--module 2d]` (alias `gui`) | Studio (`foiley-studio`) |
 | `foiley project.foiley`: an existing file that is not a command name | Studio, with that file |
 | Windows: double-click, a shortcut, "Open with", a file dropped on `foiley.exe` | Studio, with no console window |
 | `foiley <command> ...` | the command line |
@@ -49,12 +56,12 @@ How a start is routed (`crates/cli/src/launch.rs`):
 On Windows `foiley.exe` is a console program, so shells wait for it and
 print its output. Its embedded manifest (`crates/cli/foiley.manifest`) tells
 Windows 11 24H2 and later not to create a console window when it is started
-from Explorer; older Windows shows one briefly, which Studio closes.
+from Explorer; older Windows shows one briefly. From the desktop `foiley`
+starts `foiley-studio` detached and exits.
 
-On Linux the GUI loads X11, Wayland and OpenGL at run time and file dialogs
-use the XDG portal, so the same binary runs on a headless server with none
-of them installed; only `foiley studio` needs a display. For a binary with
-no GUI code at all: `cargo build --release -p foiley-cli --no-default-features`.
+On Linux `foiley-studio` loads X11, Wayland and OpenGL at run time and file
+dialogs use the XDG portal; `foiley` itself contains no GUI code and runs on a
+headless server.
 
 Pushing a tag `vX.Y.Z` (equal to the version in `Cargo.toml`) runs
 `.github/workflows/release.yml`. It builds `foiley` for Linux (x86-64,
@@ -70,8 +77,9 @@ Use `cargo build --profile dist` for a fully optimised (fat LTO) release.
 
 ### Headless Studio captures
 
-Source builds include `foiley snap`. It runs Studio without a desktop window
-and writes PNGs and a JSON manifest.
+`foiley-studio` built with `--features snap` provides `foiley snap` (run
+through `foiley`, or as `foiley-studio snap`). It runs Studio without a
+desktop window and writes PNGs and a JSON manifest.
 
 ```sh
 cargo snap --preset views
@@ -95,8 +103,8 @@ include scripts for recording the review cases.
 | `crates/foil` | `Foil` geometry and file I/O (Selig and Lednicer .dat), generators (NACA 4/5-digit, 4-digit modified, 16-, 6- and 6A-series, CST, PARSEC, Kármán–Trefftz, cambered plates; see [docs/airfoil-families.md](docs/airfoil-families.md)), every XFoil design operation as a function, inverse design (QDES/MDES), the optimiser (MOPSO/GA), the 2D analysis service with convergence recovery, polar types 1/2/3/4/6, batch polar meshes |
 | `crates/plane` | plane/wing/fuselage model (elliptic, NURBS, STL/STEP), reference dimensions, inertia, meshing (thin and thick, quads or triangles, flaps, tips, fuselage), LLT, VLM1, VLM2 with optional free wake, source/doublet panel methods, polar types T1 to T9 (T9: elevator-trimmed glide), trim, stability and control derivatives, modes, time responses, XML/AVL/STL exchange |
 | `crates/app` | project file (`.foiley`, JSON), imports (including xflr5 `.xfl`, flow5 `.fl5`, `.plr`), automatic 2D polar meshes for 3D runs, the background **job manager** |
-| `crates/cli` | the `foiley` binary: command line, XFoil mode, start-up routing; links `crates/gui` (feature `gui`, on by default) |
-| `crates/gui` | Foiley Studio (egui), a library opened by `foiley studio` |
+| `crates/cli` | the headless `foiley` binary: command line, XFoil mode, start-up routing to the companions |
+| `companions/studio` | `foiley-studio`: Foiley Studio (egui) and `snap`, a workspace of its own run by `foiley studio` |
 
 ## Why it does not freeze (and other design decisions)
 

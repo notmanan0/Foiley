@@ -1,6 +1,7 @@
 [workspace]
-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli", "crates/gui"]
-default-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli", "crates/gui"]
+members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli"]
+default-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli"]
+exclude = ["companions"]
 resolver = "2"
 
 [workspace.package]
@@ -16,7 +17,6 @@ foiley-plane = { path = "crates/plane" }
 foiley-avl = { path = "crates/avl" }
 foiley-prop = { path = "crates/prop" }
 foiley-app = { path = "crates/app" }
-foiley-gui = { path = "crates/gui", default-features = false }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
