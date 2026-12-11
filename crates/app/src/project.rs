@@ -263,7 +263,7 @@ impl Project {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let (mut tris, mut notes) = match ext.as_str() {
             "stl" => (foiley_plane::cad::read_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?, vec![]),
-            "step" | "stp" => foiley_plane::cad::read_step_target(&std::fs::read_to_string(path).map_err(|e| e.to_string())?, target_triangles)?,
+            "step" | "stp" => crate::companion::step_triangles(path, target_triangles, &foiley_core::Progress::none())?,
             _ => return Err("fuselage files must be .stl, .step or .stp".into()),
         };
         if let Some(s) = scale {
@@ -308,7 +308,7 @@ impl Project {
     pub fn import(&mut self, path: &Path) -> Result<String, String> {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if matches!(ext.as_str(), "xfl" | "fl5" | "plr") {
-                let imp = crate::legacy_io::read_any(path)?;
+                let imp = crate::interchange::read_interchange(path)?;
                 let (nf, np, npl) = (imp.foils.len(), imp.polars.len(), imp.planes.len());
                 let mut skipped = 0;
                 for f in imp.foils {

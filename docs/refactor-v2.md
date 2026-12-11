@@ -20,3 +20,10 @@ under load, `foiley-foil` `batch::tests::low_re_batch_cancels_promptly`
 |---|---|---:|---:|---|---|
 | master | `ee7f888` | 63,598 | | `src/opextra.rs` 2,974 | 2 pre-existing failures |
 | 0 dead code, fixture | | 62,183 | −1,415 | `src/opextra.rs` 2,974 | 300 tests pass with `FOILEY_REQUIRE_REF=1`; only the pre-existing `f004` repeatability failure remains |
+| 1 `foiley-studio` companion | `575f582`, `ac9dc6c` | 51,297 | −10,886 | `src/opextra.rs` 2,974 | core 307 pass (f009 path fixed in `ac9dc6c`); studio `--features snap` all pass; `foiley < QUIT` 21-run median 7.11 ms (master 7.63 ms, same machine); no GUI/GL/winit imports or symbols |
+| 2 `foiley-import` companion | | 46,121 | −5,176 | `src/opextra.rs` 2,974 | |
+
+**Phase 1 note.** The review's 76.6 ms `QUIT` figure predates the
+delay-loaded GUI DLLs already on `master` (`crates/cli/build.rs`): `master`
+measures 7.63 ms here, so moving Studio out saves about 0.5 ms per start, not
+64 ms. The ≤ 15 ms gate holds; the 6× claim does not apply to `master`.

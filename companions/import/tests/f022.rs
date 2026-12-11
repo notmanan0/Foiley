@@ -4,7 +4,7 @@
 //! volumes.
 
 use foiley_core::Vec3;
-use foiley_plane::cad::{tessellate, Domain, Model, StepOptions};
+use foiley_import::step::{tessellate, Domain, Model, StepOptions};
 use std::f64::consts::{PI, TAU};
 
 #[path = "common/cad_check.rs"]
@@ -188,14 +188,14 @@ fn f022_analytic_faces_with_holes_parse() {
     let e = Model::from_step(&t, &StepOptions { strict: true, ..Default::default() }).err().expect("strict fails");
     assert!(e.contains("OFFSET_SURFACE"), "{e}");
     // the old reader's surfaces still come out (legacy API)
-    let (tris, notes) = foiley_plane::cad::read_step(&text("box_hole.stp"), 3).unwrap();
+    let (tris, notes) = foiley_import::step::read_step(&text("box_hole.stp"), 3).unwrap();
     assert!(!tris.is_empty(), "{notes:?}");
     let _ = Vec3::ZERO;
 }
 
 fn bspline_of(m: &Model, fi: usize) -> (&foiley_plane::cad::NurbsSurface, [bool; 2]) {
     match &m.faces[fi].surface {
-        foiley_plane::cad::Surface::BSpline { s, closed } => (s, *closed),
+        foiley_import::step::Surface::BSpline { s, closed } => (s, *closed),
         s => panic!("not a B-spline: {}", s.kind()),
     }
 }
@@ -312,8 +312,8 @@ fn f022_bspline_edge_inversion_residual_1e9() {
 
 const CLOSED: [&str; 9] = ["box_hole.stp", "cyl_seam.stp", "cyl_pcurve.stp", "frustum_rev.stp", "cone_apex.stp", "sphere.stp", "torus.stp", "ellipse_prism.stp", "loft_fuselage.stp"];
 
-fn import(name: &str, opts: &StepOptions) -> foiley_plane::cad::StepImport {
-    foiley_plane::cad::import_step(&text(name), opts, &foiley_core::Progress::none()).unwrap_or_else(|e| panic!("{name}: {e}"))
+fn import(name: &str, opts: &StepOptions) -> foiley_import::step::StepImport {
+    foiley_import::step::import_step(&text(name), opts, &foiley_core::Progress::none()).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 /// (open edges, non-manifold edges, edges used twice in the same direction)
@@ -491,7 +491,7 @@ fn f022_corpus_area_volume_within_0_1pct() {
     // and it is the same body as the flow5 STL export of it
     let stl = foiley_plane::cad::read_stl(&std::fs::read(std::path::Path::new(CAD_DIR).join("pw5_fuse.stl")).unwrap()).unwrap();
     // the STL is in the STEP's unit (feet); the STEP import scaled to metres
-    let k = foiley_plane::cad::import_step(&pw5, &StepOptions::default(), &foiley_core::Progress::none()).unwrap().model.length_scale;
+    let k = foiley_import::step::import_step(&pw5, &StepOptions::default(), &foiley_core::Progress::none()).unwrap().model.length_scale;
     let stl_area: f64 = stl.iter().map(|t| 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).norm()).sum::<f64>() * k * k;
     println!("pw5 STL area {stl_area:.6} (unit scale {k})");
     assert!(((a - stl_area) / stl_area).abs() < 0.02, "STEP {a} vs STL {stl_area}");

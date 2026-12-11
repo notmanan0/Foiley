@@ -1,6 +1,6 @@
 //! F010b: .xfl / .fl5 import of hand-written minimal files (written by
 //! tests/data/interchange/make_minimal.py), and the conversion report.
-use foiley_app::legacy_io::{import_into, read_any, ConversionReport};
+use foiley_import::legacy_io::{import_into, read_any, ConversionReport};
 use foiley_app::Project;
 use foiley_plane::analysis::{Method, PolarKind, RefDims};
 use foiley_plane::WingKind;
@@ -88,7 +88,7 @@ fn f010b_minimal_xfl_and_fl5_load() {
     assert!(a.foils.iter().any(|f| f.name == "NACA 0009"));
 }
 
-fn has(entries: &[foiley_app::legacy_io::ReportEntry], item: &str, reason: &str) -> bool {
+fn has(entries: &[foiley_import::legacy_io::ReportEntry], item: &str, reason: &str) -> bool {
     entries.iter().any(|e| e.item.contains(item) && e.reason.contains(reason))
 }
 

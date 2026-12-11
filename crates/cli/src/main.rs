@@ -1134,8 +1134,8 @@ fn strips_csv(p: &PlanePolar) -> String {
 /// Import a file into a project.  xflr5 / flow5 projects, .plr polars and
 /// AVL geometry print their conversion report (mapped, approximated, skipped).
 fn import_file(p: &mut Project, file: &std::path::Path) -> Result<String, String> {
-    if foiley_app::legacy_io::is_interchange(file) {
-        let r = foiley_app::legacy_io::import_into(p, file)?;
+    if foiley_app::interchange::is_interchange(file) {
+        let r = foiley_app::interchange::import_into(p, file)?;
         eprint!("{}", r.text());
         Ok(format!("{} ({} mapped, {} approximated, {} skipped)", r.source, r.mapped.len(), r.approximated.len(), r.skipped.len()))
     } else {

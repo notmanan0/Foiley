@@ -25,8 +25,9 @@ One binary, `foiley`, has two front ends:
 
 Builds for Windows, Linux (x86-64 and aarch64) and macOS (Apple silicon) are
 on the [releases page](https://github.com/notmanan0/Foiley/releases). Each
-archive holds the headless `foiley` binary and the `foiley-studio`
-companion next to it. On Windows, double-click `foiley.exe` for Foiley
+archive holds the headless `foiley` binary and its companions next to it:
+`foiley-studio` (the GUI) and `foiley-import` (xflr5 / flow5 archives and
+STEP bodies). On Windows, double-click `foiley.exe` for Foiley
 Studio; anywhere, `foiley --help` lists the commands.
 
 To build from source (current stable Rust):
@@ -34,6 +35,7 @@ To build from source (current stable Rust):
 ```
 cargo build --release                   # headless `foiley` (no GUI or GL code)
 cargo build --release --manifest-path companions/studio/Cargo.toml
+cargo build --release --manifest-path companions/import/Cargo.toml
 target/release/foiley --help            # CLI
 companions/studio/target/release/foiley-studio   # GUI
 ```
@@ -105,6 +107,7 @@ include scripts for recording the review cases.
 | `crates/app` | project file (`.foiley`, JSON), imports (including xflr5 `.xfl`, flow5 `.fl5`, `.plr`), automatic 2D polar meshes for 3D runs, the background **job manager** |
 | `crates/cli` | the headless `foiley` binary: command line, XFoil mode, start-up routing to the companions |
 | `companions/studio` | `foiley-studio`: Foiley Studio (egui) and `snap`, a workspace of its own run by `foiley studio` |
+| `companions/import` | `foiley-import`: xflr5 `.xfl`, flow5 `.fl5` and `.plr` archives to Foiley projects, STEP B-rep bodies to triangles; `foiley` runs it for those files (next to `foiley`, on `PATH`, or `$FOILEY_IMPORT`) |
 
 ## Why it does not freeze (and other design decisions)
 

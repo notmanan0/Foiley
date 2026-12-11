@@ -10,7 +10,8 @@
 
 pub mod auto;
 pub mod jobs;
-pub mod legacy_io;
+pub mod companion;
+pub mod interchange;
 pub mod project;
 
 pub use jobs::{CadFormat, CadImport, CadImportResult, InverseTarget, Job, JobId, JobKind, JobManager, JobOutput, JobStatus};

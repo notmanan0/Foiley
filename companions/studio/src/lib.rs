@@ -425,8 +425,8 @@ fn file_dialog(ctx: &egui::Context) -> Option<rfd::FileDialog> {
 /// Import a file into the project.  xflr5 / flow5 projects, .plr polars and
 /// AVL geometry return their full conversion report as the message.
 fn import_file(p: &mut Project, f: &std::path::Path) -> Result<String, String> {
-    if foiley_app::legacy_io::is_interchange(f) {
-        foiley_app::legacy_io::import_into(p, f).map(|r| r.text().trim_end().to_string())
+    if foiley_app::interchange::is_interchange(f) {
+        foiley_app::interchange::import_into(p, f).map(|r| r.text().trim_end().to_string())
     } else {
         p.import(f)
     }

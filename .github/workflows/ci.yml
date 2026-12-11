@@ -42,6 +42,9 @@ jobs:
       - name: Studio companion
         run: cargo test --release --manifest-path companions/studio/Cargo.toml
 
+      - name: Import companion
+        run: cargo test --release --manifest-path companions/import/Cargo.toml
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -66,6 +69,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy, Studio companion
         run: cargo clippy --manifest-path companions/studio/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy, import companion
+        run: cargo clippy --manifest-path companions/import/Cargo.toml --all-targets -- -D warnings
 
   windows:
     # foiley.exe's console handling and embedded manifest (crates/cli/src/launch.rs, build.rs)

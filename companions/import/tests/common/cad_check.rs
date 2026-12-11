@@ -4,9 +4,9 @@
 
 #![allow(dead_code)]
 
-use foiley_plane::cad::step_parse::StepFile;
-use foiley_plane::cad::tessellate::{tessellate, CadMesh};
-use foiley_plane::cad::trim::{Model, StepOptions};
+use foiley_import::step::parse::StepFile;
+use foiley_import::step::tessellate::{tessellate, CadMesh};
+use foiley_import::step::trim::{Model, StepOptions};
 use foiley_core::{Progress, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;

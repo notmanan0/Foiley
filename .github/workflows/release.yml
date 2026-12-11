@@ -65,6 +65,7 @@ jobs:
         run: |
           cargo build --profile dist --locked -p foiley-cli
           cargo build --profile dist --locked --manifest-path companions/studio/Cargo.toml
+          cargo build --profile dist --locked --manifest-path companions/import/Cargo.toml
 
       - name: Smoke test
         run: |
@@ -84,10 +85,10 @@ jobs:
           mkdir -p "staging/$name" dist
           cp README.md LICENSE "staging/$name/"
           if [ "$RUNNER_OS" = Windows ]; then
-            cp target/dist/foiley.exe companions/studio/target/dist/foiley-studio.exe "staging/$name/"
+            cp target/dist/foiley.exe companions/studio/target/dist/foiley-studio.exe companions/import/target/dist/foiley-import.exe "staging/$name/"
             (cd staging && 7z a -tzip "../dist/$name.zip" "$name")
           else
-            cp target/dist/foiley companions/studio/target/dist/foiley-studio "staging/$name/"
+            cp target/dist/foiley companions/studio/target/dist/foiley-studio companions/import/target/dist/foiley-import "staging/$name/"
             tar -C staging -czf "dist/$name.tar.gz" "$name"
           fi
 
