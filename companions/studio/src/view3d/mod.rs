@@ -12,8 +12,10 @@ pub use gl::{GlFrame, GlRenderer, MeshBufferKey};
 pub use pick::{ColorField, FieldRevision, MeshCache, PickHit, SelectionHighlight};
 
 mod hud;
+#[cfg(feature = "snap")]
 mod snapshot;
 
+#[cfg(feature = "snap")]
 pub(crate) use snapshot::{record_snapshot, snapshot_id, ViewportSnapshot};
 use hud::{build_grid_lines, compute_extra_extent, compute_grid_spec, draw_backdrop, draw_hud_toolbar, draw_legend, draw_orientation_gizmo, draw_overlay_points, draw_pill_badge};
 
