@@ -55,10 +55,27 @@ fn main() {
     }
     // micro: mrchdu and ueset alone
     let s = Instant::now(); for _ in 0..50 { xf.mrchdu(); } t[8] = s.elapsed().as_secs_f64() / 50.0 * iters as f64;
-    let s = Instant::now(); for _ in 0..50 { xf.ueset(); } t[9] = s.elapsed().as_secs_f64() / 50.0 * iters as f64;
+    let s = Instant::now(); for _ in 0..50 { ueset(&mut xf); } t[9] = s.elapsed().as_secs_f64() / 50.0 * iters as f64;
     let tot = t0.elapsed().as_secs_f64();
     println!("points {} newton iters {} total {:.1} ms  nsys {}", npts, iters, tot * 1e3, xf.nsys);
     for i in 0..10 { println!("  {:18} {:8.1} ms  {:5.1}%", names[i], t[i] * 1e3, 100.0 * t[i] / tot); }
 }
-#[allow(dead_code)]
-fn _x() {}
+
+/// Ue from inviscid Ue plus source influence (UESET).
+fn ueset(xf: &mut XFoil) {
+    for is in 1..=2 {
+        for ibl in 2..=xf.nbl[is] {
+            let i = xf.ipan[is][ibl];
+            let drow = xf.dij.row(i);
+            let mut dui = 0.0;
+            for js in 1..=2 {
+                for jbl in 2..=xf.nbl[js] {
+                    let j = xf.ipan[js][jbl];
+                    let ue_m = -xf.vti[is][ibl] * xf.vti[js][jbl] * drow[j];
+                    dui += ue_m * xf.mass[js][jbl];
+                }
+            }
+            xf.uedg[is][ibl] = xf.uinv[is][ibl] + dui;
+        }
+    }
+}

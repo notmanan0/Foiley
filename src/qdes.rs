@@ -96,12 +96,6 @@ impl Default for QdesState {
 }
 
 impl QdesState {
-    /// QGAMM array (aliases QSPEC(.,0)).
-    #[inline]
-    pub fn qgamm(&self) -> &Vec<f64> {
-        &self.qspec[0]
-    }
-
     /// SPLQSP: spline Qspec(s), end intervals splined separately.
     pub fn splqsp(&mut self, kqsp: usize) {
         let nsp = self.nsp;
@@ -134,29 +128,6 @@ impl QdesState {
             self.iq1 = 1;
             self.iq2 = self.nsp;
         }
-    }
-
-    /// SYMQSP: force symmetry of Qspec(kqsp) (unused by the menus, kept for completeness).
-    pub fn symqsp(&mut self, kqsp: usize) {
-        let nsp = self.nsp;
-        self.alqsp[kqsp] = 0.0;
-        self.clqsp[kqsp] = 0.0;
-        self.cmqsp[kqsp] = 0.0;
-        let sspmid = 0.5 * (self.sspec[nsp] - self.sspec[1]);
-        for i in 1..=nsp.div_ceil(2) {
-            self.sspec[i] = sspmid + 0.5 * (self.sspec[i] - self.sspec[nsp - i + 1]);
-            self.qspec[kqsp][i] = 0.5 * (self.qspec[kqsp][i] - self.qspec[kqsp][nsp - i + 1]);
-        }
-        for i in nsp.div_ceil(2) + 1..=nsp {
-            self.sspec[i] = -self.sspec[nsp - i + 1] + 2.0 * sspmid;
-            self.qspec[kqsp][i] = -self.qspec[kqsp][nsp - i + 1];
-        }
-        self.qdof0 = 0.0;
-        self.qdof1 = 0.0;
-        self.qdof2 = 0.0;
-        self.qdof3 = 0.0;
-        self.splqsp(kqsp);
-        crate::outln!("\n Qspec{:2}  made symmetric", kqsp);
     }
 
     /// SMOOQ: smooth Qspec(s) inside target segment kq1..kq2.
@@ -547,12 +518,6 @@ pub fn ld_real(v: f64) -> String {
 /// gfortran list-directed default INTEGER item (separator blank + I11).
 pub fn ld_int(i: i64) -> String {
     format!(" {:>11}", i)
-}
-
-/// Statement function QCOMP (Karman-Tsien compressible speed).
-#[inline]
-pub fn qcomp(g: f64, tklam: f64, qinf: f64) -> f64 {
-    g * (1.0 - tklam) / (1.0 - tklam * (g / qinf) * (g / qinf))
 }
 
 fn help() {

@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/aero", "crates/app", "crates/cli", "crates/gui"]
-default-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/aero", "crates/app", "crates/cli", "crates/gui"]
+members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli", "crates/gui"]
+default-members = [".", "crates/core", "crates/foil", "crates/plane", "crates/avl", "crates/prop", "crates/app", "crates/cli", "crates/gui"]
 resolver = "2"
 
 [workspace.package]
@@ -15,7 +15,6 @@ foiley-foil = { path = "crates/foil" }
 foiley-plane = { path = "crates/plane" }
 foiley-avl = { path = "crates/avl" }
 foiley-prop = { path = "crates/prop" }
-foiley-aero = { path = "crates/aero" }
 foiley-app = { path = "crates/app" }
 foiley-gui = { path = "crates/gui", default-features = false }
 rayon = "1.10"

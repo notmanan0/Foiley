@@ -18,11 +18,6 @@ pub fn trisol(a: &mut [f64], b: &[f64], c: &mut [f64], d: &mut [f64], kk: usize)
     }
 }
 
-/// Spline with zero-2nd-derivative end conditions.
-pub fn spline(x: &[f64], xs: &mut [f64], s: &[f64], n: usize) {
-    splind(x, xs, s, n, 999.0, 999.0);
-}
-
 /// Spline with specified end conditions (999 = zero 2nd deriv, -999 = zero 3rd deriv).
 pub fn splind(x: &[f64], xs: &mut [f64], s: &[f64], n: usize, xs1: f64, xs2: f64) {
     let mut a = vec![0.0; n + 1];
@@ -152,28 +147,6 @@ pub fn curv(ss: f64, x: &[f64], xs: &[f64], y: &[f64], ys: &[f64], s: &[f64], n:
     let ydd = (6.0 * t - 4.0) * cy1 + (6.0 * t - 2.0) * cy2;
     let sd = (xd * xd + yd * yd).sqrt().max(0.001 * ds);
     (xd * ydd - yd * xdd) / (sd * sd * sd)
-}
-
-pub fn curvs(ss: f64, x: &[f64], xs: &[f64], y: &[f64], ys: &[f64], s: &[f64], n: usize) -> f64 {
-    let i = find_interval(ss, s, n);
-    let ds = s[i] - s[i - 1];
-    let t = (ss - s[i - 1]) / ds;
-    let cx1 = ds * xs[i - 1] - x[i] + x[i - 1];
-    let cx2 = ds * xs[i] - x[i] + x[i - 1];
-    let xd = x[i] - x[i - 1] + (1.0 - 4.0 * t + 3.0 * t * t) * cx1 + t * (3.0 * t - 2.0) * cx2;
-    let xdd = (6.0 * t - 4.0) * cx1 + (6.0 * t - 2.0) * cx2;
-    let xddd = 6.0 * cx1 + 6.0 * cx2;
-    let cy1 = ds * ys[i - 1] - y[i] + y[i - 1];
-    let cy2 = ds * ys[i] - y[i] + y[i - 1];
-    let yd = y[i] - y[i - 1] + (1.0 - 4.0 * t + 3.0 * t * t) * cy1 + t * (3.0 * t - 2.0) * cy2;
-    let ydd = (6.0 * t - 4.0) * cy1 + (6.0 * t - 2.0) * cy2;
-    let yddd = 6.0 * cy1 + 6.0 * cy2;
-    let sd = (xd * xd + yd * yd).sqrt().max(0.001 * ds);
-    let bot = sd * sd * sd;
-    let dbotdt = 3.0 * sd * (xd * xdd + yd * ydd);
-    let top = xd * ydd - yd * xdd;
-    let dtopdt = xd * yddd - yd * xddd;
-    (dtopdt * bot - dbotdt * top) / (bot * bot)
 }
 
 /// Inverse spline: find s such that x(s) = xi, starting from guess `si`.

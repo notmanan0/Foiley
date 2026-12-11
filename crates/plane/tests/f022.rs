@@ -7,6 +7,9 @@ use foiley_core::Vec3;
 use foiley_plane::cad::{tessellate, Domain, Model, StepOptions};
 use std::f64::consts::{PI, TAU};
 
+#[path = "common/cad_check.rs"]
+mod cad_check;
+
 const CAD_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/cad");
 
 fn text(name: &str) -> String {
@@ -482,7 +485,7 @@ fn f022_corpus_area_volume_within_0_1pct() {
     }
     // flow5 example fuselage: area converged against a 16x tighter tessellation
     let pw5 = text("pw5_2024-06-27T20_19_49.010Z.stp");
-    let (a, aref) = foiley_plane::cad::check::area_vs_reference(&pw5, &StepOptions { rel_chord_tol: 1e-4, ..Default::default() }, 16.0).unwrap();
+    let (a, aref) = cad_check::area_vs_reference(&pw5, &StepOptions { rel_chord_tol: 1e-4, ..Default::default() }, 16.0).unwrap();
     println!("pw5 fuselage: area {a:.6}, reference {aref:.6}");
     assert!(((a - aref) / aref).abs() < 1e-3, "pw5 area {a} vs reference {aref}");
     // and it is the same body as the flow5 STL export of it
@@ -499,7 +502,7 @@ fn f022_corpus_area_volume_within_0_1pct() {
 /// checks catch a hole, a flipped triangle and a crossing.
 #[test]
 fn g26_watertight_and_oriented() {
-    use foiley_plane::cad::check::{check, check_mesh};
+    use cad_check::{check, check_mesh};
     let mut names: Vec<&str> = CLOSED.to_vec();
     names.extend(["cyl_fuselage.stp", "nacelle.stp", "multi_shell.stp"]);
     for name in names {

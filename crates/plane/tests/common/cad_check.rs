@@ -1,10 +1,12 @@
-//! Mesh checks for imported CAD bodies: manifoldness and open edges,
+//! Test helper (used by f022.rs): mesh checks for imported CAD bodies: manifoldness and open edges,
 //! orientation consistency, signed volume, area against a high-density
 //! reference tessellation, and self-intersection (BVH over triangles).
 
-use super::tessellate::{tessellate, CadMesh};
-use super::trim::{Model, StepOptions};
-use super::step_parse::StepFile;
+#![allow(dead_code)]
+
+use foiley_plane::cad::step_parse::StepFile;
+use foiley_plane::cad::tessellate::{tessellate, CadMesh};
+use foiley_plane::cad::trim::{Model, StepOptions};
 use foiley_core::{Progress, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;

@@ -832,7 +832,6 @@ impl XFoil {
                     self.dis[is][ibl] = c2.r * c2.u * c2.u * c2.u * c2.di * c2.hs * 0.5;
                     self.ctq[is][ibl] = c2.cq;
                     self.delt[is][ibl] = c2.de;
-                    self.uslp[is][ibl] = 1.60 / (1.0 + c2.us);
                 }
 
                 let (xi_ule1, xi_ule2) = if is == 1 { (self.sst_go, -self.sst_gp) } else { (-self.sst_go, self.sst_gp) };
@@ -884,7 +883,6 @@ impl XFoil {
                     let xtr = seval(str_, &self.x, &self.xp, &self.s, n);
                     let ytr = seval(str_, &self.y, &self.yp, &self.s, n);
                     self.xoctr[is] = ((xtr - self.xle) * chx + (ytr - self.yle) * chy) / chsq;
-                    self.yoctr[is] = ((ytr - self.yle) * chx - (xtr - self.xle) * chy) / chsq;
                 }
                 self.bl.tran = false;
 
@@ -1010,178 +1008,6 @@ impl XFoil {
         let n = self.n;
         let vacc = [self.vaccel, self.vaccel * 2.0 / (self.s[n] - self.s[1]), self.vaccel * 2.0 / (self.s[n] - self.s[1])];
         crate::blsolv::blsolv_blocked(&mut self.vm, self.ldm, &mut self.va, &self.vb, &self.vz, &mut self.vdel, nsys, ivte1, ivz, vacc);
-    }
-
-    /// Reference (unblocked) BLSOLV, a direct transcription of the Fortran.
-    pub fn blsolv_ref(&mut self) {
-        let nsys = self.nsys;
-        let ivte1 = self.isys[1][self.iblte[1]];
-        let n = self.n;
-        let vacc1 = self.vaccel;
-        let vacc2 = self.vaccel * 2.0 / (self.s[n] - self.s[1]);
-        let vacc3 = self.vaccel * 2.0 / (self.s[n] - self.s[1]);
-        let ldm = self.ldm;
-        let vm = &mut self.vm;
-        let va = &mut self.va;
-        let vb = &self.vb;
-        let vdel = &mut self.vdel;
-        let idx = |k: usize, l: usize, iv: usize| (iv * 3 + k) * ldm + l;
-        let ivz = self.isys[2][self.iblte[2] + 1];
-
-        for iv in 1..=nsys {
-            let ivp = iv + 1;
-            // normalize first row
-            let pivot = 1.0 / va[iv][0][0];
-            va[iv][0][1] *= pivot;
-            for l in iv..=nsys {
-                vm[idx(0, l, iv)] *= pivot;
-            }
-            vdel[iv][0][0] *= pivot;
-            vdel[iv][0][1] *= pivot;
-            // eliminate lower first column in VA block
-            for k in 1..3 {
-                let vtmp = va[iv][k][0];
-                va[iv][k][1] -= vtmp * va[iv][0][1];
-                let (r0, rk) = (idx(0, 0, iv), idx(k, 0, iv));
-                for l in iv..=nsys {
-                    vm[rk + l] -= vtmp * vm[r0 + l];
-                }
-                vdel[iv][k][0] -= vtmp * vdel[iv][0][0];
-                vdel[iv][k][1] -= vtmp * vdel[iv][0][1];
-            }
-            // normalize second row
-            let pivot = 1.0 / va[iv][1][1];
-            for l in iv..=nsys {
-                vm[idx(1, l, iv)] *= pivot;
-            }
-            vdel[iv][1][0] *= pivot;
-            vdel[iv][1][1] *= pivot;
-            // eliminate lower second column
-            let vtmp = va[iv][2][1];
-            {
-                let (r1, r2) = (idx(1, 0, iv), idx(2, 0, iv));
-                for l in iv..=nsys {
-                    vm[r2 + l] -= vtmp * vm[r1 + l];
-                }
-            }
-            vdel[iv][2][0] -= vtmp * vdel[iv][1][0];
-            vdel[iv][2][1] -= vtmp * vdel[iv][1][1];
-            // normalize third row
-            let pivot = 1.0 / vm[idx(2, iv, iv)];
-            for l in ivp..=nsys {
-                vm[idx(2, l, iv)] *= pivot;
-            }
-            vdel[iv][2][0] *= pivot;
-            vdel[iv][2][1] *= pivot;
-            // eliminate upper third column
-            let vtmp1 = vm[idx(0, iv, iv)];
-            let vtmp2 = vm[idx(1, iv, iv)];
-            {
-                let (r0, r1, r2) = (idx(0, 0, iv), idx(1, 0, iv), idx(2, 0, iv));
-                for l in ivp..=nsys {
-                    let v3 = vm[r2 + l];
-                    vm[r0 + l] -= vtmp1 * v3;
-                    vm[r1 + l] -= vtmp2 * v3;
-                }
-            }
-            vdel[iv][0][0] -= vtmp1 * vdel[iv][2][0];
-            vdel[iv][1][0] -= vtmp2 * vdel[iv][2][0];
-            vdel[iv][0][1] -= vtmp1 * vdel[iv][2][1];
-            vdel[iv][1][1] -= vtmp2 * vdel[iv][2][1];
-            // eliminate upper second column
-            let vtmp = va[iv][0][1];
-            {
-                let (r0, r1) = (idx(0, 0, iv), idx(1, 0, iv));
-                for l in ivp..=nsys {
-                    vm[r0 + l] -= vtmp * vm[r1 + l];
-                }
-            }
-            vdel[iv][0][0] -= vtmp * vdel[iv][1][0];
-            vdel[iv][0][1] -= vtmp * vdel[iv][1][1];
-
-            if iv == nsys {
-                continue;
-            }
-
-            // eliminate VB(IV+1) block
-            {
-                let (head, tail) = vm.split_at_mut(idx(0, 0, ivp));
-                let p0 = &head[idx(0, 0, iv)..idx(0, 0, iv) + ldm];
-                let p1 = &head[idx(1, 0, iv)..idx(1, 0, iv) + ldm];
-                let p2 = &head[idx(2, 0, iv)..idx(2, 0, iv) + ldm];
-                for k in 0..3 {
-                    let vtmp1 = vb[ivp][k][0];
-                    let vtmp2 = vb[ivp][k][1];
-                    let vtmp3 = tail[k * ldm + iv];
-                    let row = &mut tail[k * ldm..(k + 1) * ldm];
-                    for l in ivp..=nsys {
-                        row[l] -= vtmp1 * p0[l] + vtmp2 * p1[l] + vtmp3 * p2[l];
-                    }
-                    let d0 = vdel[iv];
-                    vdel[ivp][k][0] -= vtmp1 * d0[0][0] + vtmp2 * d0[1][0] + vtmp3 * d0[2][0];
-                    vdel[ivp][k][1] -= vtmp1 * d0[0][1] + vtmp2 * d0[1][1] + vtmp3 * d0[2][1];
-                }
-            }
-
-            if iv == ivte1 {
-                // eliminate VZ block
-                let (head, tail) = vm.split_at_mut(idx(0, 0, ivz));
-                let p0 = &head[idx(0, 0, iv)..idx(0, 0, iv) + ldm];
-                let p1 = &head[idx(1, 0, iv)..idx(1, 0, iv) + ldm];
-                for k in 0..3 {
-                    let vtmp1 = self.vz[k][0];
-                    let vtmp2 = self.vz[k][1];
-                    let row = &mut tail[k * ldm..(k + 1) * ldm];
-                    for l in ivp..=nsys {
-                        row[l] -= vtmp1 * p0[l] + vtmp2 * p1[l];
-                    }
-                    let d0 = vdel[iv];
-                    vdel[ivz][k][0] -= vtmp1 * d0[0][0] + vtmp2 * d0[1][0];
-                    vdel[ivz][k][1] -= vtmp1 * d0[0][1] + vtmp2 * d0[1][1];
-                }
-            }
-
-            if ivp == nsys {
-                continue;
-            }
-
-            // eliminate lower VM column
-            let (head, tail) = vm.split_at_mut(idx(0, 0, iv + 2));
-            let p2 = &head[idx(2, 0, iv)..idx(2, 0, iv) + ldm];
-            let d2 = vdel[iv][2];
-            let blk = 3 * ldm;
-            for (kk, rows) in tail[..(nsys - iv - 1) * blk].chunks_exact_mut(blk).enumerate() {
-                let kv = iv + 2 + kk;
-                let vacc = [vacc1, vacc2, vacc3];
-                for k in 0..3 {
-                    let row = &mut rows[k * ldm..(k + 1) * ldm];
-                    let vtmp = row[iv];
-                    if vtmp.abs() > vacc[k] {
-                        for l in ivp..=nsys {
-                            row[l] -= vtmp * p2[l];
-                        }
-                        vdel[kv][k][0] -= vtmp * d2[0];
-                        vdel[kv][k][1] -= vtmp * d2[1];
-                    }
-                }
-            }
-        }
-
-        // back substitution
-        for iv in (2..=nsys).rev() {
-            let vtmp = vdel[iv][2][0];
-            for kv in (1..iv).rev() {
-                vdel[kv][0][0] -= vm[idx(0, iv, kv)] * vtmp;
-                vdel[kv][1][0] -= vm[idx(1, iv, kv)] * vtmp;
-                vdel[kv][2][0] -= vm[idx(2, iv, kv)] * vtmp;
-            }
-            let vtmp = vdel[iv][2][1];
-            for kv in (1..iv).rev() {
-                vdel[kv][0][1] -= vm[idx(0, iv, kv)] * vtmp;
-                vdel[kv][1][1] -= vm[idx(1, iv, kv)] * vtmp;
-                vdel[kv][2][1] -= vm[idx(2, iv, kv)] * vtmp;
-            }
-        }
     }
 
     /// Apply Newton deltas with under-relaxation (UPDATE).

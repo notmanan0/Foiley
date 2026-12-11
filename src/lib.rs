@@ -15,7 +15,6 @@ pub mod bl;
 pub mod blsolv;
 pub mod blsys;
 pub mod cli;
-pub mod extra;
 pub mod fmt;
 pub mod gdes;
 pub mod gdes_geom;

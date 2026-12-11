@@ -1218,17 +1218,6 @@ impl XFoil {
         }
     }
 
-    /// Viscous Ue from QVIS (UECALC).
-    pub fn uecalc(&mut self) {
-        for is in 1..=2 {
-            self.uedg[is][1] = 0.0;
-            for ibl in 2..=self.nbl[is] {
-                let i = self.ipan[is][ibl];
-                self.uedg[is][ibl] = self.vti[is][ibl] * self.qvis[i];
-            }
-        }
-    }
-
     /// QVIS from UEDG (QVFUE).
     pub fn qvfue(&mut self) {
         for is in 1..=2 {
@@ -1331,34 +1320,6 @@ impl XFoil {
         for is in 1..=2 {
             for ibl in 2..=self.nbl[is] {
                 self.mass[is][ibl] = self.dstr[is][ibl] * self.uedg[is][ibl];
-            }
-        }
-    }
-
-    /// Ue from inviscid Ue plus source influence (UESET).
-    pub fn ueset(&mut self) {
-        for is in 1..=2 {
-            for ibl in 2..=self.nbl[is] {
-                let i = self.ipan[is][ibl];
-                let drow = self.dij.row(i);
-                let mut dui = 0.0;
-                for js in 1..=2 {
-                    for jbl in 2..=self.nbl[js] {
-                        let j = self.ipan[js][jbl];
-                        let ue_m = -self.vti[is][ibl] * self.vti[js][jbl] * drow[j];
-                        dui += ue_m * self.mass[js][jbl];
-                    }
-                }
-                self.uedg[is][ibl] = self.uinv[is][ibl] + dui;
-            }
-        }
-    }
-
-    /// DSTR from MASS/UEDG (DSSET).
-    pub fn dsset(&mut self) {
-        for is in 1..=2 {
-            for ibl in 2..=self.nbl[is] {
-                self.dstr[is][ibl] = self.mass[is][ibl] / self.uedg[is][ibl];
             }
         }
     }

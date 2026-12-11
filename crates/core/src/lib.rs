@@ -9,7 +9,6 @@
 //! * interpolation helpers and a standard atmosphere.
 
 pub mod atmosphere;
-pub mod fmm;
 pub mod hash;
 pub mod interp;
 pub mod linalg;

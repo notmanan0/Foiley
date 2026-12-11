@@ -278,7 +278,12 @@ impl Session {
                 "Z" | "U" => {}
                 _ => {
                     if !crate::opextra::top_level(self, &com, &arg) {
-                        crate::extra::top_level(self, &com, &arg);
+                        match com.as_str() {
+                            "GDES" => crate::gdes::gdes(self),
+                            "QDES" => crate::qdes::qdes(self),
+                            "MDES" => crate::mdes::mdes(self),
+                            _ => crate::outln!(" {:<4} command not recognized.  Type a \"?\" for list", com),
+                        }
                     }
                 }
             }
@@ -726,12 +731,12 @@ impl Session {
                 "PACC" | "P" => crate::opextra::pacc(self, &i),
                 "VPAR" => self.vpar(),
                 "VELS" => {
-                    crate::extra::oper_cmd(self, &com, &arg);
+                    crate::opextra::oper_cmd(self, &com, &arg);
                     self.comold = com.clone();
                     self.argold = arg.clone();
                 }
                 _ => {
-                    if !crate::extra::oper_cmd(self, &com, &arg) {
+                    if !crate::opextra::oper_cmd(self, &com, &arg) {
                         crate::outln!(" {:<4} command not recognized.  Type a \"?\" for list", com);
                     }
                 }

@@ -160,9 +160,7 @@ pub struct XFoil {
     pub sst_go: f64,
     pub sst_gp: f64,
     pub gamte: f64,
-    pub gamte_a: f64,
     pub sigte: f64,
-    pub sigte_a: f64,
     pub dste: f64,
     pub ante: f64,
     pub aste: f64,
@@ -266,7 +264,6 @@ pub struct XFoil {
     pub xbp: Vec<f64>,
     pub ybp: Vec<f64>,
     pub sb: Vec<f64>,
-    pub snew: Vec<f64>,
     pub xbf: f64,
     pub ybf: f64,
     pub xof: f64,
@@ -300,7 +297,6 @@ pub struct XFoil {
     pub ctau: [Vec<f64>; 3],
     pub delt: [Vec<f64>; 3],
     pub tstr: [Vec<f64>; 3],
-    pub uslp: [Vec<f64>; 3],
     pub tau: [Vec<f64>; 3],
     pub dis: [Vec<f64>; 3],
     pub ctq: [Vec<f64>; 3],
@@ -316,7 +312,6 @@ pub struct XFoil {
     pub tindex: [f64; 3],
     pub xstrip: [f64; 3],
     pub xoctr: [f64; 3],
-    pub yoctr: [f64; 3],
     pub xssitr: [f64; 3],
     pub iblte: [usize; 3],
     pub nbl: [usize; 3],
@@ -420,9 +415,7 @@ impl XFoil {
             sst_go: 0.0,
             sst_gp: 0.0,
             gamte: 0.0,
-            gamte_a: 0.0,
             sigte: 0.0,
-            sigte_a: 0.0,
             dste: 0.0,
             ante: 0.0,
             aste: 0.0,
@@ -512,7 +505,6 @@ impl XFoil {
             xbp: v(IBX),
             ybp: v(IBX),
             sb: v(IBX),
-            snew: v(5 * IBX),
             xbf: 0.0,
             ybf: 0.0,
             xof: 0.0,
@@ -544,7 +536,6 @@ impl XFoil {
             ctau: v3(IVX),
             delt: v3(IVX),
             tstr: v3(IVX),
-            uslp: v3(IVX),
             tau: v3(IVX),
             dis: v3(IVX),
             ctq: v3(IVX),
@@ -558,7 +549,6 @@ impl XFoil {
             tindex: [0.0; 3],
             xstrip: [0.0, 1.0, 1.0],
             xoctr: [0.0, 1.0, 1.0],
-            yoctr: [0.0; 3],
             xssitr: [0.0; 3],
             iblte: [0; 3],
             nbl: [0; 3],
@@ -597,11 +587,6 @@ impl XFoil {
         xf.mrcl(1.0, &mut r);
         xf.comset();
         xf
-    }
-
-    #[inline(always)]
-    pub fn vm_idx(&self, k: usize, l: usize, iv: usize) -> usize {
-        (iv * 3 + k) * self.ldm + l
     }
 
     /// Mach and Reynolds numbers from unit-CL values (MRCL). Returns M_CLS, sets R_CLS.
@@ -688,8 +673,6 @@ impl XFoil {
         let (scs, sds) = if self.sharp { (1.0, 0.0) } else { (self.ante / self.dste, self.aste / self.dste) };
         self.sigte = 0.5 * (self.gam[1] - self.gam[n]) * scs;
         self.gamte = -0.5 * (self.gam[1] - self.gam[n]) * sds;
-        self.sigte_a = 0.5 * (self.gam_a[1] - self.gam_a[n]) * scs;
-        self.gamte_a = -0.5 * (self.gam_a[1] - self.gam_a[n]) * sds;
     }
 
     /// Integrate surface pressures for CL, CM, CDP (CLCALC) using current gam.

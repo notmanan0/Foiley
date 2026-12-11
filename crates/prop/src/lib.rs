@@ -1,7 +1,6 @@
 //! `foiley-prop`: Complete Mark Drela QMIL + QPROP + XROTOR propulsion & rotor suite,
 //! plus 3D propwash/slipstream field generation for coupled blown-wing VLM/AVL analysis.
 
-use foiley_core::Vec3;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -420,74 +419,6 @@ fn gamma_int(n: usize) -> f64 {
     (1..=n).fold(1.0, |a, k| a * k as f64)
 }
 
-/// 3D Propwash / slipstream velocity field downstream of a propeller disk,
-/// ready for direct coupling into 3D VLM / AVL panel boundary conditions.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PropwashField {
-    pub hub: Vec3,
-    /// Unit thrust axis pointing aft (downstream along slipstream)
-    pub axis: Vec3,
-    pub radius: f64,
-    pub v_inf: f64,
-    /// Rotation sense: `+1.0` clockwise looking aft (standard tractor), `-1.0` CCW
-    pub spin_sign: f64,
-    /// Radial `(r, va_disk, vt_disk)` from `QpropResult`
-    pub profile: Vec<(f64, f64, f64)>,
-}
-
-impl PropwashField {
-    pub fn from_qprop(hub: Vec3, axis: Vec3, spin_sign: f64, rotor: &RotorGeometry, res: &QpropResult) -> Self {
-        let profile = res.stations.iter().map(|s| (s.r, s.va, s.vt)).collect();
-        Self { hub, axis: axis.normalized(), radius: rotor.radius, v_inf: res.velocity.max(0.1), spin_sign, profile }
-    }
-
-    /// Induced propwash velocity vector `(va * axis + vt * e_theta)` at 3D point `p`,
-    /// including axial slipstream acceleration & streamtube contraction `R_w(x)`.
-    pub fn velocity_at(&self, p: Vec3) -> Vec3 {
-        let d = p - self.hub;
-        let x = d.dot(self.axis);
-        if x < -0.5 * self.radius {
-            return Vec3::ZERO;
-        }
-        let radial = d - self.axis * x;
-        let r_pt = radial.norm();
-        // Axial acceleration factor: 1.0 at disk (x=0) -> 2.0 far downstream (x -> +inf)
-        let accel = 1.0 + x / (x * x + self.radius * self.radius).sqrt();
-        // Mean streamtube contraction
-        let va_mean = self.profile.iter().map(|p| p.1).sum::<f64>() / self.profile.len().max(1) as f64;
-        let r_wake = self.radius * ((self.v_inf + va_mean) / (self.v_inf + accel * va_mean).max(0.1)).sqrt();
-        if r_pt > r_wake || r_wake < 1e-6 {
-            return Vec3::ZERO;
-        }
-        let r_disk = r_pt * (self.radius / r_wake);
-        // Linearly interpolate `(va_disk, vt_disk)` at `r_disk`
-        let (va_d, vt_d) = interp_profile(&self.profile, r_disk);
-        let e_theta = if r_pt > 1e-9 {
-            self.axis.cross(radial / r_pt) * self.spin_sign
-        } else {
-            Vec3::ZERO
-        };
-        let swirl = if x >= 0.0 { 2.0 * vt_d } else { 0.0 };
-        self.axis * (accel * va_d) + e_theta * swirl
-    }
-}
-
-fn interp_profile(prof: &[(f64, f64, f64)], r: f64) -> (f64, f64) {
-    if prof.is_empty() {
-        return (0.0, 0.0);
-    }
-    if r <= prof[0].0 {
-        return (prof[0].1, prof[0].2);
-    }
-    for w in prof.windows(2) {
-        if r <= w[1].0 {
-            let t = ((r - w[0].0) / (w[1].0 - w[0].0).max(1e-12)).clamp(0.0, 1.0);
-            return (w[0].1 + t * (w[1].1 - w[0].1), w[0].2 + t * (w[1].2 - w[0].2));
-        }
-    }
-    (0.0, 0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,13 +456,5 @@ mod tests {
         // XROTOR tonal acoustics
         let spl = xrotor_tonal_spl_db(&rotor, &res, 10.0, 90.0, 340.3);
         assert!(spl.is_finite() && spl >= 0.0, "spl={spl}");
-
-        // 3D Propwash field accelerates downstream and vanishes outside slipstream
-        let wash = PropwashField::from_qprop(Vec3::ZERO, Vec3::X, 1.0, &rotor, &res);
-        let v_disk = wash.velocity_at(Vec3::new(0.0, 0.06, 0.0));
-        let v_down = wash.velocity_at(Vec3::new(0.5, 0.05, 0.0));
-        let v_out = wash.velocity_at(Vec3::new(0.5, 0.5, 0.0));
-        assert!(v_down.x > v_disk.x && v_disk.x > 0.0, "disk={v_disk:?} down={v_down:?}");
-        assert_eq!(v_out, Vec3::ZERO);
     }
 }
