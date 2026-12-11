@@ -138,7 +138,12 @@ fn g06_no_nonfinite_points() {
 #[test]
 fn f009_cli_and_gui_share_supports_table() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let gui = std::fs::read_to_string(root.join("crates/gui/src/plane_ui.rs")).unwrap();
+    // Foiley Studio's plane modules (the foiley-studio companion)
+    let dir = root.join("companions/studio/src/plane");
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+    files.sort();
+    assert!(files.len() >= 2, "{}", dir.display());
+    let gui: String = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
     let cli = std::fs::read_to_string(root.join("crates/cli/src/main.rs")).unwrap();
     assert!(gui.contains(".supports("), "GUI does not consult Method::supports");
     assert!(gui.contains("clear_unsupported()"), "GUI does not clear unsupported settings");
