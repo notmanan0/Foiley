@@ -264,24 +264,32 @@ fn free_wake_close_to_rigid_and_rolls_down() {
 
 #[test]
 fn long_free_wake_cancels() {
+    use std::time::{Duration, Instant};
+
     let p = rect("thin", 8.0, 4, 16);
     let mut d = inviscid(Method::Vlm2, 6.0);
     d.free_wake = 1_000_000;
     d.wake_tol = 0.0; // never converged: run until cancelled
-    let db = db(); // built lazily (2D polars): keep it out of the timing
+    let db = db();
+    // Other validation tests can occupy the shared Rayon pool for several seconds.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let prog = Progress::new();
-    let t = std::time::Instant::now();
-    let r = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            prog.cancel();
-        });
-        run_polar(&p, db, &d, &prog, &|_| {})
+    let (result, latency) = std::thread::scope(|scope| {
+        let solver = scope.spawn(|| pool.install(|| run_polar(&p, db, &d, &prog, &|_| {})));
+        while !prog.stage_text().starts_with("Free wake iteration ") {
+            if solver.is_finished() || prog.elapsed() > Duration::from_secs(30) {
+                prog.cancel();
+                panic!("Solver did not reach a free wake iteration. Last stage was {}", prog.stage_text());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let start = Instant::now();
+        prog.cancel();
+        (solver.join().unwrap(), start.elapsed())
     });
-    assert!(matches!(r, Err(foiley_aero3d::PlaneError::Cancelled)), "{r:?}");
-    // cancellation lands between iterations (a full rebuild and LU each)
-    let limit = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
-    assert!(t.elapsed().as_secs_f64() < 0.3 + limit, "took {:?}", t.elapsed());
+    assert!(matches!(result, Err(foiley_aero3d::PlaneError::Cancelled)), "{result:?}");
+    let limit = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 1 });
+    assert!(latency < limit, "Cancellation took {latency:?}");
     assert!(prog.fraction() < 0.9, "cancelled point counted as done: {}", prog.fraction());
 }
 
