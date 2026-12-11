@@ -17,8 +17,8 @@ fn tables() -> &'static [[[f64; 201]; 8]; 2] {
     static T: std::sync::OnceLock<Box<[[[f64; 201]; 8]; 2]>> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let mut t = Box::new([[[0.0; 201]; 8]; 2]);
-        for (k, v) in RAW.chunks_exact(2).enumerate() {
-            t[k / N][(k % N) / 201][k % 201] = u16::from_le_bytes([v[0], v[1]]) as f64 / 100_000.0;
+        for (k, &bytes) in RAW.as_chunks::<2>().0.iter().enumerate() {
+            t[k / N][(k % N) / 201][k % 201] = u16::from_le_bytes(bytes) as f64 / 100_000.0;
         }
         t
     })
