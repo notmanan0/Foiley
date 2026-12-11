@@ -2,9 +2,9 @@
 //! without recipes still load, and planes naming any NACA family get their
 //! foils generated on import.
 use foiley_app::Project;
-use foiley_foil::gen::cst::Cst;
-use foiley_foil::{Foil, Recipe};
-use foiley_plane::Plane;
+use foiley_foil2d::gen::cst::Cst;
+use foiley_foil2d::{Foil, Recipe};
+use foiley_aero3d::Plane;
 
 fn temp(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("foiley_families_{}_{name}", std::process::id()));
@@ -51,7 +51,7 @@ fn imported_planes_generate_every_naca_family_by_name() {
     let d = temp("import");
     let plane = Plane::default_plane("NACA 63-206", "NACA 0012-64");
     let xml = d.join("glider.xml");
-    std::fs::write(&xml, foiley_plane::xml::write_plane(&plane)).unwrap();
+    std::fs::write(&xml, foiley_aero3d::xml::write_plane(&plane)).unwrap();
     let mut p = Project::new("import");
     let msg = p.import(&xml).unwrap();
     for name in ["NACA 63-206", "NACA 0012-64"] {

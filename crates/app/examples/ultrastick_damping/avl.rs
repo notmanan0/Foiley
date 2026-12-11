@@ -1,6 +1,6 @@
 //! Independent VLM1 treatments for the straight, uncambered Ultra Stick test geometry.
 use foiley_core::{Spacing, Vec3};
-use foiley_plane::{
+use foiley_aero3d::{
     geom::Plane,
     mesh::Mesh,
     vlm::{leishman_horseshoe, segment, semi_infinite, Lattice, VlmSystem},

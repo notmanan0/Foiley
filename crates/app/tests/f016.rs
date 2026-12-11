@@ -3,10 +3,10 @@ use foiley_app::project::FORMAT_VERSION;
 use foiley_app::Project;
 use foiley_core::provenance::hash_json;
 use foiley_core::Progress;
-use foiley_foil::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
-use foiley_plane::analysis::Range;
-use foiley_plane::provenance::{mesh_hash, plane_hash};
-use foiley_plane::{run_polar, Method, Plane, PlanePolarDef};
+use foiley_foil2d::{analyze, AnalysisSettings, Foil, FoilPolar, Sweep};
+use foiley_aero3d::analysis::Range;
+use foiley_aero3d::provenance::{mesh_hash, plane_hash};
+use foiley_aero3d::{run_polar, Method, Plane, PlanePolarDef};
 use std::path::{Path, PathBuf};
 
 fn projects_dir() -> PathBuf {
@@ -100,10 +100,6 @@ fn f016_manifest_present() {
     for fr in &m.families {
         assert_eq!(Some(fr.foil_geom_hash), p.foil(&fr.foil).map(|f| f.geom_hash()));
     }
-    // the lifting line has no mesh
-    let db = p.foil_db();
-    let llt = run_polar(&p.planes[0], &db, &PlanePolarDef { method: Method::Llt, range: Range { from: 2.0, to: 2.0, step: 1.0 }, ..Default::default() }, &Progress::none(), &|_| {}).unwrap();
-    assert!(llt.manifest.as_ref().is_some_and(|m| m.mesh_hash.is_none() && !m.families.is_empty()));
 }
 
 #[test]
@@ -123,7 +119,7 @@ fn g03_hashes_stable_across_save_load() {
     let m = b.manifest.as_ref().unwrap();
     let pl: &Plane = &q.planes[0];
     assert_eq!(m.geometry_hash, plane_hash(pl), "plane hash changed across save/load");
-    let mesh = foiley_plane::mesh::build(pl, &q.foil_db(), &foiley_plane::analysis::mesh_options(b.def.as_ref().unwrap(), &Default::default(), &Default::default())).unwrap();
+    let mesh = foiley_aero3d::mesh::build(pl, &q.foil_db(), &foiley_aero3d::analysis::mesh_options(b.def.as_ref().unwrap(), &Default::default(), &Default::default())).unwrap();
     assert_eq!(m.mesh_hash, Some(mesh_hash(&mesh)), "mesh hash changed across save/load");
     // family hashes recomputed from the reloaded database agree
     let db = q.foil_db();

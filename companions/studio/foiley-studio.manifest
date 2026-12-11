@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Embedded in foiley-studio.exe by build.rs (MSVC).  foiley-studio.exe is a console
+     program, so shells wait for it and print its output.  "detached" asks
+     Windows 11 24H2+ not to create a console window when it is started from
+     Explorer, as when foiley.exe opens it (src/main.rs).
+     https://learn.microsoft.com/windows/console/console-allocation-policy -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
+    </windowsSettings>
+  </application>
+</assembly>

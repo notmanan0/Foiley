@@ -7,8 +7,8 @@ license.workspace = true
 
 [dependencies]
 foiley-core.workspace = true
-foiley-foil.workspace = true
-foiley-plane.workspace = true
+foiley-foil2d.workspace = true
+foiley-aero3d.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

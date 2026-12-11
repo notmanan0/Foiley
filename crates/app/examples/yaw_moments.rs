@@ -1,7 +1,7 @@
 //! Reintegrate the VLM1 yaw moment with identical circulation and three local velocities.
 use foiley_app::Project;
 use foiley_core::{Progress, Vec3};
-use foiley_plane::{mesh, stability, vlm::VlmSystem};
+use foiley_aero3d::{mesh, stability, vlm::VlmSystem};
 use std::path::Path;
 
 fn main() {

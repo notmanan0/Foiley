@@ -12,3 +12,6 @@
 # Keep removed local study files out of the repository.
 /spitfire/
 __pycache__/
+/companions/*/target
+/companions/*/Cargo.lock.bak
+/crates/*/work

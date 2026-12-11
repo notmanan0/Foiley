@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use foiley_plane::analysis::G;
-use foiley_plane::PlanePolar;
+use foiley_aero3d::analysis::G;
+use foiley_aero3d::PlanePolar;
 
 fn analyze(project: &str, elevator: &str, args: &[&str]) -> Output {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))

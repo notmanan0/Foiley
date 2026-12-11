@@ -7,4 +7,4 @@ set -eu
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE"
 # RUSTFLAGS replaces .cargo/config.toml's target-cpu=native
-RUSTFLAGS="-C target-cpu=x86-64-v2" cargo test --release -p foiley --test f015 --no-run --target-dir target/x86-64-v2
+RUSTFLAGS="-C target-cpu=x86-64-v2" cargo test --release -p foiley-foil2d --test f015 --no-run --target-dir target/x86-64-v2

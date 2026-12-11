@@ -6,7 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-# No system packages are installed: the GUI crate links no X11, Wayland, GL
+# No system packages are installed: the Studio companion links no X11, Wayland, GL
 # or GTK library at build time (it loads them at run time and its file
 # dialogs use the XDG portal), and apt-get on the runners can hang.
 env:
@@ -39,6 +39,12 @@ jobs:
       - name: Test
         run: cargo test --release --workspace
 
+      - name: Studio companion
+        run: cargo test --release --manifest-path companions/studio/Cargo.toml
+
+      - name: Import companion
+        run: cargo test --release --manifest-path companions/import/Cargo.toml
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -61,8 +67,10 @@ jobs:
         with:
           key: clippy
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy, headless foiley (no GUI)
-        run: cargo clippy -p foiley-cli --no-default-features --all-targets -- -D warnings
+      - name: Clippy, Studio companion
+        run: cargo clippy --manifest-path companions/studio/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy, import companion
+        run: cargo clippy --manifest-path companions/import/Cargo.toml --all-targets -- -D warnings
 
   windows:
     # foiley.exe's console handling and embedded manifest (crates/cli/src/launch.rs, build.rs)
@@ -77,7 +85,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
-      - run: cargo clippy -p foiley-cli -p foiley-gui --all-targets -- -D warnings
-      - run: cargo test -p foiley-cli -p foiley-gui
+      - run: cargo clippy -p foiley-cli --all-targets -- -D warnings
+      - run: cargo test -p foiley-cli
+      - run: cargo clippy --manifest-path companions/studio/Cargo.toml --features snap --all-targets -- -D warnings
+      - run: cargo test --manifest-path companions/studio/Cargo.toml --features snap
         env:
           FOILEY_SNAP_SOFTWARE: "1"
