@@ -475,7 +475,6 @@ dependencies = [
 name = "foiley-prop"
 version = "2.0.0"
 dependencies = [
- "foiley-core",
  "serde",
 ]
 
