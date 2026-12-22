@@ -1007,6 +1007,8 @@ mod view3d_analysis_regressions {
         let last = app.pui.base_mesh_hash.as_ref().unwrap().job.unwrap();
         assert_ne!(last, again);
         app.jobs.wait(last, |_| {});
+        // the forgotten job is still tracked until it ends, and may be scheduled last
+        app.jobs.wait(job, |_| {});
         app.process_jobs();
         assert!(app.pending.is_empty(), "a vanished job left its pending entry behind");
         assert_eq!(app.ensure_base_mesh_hash(options, &none), Ok(expected));
