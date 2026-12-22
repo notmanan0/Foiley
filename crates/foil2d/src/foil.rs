@@ -176,6 +176,8 @@ impl Foil {
     pub fn from_dat(text: &str, fallback_name: &str) -> Result<Foil, FoilError> {
         let mut name = String::new();
         let mut pts: Vec<(f64, f64)> = Vec::new();
+        // numbers on the first two numeric lines
+        let mut widths = [0usize; 2];
         for line in text.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') {
@@ -183,6 +185,13 @@ impl Foil {
             }
             let nums: Vec<f64> = l.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()).map_while(|t| t.parse::<f64>().ok()).collect();
             if nums.len() >= 2 {
+                // MSES separates the elements of a section by "999. 999."
+                if nums[0] == 999.0 && nums[1] == 999.0 {
+                    break;
+                }
+                if let Some(w) = widths.get_mut(pts.len()) {
+                    *w = nums.len();
+                }
                 pts.push((nums[0], nums[1]));
             } else if pts.is_empty() && name.is_empty() {
                 // to_dat quotes a title that would read as numbers, or one
@@ -195,6 +204,11 @@ impl Foil {
         }
         if name.is_empty() {
             name = fallback_name.to_string();
+        }
+        // MSES / ISES format: the first numeric line is the grid domain
+        // (inlet, outlet, bottom, top)
+        if widths[0] >= 4 && widths[1] < 4 {
+            pts.remove(0);
         }
         // Lednicer format: first numeric line holds the point counts (> 1).
         if let Some(&(a, b)) = pts.first() {
@@ -229,11 +243,45 @@ impl Foil {
         }
         let mut f = Foil::new(name.trim().to_string(), x, y)?;
         f.note = "loaded from file".into();
+        if let Some(mut u) = f.to_unit_chord() {
+            u.note = format!("loaded from file (scaled from chord {:.6})", f.x_range().1 - f.x_range().0);
+            return Ok(u);
+        }
         Ok(f)
     }
 
+    fn x_range(&self) -> (f64, f64) {
+        self.x.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)))
+    }
+
+    /// This foil scaled to unit chord with its leading edge at the origin
+    /// (not rotated), or `None` when it is already there.
+    ///
+    /// The solver and the geometry operations take the chord to be 1, so
+    /// coordinates in percent, millimetres or metres would otherwise give
+    /// coefficients multiplied by the chord.  A deflected flap shortens the x
+    /// range of a unit foil but not its contour; such a foil keeps its scale.
+    fn to_unit_chord(&self) -> Option<Foil> {
+        let (x0, x1) = self.x_range();
+        let ile = self.le_index();
+        let half_contour = 0.5 * (1..self.n()).map(|i| (self.x[i] - self.x[i - 1]).hypot(self.y[i] - self.y[i - 1])).sum::<f64>();
+        let scaled = x1 - x0 > 1.03 || half_contour < 0.97;
+        let moved = x0.abs() > 0.01 || self.y[ile].abs() > 0.01;
+        if !scaled && !moved {
+            return None;
+        }
+        let chord = if scaled { x1 - x0 } else { 1.0 };
+        let (xl, yl) = (x0, self.y[ile]);
+        let mut f = self.clone();
+        f.x.iter_mut().for_each(|x| *x = (*x - xl) / chord);
+        f.y.iter_mut().for_each(|y| *y = (*y - yl) / chord);
+        Some(f)
+    }
+
     pub fn load(path: &std::path::Path) -> Result<Foil, FoilError> {
-        let text = std::fs::read_to_string(path).map_err(|e| FoilError::Io(format!("{}: {e}", path.display())))?;
+        // titles are often Latin-1
+        let bytes = std::fs::read(path).map_err(|e| FoilError::Io(format!("{}: {e}", path.display())))?;
+        let text = String::from_utf8_lossy(&bytes);
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         Foil::from_dat(&text, &stem)
     }
@@ -255,9 +303,11 @@ impl Foil {
     /// paneled with `npan` panels (XFoil PANGEN).
     pub fn engine(&self, pan: &Paneling) -> Result<XFoil, FoilError> {
         self.validate()?;
+        let unit = self.to_unit_chord();
+        let foil = unit.as_ref().unwrap_or(self);
         let mut xf = quiet_engine();
-        let n = self.n();
-        xf.set_buffer(&one_based(&self.x), &one_based(&self.y), n, &self.name);
+        let n = foil.n();
+        xf.set_buffer(&one_based(&foil.x), &one_based(&foil.y), n, &foil.name);
         xf.npan = pan.panels.clamp(20, IQX - 6);
         xf.cvpar = pan.le_bunching;
         xf.cterat = pan.te_bunching;
@@ -276,12 +326,14 @@ impl Foil {
             return self.engine(p);
         }
         self.validate()?;
-        let n = self.n();
+        let unit = self.to_unit_chord();
+        let foil = unit.as_ref().unwrap_or(self);
+        let n = foil.n();
         if n > IQX - 5 {
             return Err(FoilError::Geometry(format!("'{}' has {n} points: preserving them as panel nodes allows at most {}; use PANGEN paneling", self.name, IQX - 5)));
         }
         let mut xf = quiet_engine();
-        xf.set_buffer(&one_based(&self.x), &one_based(&self.y), n, &self.name);
+        xf.set_buffer(&one_based(&foil.x), &one_based(&foil.y), n, &foil.name);
         xf.abcopy(false);
         if xf.n < 10 {
             return Err(FoilError::Geometry(format!("'{}': fewer than 10 distinct panel nodes", self.name)));
@@ -319,13 +371,14 @@ impl Foil {
         let g = geopar(&x, &xp, &y, &yp, &s, n, false);
         let gap = ((self.x[0] - self.x[n - 1]).powi(2) + (self.y[0] - self.y[n - 1]).powi(2)).sqrt();
         let ch = if g.chord > 0.0 { g.chord } else { 1.0 };
+        let xle = seval(g.sle, &x, &xp, &s, n);
         FoilProps {
             points: n,
             chord: g.chord,
             thickness: g.thick / ch,
-            x_thickness: g.xthick,
+            x_thickness: (g.xthick - xle) / ch,
             camber: g.cambr / ch,
-            x_camber: g.xcambr,
+            x_camber: (g.xcambr - xle) / ch,
             le_radius: g.radle / ch,
             te_gap: gap / ch,
             te_angle: g.angte,
@@ -446,10 +499,12 @@ impl Foil {
     fn gdes(&self, op: impl FnOnce(&mut XFoil, &mut crate::gdes::GdesState), note: String) -> Result<Foil, FoilError> {
         self.validate()?;
         crate::set_quiet(true);
+        let unit = self.to_unit_chord();
+        let foil = unit.as_ref().unwrap_or(self);
         let mut xf = XFoil::new();
         xf.verbose = false;
-        let n = self.n();
-        xf.set_buffer(&one_based(&self.x), &one_based(&self.y), n, &self.name);
+        let n = foil.n();
+        xf.set_buffer(&one_based(&foil.x), &one_based(&foil.y), n, &foil.name);
         xf.abcopy(false);
         let mut st = crate::gdes::GdesState::default();
         crate::gdes::begin(&xf, &mut st);
@@ -635,6 +690,42 @@ mod tests {
             scaled.y[i] = scaled.y[i] * 2.5 - 0.5;
         }
         assert!((scaled.thickness_at(0.3) - f.thickness_at(0.3)).abs() < 1e-9);
+        let q = scaled.props();
+        assert!((q.x_thickness - p.x_thickness).abs() < 1e-6 && (q.x_camber - p.x_camber).abs() < 1e-6, "{q:?}");
+    }
+
+    #[test]
+    fn coordinates_in_other_units_are_solved_at_unit_chord() {
+        let f = Foil::naca("2412").unwrap();
+        let st = crate::AnalysisSettings { viscous: false, ..Default::default() };
+        let cl = |f: &Foil| crate::analysis::analyze_point(f, &st, 4.0, true, &foiley_core::Progress::none()).unwrap().unwrap().point;
+        let want = cl(&f);
+        for (scale, dx, dy) in [(100.0, 0.0, 0.0), (0.25, 0.0, 0.0), (2.0, 1.0, 0.5), (1.0, -0.5, 0.0)] {
+            let mut g = f.clone();
+            g.x.iter_mut().for_each(|x| *x = *x * scale + dx);
+            g.y.iter_mut().for_each(|y| *y = *y * scale + dy);
+            for g in [g.clone(), Foil::from_dat(&g.to_dat(), "x").unwrap()] {
+                let p = cl(&g);
+                assert!((p.cl - want.cl).abs() < 2e-3 && (p.cm - want.cm).abs() < 2e-3, "x{scale} {dx} {dy}: {p:?}");
+                // the hinge is a chord fraction
+                let (a, b) = (g.with_flap(0.75, 0.5, 10.0).unwrap(), f.with_flap(0.75, 0.5, 10.0).unwrap());
+                assert!((a.y[0] - b.y[0]).abs() < 1e-3, "{} {}", a.y[0], b.y[0]);
+            }
+        }
+        // unit foils are used as they are, deflected ones included
+        assert!(f.to_unit_chord().is_none());
+        for deg in [-60.0, -20.0, 20.0, 60.0] {
+            assert!(f.with_flap(0.6, 0.5, deg).unwrap().to_unit_chord().is_none(), "{deg}");
+        }
+    }
+
+    #[test]
+    fn reads_the_mses_format() {
+        let f = Foil::naca("2412").unwrap();
+        let body = f.to_dat().split_once('\n').unwrap().1.to_string();
+        let g = Foil::from_dat(&format!("NACA 2412\n -2.0 3.0 -2.5 3.5\n{body}  999.0 999.0\n 1.0 0.1\n 1.1 0.0\n"), "x").unwrap();
+        assert_eq!((g.name.as_str(), g.n()), ("NACA 2412", f.n()));
+        assert!((g.x[0] - f.x[0]).abs() < 1e-6);
     }
 
     #[test]

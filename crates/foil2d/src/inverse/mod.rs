@@ -152,14 +152,12 @@ pub fn modify(d: &SpeedDist, m: &Modification) -> (Vec<f64>, Option<(usize, usiz
             }
         }
         ModKind::Smooth => {
-            let src = q.clone();
             for _ in 0..3 {
                 let cur = q.clone();
                 for &i in &idx[1..idx.len() - 1] {
                     q[i] = 0.25 * cur[i - 1] + 0.5 * cur[i] + 0.25 * cur[i + 1];
                 }
             }
-            let _ = src;
         }
     }
     (q, Some((i1.min(i2) + 1, i1.max(i2) + 1)))

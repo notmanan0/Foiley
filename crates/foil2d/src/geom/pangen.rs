@@ -173,7 +173,6 @@ impl XFoil {
             let mut cv2 = seval(snew[2], &w5, &w6, sb, nb);
             let mut cvs1 = deval(snew[1], &w5, &w6, sb, nb);
             let mut cvs2 = deval(snew[2], &w5, &w6, sb, nb);
-            let _ = (cv1, cvs1);
             let mut cavm = (cv1 * cv1 + cv2 * cv2).sqrt();
             let (mut cavm_s1, mut cavm_s2) = if cavm == 0.0 { (0.0, 0.0) } else { (cvs1 * cv1 / cavm, cvs2 * cv2 / cavm) };
             for i in 2..nn {

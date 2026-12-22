@@ -216,7 +216,9 @@ impl FoilPolar {
     }
 
     /// Interpolate a point at a given CL, walking out from the zero-lift
-    /// region so the pre-stall branch is used.  Returns `(point, out_of_range)`.
+    /// region so the pre-stall branch is used.  A dip in CL on the way (a
+    /// laminar bubble at low Re) is walked across; a CL no branch reaches gives
+    /// the point of highest (lowest) CL.  Returns `(point, out_of_range)`.
     pub fn at_cl(&self, cl: f64) -> Option<(FoilPoint, bool)> {
         let p = &self.points;
         if p.is_empty() {
@@ -229,10 +231,11 @@ impl FoilPolar {
         let i0 = (0..p.len()).min_by(|&a, &b| p[a].cl.abs().total_cmp(&p[b].cl.abs())).unwrap();
         let up = cl >= p[i0].cl;
         let mut i = i0;
+        let mut extreme = i0;
         loop {
             let j = if up { i + 1 } else { i.wrapping_sub(1) };
             if j >= p.len() {
-                return Some((p[i], true));
+                return Some((p[extreme], true));
             }
             let (a, b) = (&p[i], &p[j]);
             let (lo, hi) = if a.cl < b.cl { (a.cl, b.cl) } else { (b.cl, a.cl) };
@@ -240,9 +243,8 @@ impl FoilPolar {
                 let t = if (b.cl - a.cl).abs() > 1e-12 { (cl - a.cl) / (b.cl - a.cl) } else { 0.0 };
                 return Some((lerp_point(a, b, t), false));
             }
-            // past stall (CL decreasing): stop at the max
-            if (up && b.cl < a.cl) || (!up && b.cl > a.cl) {
-                return Some((*a, true));
+            if (up && b.cl > p[extreme].cl) || (!up && b.cl < p[extreme].cl) {
+                extreme = j;
             }
             i = j;
         }
@@ -399,5 +401,23 @@ pub fn lerp_point(a: &FoilPoint, b: &FoilPoint, t: f64) -> FoilPoint {
         recovered: a.recovered || b.recovered,
         recovery: if a.recovery != Recovery::None { a.recovery } else { b.recovery },
         flap: l(a.flap, b.flap),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lift dip at low Re does not hide the CL range beyond it, and a CL no
+    /// branch reaches gives the point of highest lift.
+    #[test]
+    fn at_cl_walks_across_a_lift_dip() {
+        let pt = |alpha: f64, cl: f64| FoilPoint { alpha, cl, cd: 0.01 * alpha, ..Default::default() };
+        let p = FoilPolar { points: vec![pt(0.0, 0.0), pt(1.0, 0.2), pt(2.0, 0.15), pt(3.0, 0.5), pt(4.0, 0.9), pt(5.0, 0.7)], ..Default::default() };
+        let (q, out) = p.at_cl(0.7).unwrap();
+        assert!(!out && (q.alpha - 3.5).abs() < 1e-12, "{} {out}", q.alpha);
+        assert!((p.at_cl(0.1).unwrap().0.alpha - 0.5).abs() < 1e-12);
+        let (q, out) = p.at_cl(1.2).unwrap();
+        assert!(out && q.alpha == 4.0);
     }
 }
