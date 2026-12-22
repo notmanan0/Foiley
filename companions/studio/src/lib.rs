@@ -651,7 +651,7 @@ mod review_regressions {
         let target = PolarTarget::new(&plane);
         app.apply_output(old, "old chain", Pending::AutoPolarsThen(Box::new((plane, PlanePolarDef::default(), target))), JobOutput::Batch(vec![polar]));
         app.apply_output(old, "old point", Pending::FoilPoint, JobOutput::FoilPoint(Some(PointDetail::default())));
-        app.apply_output(old, "old CAD", Pending::CadImport { plane: "successor".into() }, JobOutput::CadImport(foiley_app::CadImportResult { body: 0, name: "stale".into(), triangles: vec![], notes: vec![] }));
+        app.apply_output(old, "old CAD", Pending::CadImport { plane: "successor".into() }, JobOutput::CadImport(foiley_app::CadImportResult { body: 0, name: "stale".into(), triangles: vec![], notes: vec![], warnings: vec![] }));
         assert!(app.project.foil_polars.is_empty());
         assert!(app.jobs.jobs().is_empty(), "an old automatic batch must not launch a 3D successor job");
         assert!(app.details.is_empty());

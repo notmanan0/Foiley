@@ -618,7 +618,8 @@ pub enum PlaneCmd {
         /// .stl, .step or .stp file
         #[arg(long)]
         file: PathBuf,
-        /// file units: auto, m, mm, cm, in, ft
+        /// unit of the file's coordinates: m, mm, cm, in, ft or metres per unit;
+        /// auto takes the unit a STEP file declares, and metres for STL
         #[arg(long, default_value = "auto")]
         units: String,
         /// target triangle count for STEP tessellation

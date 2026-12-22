@@ -47,7 +47,7 @@ fn f004b_gui_state_edits_second_body() {
     // reader) goes into the selected body only, keeping its mass
     let target = selected(&p, &mut sel).unwrap();
     let metres: Vec<[Vec3; 3]> = octahedron_mm().into_iter().map(|t| t.map(|v| v * 1e-3)).collect();
-    let import = |body: usize, triangles: Vec<[Vec3; 3]>| CadImportResult { body, name: "pod_cad".into(), triangles, notes: vec![] };
+    let import = |body: usize, triangles: Vec<[Vec3; 3]>| CadImportResult { body, name: "pod_cad".into(), triangles, notes: vec![], warnings: vec![] };
     import(target, metres).apply(&mut p).unwrap();
     assert_eq!(p.fuses[0], first);
     assert_eq!(p.fuses[1].name, "pod_cad");

@@ -215,7 +215,8 @@ the Jobs and Log panel is always visible at the bottom.
   * Wing, section and point-mass tables, with a live 3D view meshed in the
     background.
   * Fuselages: elliptic frames, NURBS frames of control points, or an
-    imported STL/STEP surface (with unit choice).
+    imported STL/STEP surface. STEP files carry their unit; STL files do
+    not and are read as metres unless you choose one.
   * A summary shows span, area, MAC, aspect ratio, wing loading, tail
     volumes, CoG and inertia.
   * Export to AVL (.avl + foil files, .mass), STL and xflr5 XML.
@@ -297,7 +298,7 @@ approximated and skipped, and why); `foiley project` prints the same report.
 | Mixed and full inverse design (QDES / MDES) | ✔ GUI and CLI (all other XFoil menus via `foiley xfoil`) |
 | Foil optimiser: MOPSO and genetic algorithm, Hicks–Henne bumps or CST weights, flap, multi-point operating-point table with spar floor, 3D wing-station handoff and rerun | ✔ |
 | Planes: multi-section wings, dihedral, twist, sweep, fins, flaps (control surfaces), point masses, inertia | ✔ |
-| Fuselages: elliptic frames, NURBS (xflr5/flow5 frames), STL and STEP surfaces | ✔ (STEP: planes, cylinders, cones, spheres, tori, revolutions, extrusions and B-spline/NURBS surfaces; other surface types, such as offset surfaces, are skipped with a note) |
+| Fuselages: elliptic frames, NURBS (xflr5/flow5 frames), STL and STEP surfaces | ✔ (STEP: planes, cylinders, cones, spheres, tori, revolutions, extrusions and B-spline/NURBS surfaces; other surface types, such as offset surfaces, are skipped with a note; assemblies are placed part by part, and parts that touch or overlap are not joined) |
 | VLM1, VLM2, Galerkin linear-doublet triangles (`PanelP1`), ground effect | ✔ |
 | Free (relaxed) wake for VLM | ✔ |
 | Polar types T1 fixed speed, T2 fixed lift, T3 glide, T4 fixed α, T5 sideslip, T6 control, T7 stability, T8 list | ✔ |
@@ -396,6 +397,8 @@ attached flow on one wing. Run it with
 * The elevator flap moves Cm the right way.
 * A NURBS fuselage matches the elliptic one's wetted area. flow5's STEP and
   STL example fuselages import, the STEP file with its foot units resolved.
+* STEP assemblies (nested, repeated, mirrored, mixed units) put every part
+  where its placement says.
 
 **Stability**
 

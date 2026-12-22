@@ -1,9 +1,9 @@
 Example CAD bodies from flow5's `API_examples` (PlaneRun5 STL, PlaneRun6 STEP),
 copyright André Deperrois, distributed under the GNU GPL v3 (see flow5's
-LICENSE). Used by `crates/plane/tests/validation.rs`.
+LICENSE). Used by `crates/aero3d/tests/validation.rs`.
 
 The other `.stp` files are hand-made STEP (AP214) B-rep fixtures for the
-CAD importer (`crates/plane/tests/f022.rs`), written by `make_fixtures.py`
+CAD importer (`companions/import/tests/f022.rs` and `assembly.rs`), written by `make_fixtures.py`
 (part of Foiley, same licence as Foiley; run
 `python tests/data/cad/make_fixtures.py` to regenerate them). Each has a
 closed-form area and volume:
@@ -25,3 +25,5 @@ closed-form area and volume:
 | `cyl_fuselage.stp` | cylinder along x with hemispherical nose and tail, each hemisphere closing through its pole |
 | `nacelle.stp` | annular nacelle: an ellipse revolved at a radius, one doubly periodic face |
 | `multi_shell.stp` | two solids in one file: the box with a hole and a sphere beside it |
+| `assembly.stp` | a box (mm) and a rod (m) in a sub-assembly used twice, plus the box again through a relationship written assembly first |
+| `assembly_mapped.stp` | the same parts placed by mapped items: one moved, one mirrored and doubled, one in the assembly itself |

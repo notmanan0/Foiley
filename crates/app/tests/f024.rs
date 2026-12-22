@@ -13,7 +13,7 @@ const BOX_STEP: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
 fn request(format: CadFormat, bytes: &[u8], body: usize) -> CadImport {
-    CadImport { name: "part".into(), format, bytes: bytes.to_vec(), scale: 1.0, target_triangles: 200, body }
+    CadImport { name: "part".into(), format, bytes: bytes.to_vec(), unit: None, target_triangles: 200, body }
 }
 
 #[test]
@@ -44,9 +44,23 @@ fn f024_cad_import_is_job() {
     let mut p = Plane::default_plane("n0012", "n0012");
     p.fuses = vec![Fuse::default_pod()];
     let pod = p.fuses[0].clone();
-    assert!(r.apply(&mut p).unwrap().contains("triangles"));
+    let summary = r.apply(&mut p).unwrap();
+    assert!(summary.contains("triangles"));
     assert_eq!(p.fuses.len(), 2);
     assert_eq!(p.fuses[0], pod);
+
+    // STL has no unit: taking metres is said in the summary and the log, and
+    // is not repeated once a unit is chosen
+    assert!(summary.contains("read as metres, 1.000 m long") && summary.contains("inches 0.025 m"), "{summary}");
+    assert!(good.progress.drain_log().iter().any(|l| l.level == LogLevel::Warn && l.text.contains("read as metres")));
+    let j = m.submit("import part.stl", JobKind::CadImport(CadImport { unit: Some(0.3048), ..request(CadFormat::Stl, &tet, 1) }));
+    assert_eq!(m.wait(j.id, |_| {}), JobStatus::Done);
+    let Some(JobOutput::CadImport(r)) = j.take_output() else { panic!("expected a CAD import output") };
+    assert!(!r.apply(&mut p).unwrap().contains("read as metres"));
+    assert!((p.fuses[1].length() - 0.3048).abs() < 1e-7);
+    assert_eq!(foiley_app::jobs::parse_unit("FT"), Ok(Some(0.3048)));
+    assert_eq!(foiley_app::jobs::parse_unit("auto"), Ok(None));
+    assert!(foiley_app::jobs::parse_unit("-1").is_err() && foiley_app::jobs::parse_unit("yard").is_err());
 
     // a cancelled import ends Cancelled, not Done
     let big: Vec<u8> = {

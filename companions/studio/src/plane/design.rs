@@ -5,7 +5,7 @@ use super::*;
 impl App {
     /// Import an STL / STEP file into body `body` of plane `plane` as a
     /// background job (F024); the result is applied when the job finishes.
-    pub fn import_cad_body(&mut self, plane: usize, body: usize, path: &std::path::Path, scale: f64) {
+    pub fn import_cad_body(&mut self, plane: usize, body: usize, path: &std::path::Path, unit: Option<f64>) {
         let Some(format) = CadFormat::from_path(path) else {
             self.notify(format!("{}: CAD files must be .stl, .step or .stp", path.display()), true);
             return;
@@ -21,7 +21,7 @@ impl App {
         let plane_name = pl.name.clone();
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Fuselage".into());
         let file = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let req = CadImport { name, format, bytes, scale, target_triangles: 3000, body };
+        let req = CadImport { name, format, bytes, unit, target_triangles: 3000, body };
         self.submit(format!("import {file}"), JobKind::CadImport(req), Pending::CadImport { plane: plane_name });
     }
 
@@ -58,8 +58,8 @@ impl App {
                 }
             });
         });
-        if let Some((path, scale, body)) = cad_request {
-            self.import_cad_body(self.sel_plane, body, &path, scale);
+        if let Some((path, unit, body)) = cad_request {
+            self.import_cad_body(self.sel_plane, body, &path, unit);
         }
         self.edit_active_plane(edited);
         egui::CentralPanel::default().show_inside(ui, |ui| {
@@ -308,7 +308,7 @@ pub(crate) fn wings_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize, fo
 /// Body list (every entry of `p.fuses`) and the editor of the selected body.
 /// Returns a CAD import request (file, unit factor, body index) when the
 /// user picked a file; the import itself runs as a job (F024).
-pub(crate) fn fuse_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize) -> Option<(std::path::PathBuf, f64, usize)> {
+pub(crate) fn fuse_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize) -> Option<(std::path::PathBuf, Option<f64>, usize)> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         for i in 0..p.fuses.len() {
@@ -341,7 +341,7 @@ pub(crate) fn fuse_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize) -> 
     ui.horizontal(|ui| {
         static UNITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut u = UNITS.load(std::sync::atomic::Ordering::Relaxed);
-        if widgets::pick(ui, "fuseunits", &mut u, &["units: auto (STEP) / m", "mm", "cm", "inch", "foot"]) {
+        if widgets::pick(ui, "fuseunits", &mut u, &["units: auto", "m", "mm", "cm", "inch", "foot"]) {
             UNITS.store(u, std::sync::atomic::Ordering::Relaxed);
         }
         if ui.button("Import STL / STEP...").on_hover_text("replace this body by a CAD surface; use the triangle panel method to analyse it").clicked() {
@@ -358,7 +358,7 @@ pub(crate) fn fuse_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize) -> 
         }
     });
     // the import runs as a job; its notes and errors go to the result panel
-    let cad_request = import.map(|(path, u)| (path, [1.0, 1e-3, 1e-2, 0.0254, 0.3048][u.min(4)], ib));
+    let cad_request = import.map(|(path, u)| (path, [None, Some(1.0), Some(1e-3), Some(1e-2), Some(0.0254), Some(0.3048)][u.min(5)], ib));
     let Some(f) = body_list::selected_mut(p, sel) else { return cad_request };
     if !f.triangles.is_empty() {
         ui.label(format!("{} triangles, length {:.3} m, wetted area {:.4} m2", f.triangles.len(), f.length(), f.wetted_area()));

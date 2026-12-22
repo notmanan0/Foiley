@@ -1,6 +1,6 @@
 """Writes the hand-made STEP (AP214 B-rep) test fixtures in this folder.
 
-Each part has a closed-form area and volume (see crates/plane/tests/f022.rs).
+Each part has a closed-form area and volume (see companions/import/tests/f022.rs).
 Run from anywhere:  python tests/data/cad/make_fixtures.py
 The output is deterministic; the generated .stp files are committed.
 """
@@ -192,20 +192,52 @@ class Step:
         else:
             self.items.append(self.add("SHELL_BASED_SURFACE_MODEL('',(#%d))" % sh))
 
-    def write(self, name, prefix="$"):
+    def context(self, prefix="$"):
+        """units and context of a representation, `prefix` METRE"""
         u = ".%s." % prefix if prefix != "$" else "$"
-        lines = ["#%d=%s;" % (i + 1, e) for i, e in enumerate(self.ents)]
-        k = len(self.ents)
-        lu, au, su, un, ctx, rep = k + 1, k + 2, k + 3, k + 4, k + 5, k + 6
-        lines.append("#%d=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(%s,.METRE.) );" % (lu, u))
-        lines.append("#%d=( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );" % au)
-        lines.append("#%d=( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );" % su)
-        lines.append("#%d=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#%d,'distance_accuracy_value','');" % (un, lu))
-        lines.append(
-            "#%d=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#%d)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#%d,#%d,#%d)) REPRESENTATION_CONTEXT('','') );"
-            % (ctx, un, lu, au, su)
+        lu = self.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(%s,.METRE.) )" % u)
+        au = self.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
+        su = self.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )")
+        un = self.add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#%d,'distance_accuracy_value','')" % lu)
+        return self.add(
+            "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#%d)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#%d,#%d,#%d)) REPRESENTATION_CONTEXT('','') )"
+            % (un, lu, au, su)
         )
-        lines.append("#%d=ADVANCED_BREP_SHAPE_REPRESENTATION('%s',(%s),#%d);" % (rep, name, ",".join("#%d" % i for i in self.items), ctx))
+
+    def rep(self, name, ctx, kind="ADVANCED_BREP_SHAPE_REPRESENTATION"):
+        """a representation of the items added since the last one"""
+        items, self.items = self.items, []
+        self.vtx, self.edges = {}, {}
+        return self.add("%s('%s',(%s),#%d)" % (kind, name, ",".join("#%d" % i for i in items), ctx))
+
+    # ---- assembly structure
+    def product(self, name, rep):
+        """a product definition whose shape is `rep`"""
+        p = self.add("PRODUCT('%s','%s','',())" % (name, name))
+        v = self.add("PRODUCT_DEFINITION_FORMATION('','',#%d)" % p)
+        d = self.add("PRODUCT_DEFINITION('design','',#%d,$)" % v)
+        s = self.add("PRODUCT_DEFINITION_SHAPE('','',#%d)" % d)
+        self.add("SHAPE_DEFINITION_REPRESENTATION(#%d,#%d)" % (s, rep))
+        return d
+
+    def occurrence(self, asm, part, at_asm, at_part, reverse=False):
+        """place `part` in `asm` (each a product and its representation) by
+        matching two axis systems; `reverse` swaps the relationship's sides"""
+        a, b = (part, asm), (at_part, at_asm)
+        if reverse:
+            a, b = a[::-1], b[::-1]
+        t = self.add("ITEM_DEFINED_TRANSFORMATION('','',#%d,#%d)" % b)
+        r = self.add(
+            "( REPRESENTATION_RELATIONSHIP('','',#%d,#%d) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#%d) SHAPE_REPRESENTATION_RELATIONSHIP() )" % (a[0][1], a[1][1], t)
+        )
+        u = self.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#%d,#%d,$)" % (asm[0], part[0]))
+        s = self.add("PRODUCT_DEFINITION_SHAPE('','',#%d)" % u)
+        self.add("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#%d,#%d)" % (r, s))
+
+    def write(self, name, prefix="$"):
+        if self.items:
+            self.rep(name, self.context(prefix))
+        lines = ["#%d=%s;" % (i + 1, e) for i, e in enumerate(self.ents)]
         txt = (
             "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Foiley test fixture %s'),'2;1');\n"
             "FILE_NAME('%s.stp','2026-11-04T00:00:00',('Foiley'),(''),'make_fixtures.py','','');\n"
@@ -434,6 +466,66 @@ def multi_shell(st):
     sphere(st, R=0.3, c=(3.0, 0.5, 0.25))
 
 
+def box(st, L=0.4, W=0.2, H=0.1):
+    """box [0,L]x[0,W]x[0,H]"""
+    A, B, C, D = (0, 0, 0), (L, 0, 0), (L, W, 0), (0, W, 0)
+    A1, B1, C1, D1 = (0, 0, H), (L, 0, H), (L, W, H), (0, W, H)
+    st.solid([st.poly_face(f) for f in ([A, D, C, B], [A1, B1, C1, D1], [A, B, B1, A1], [B, C, C1, B1], [C, D, D1, C1], [D, A, A1, D1])])
+
+
+def assembly(st):
+    """a box (mm) and a rod (m) in a sub-assembly that is used twice, plus
+    the box once more through a relationship written the other way round.
+    The box's axis system is off its origin, and its B-rep hangs on a plain
+    SHAPE_REPRESENTATION, as CAD systems write them."""
+    m = st.context()
+    mm = st.context("MILLI")
+    st.s = 1000.0
+    box(st)
+    brep = st.rep("box brep", mm)
+    box_axis = st.ax2((0.1, 0.0, 0.0), Z, X)
+    st.items = [box_axis]
+    box_rep = st.rep("box", mm, "SHAPE_REPRESENTATION")
+    st.add("SHAPE_REPRESENTATION_RELATIONSHIP('','',#%d,#%d)" % (box_rep, brep))
+    st.s = 1.0
+    cylinder(st, R=0.05, L=0.3)
+    rod_axis = st.ax2((0, 0, 0), Z, X)
+    st.items.append(rod_axis)
+    rod_rep = st.rep("rod", m)
+    # sub-assembly: the box turned 90 degrees about z, the rod about y
+    in_pair = [st.ax2((0, 0, 0), Z, X), st.ax2((0.5, 0, 0), Z, Y), st.ax2((0, 0, 1.0), X, (0, 0, -1.0))]
+    st.items = list(in_pair)
+    pair_rep = st.rep("pair", m, "SHAPE_REPRESENTATION")
+    # top: the pair as it is, the pair turned 90 degrees about x, the box
+    in_top = [st.ax2((0, 0, 0), Z, X), st.ax2((3.0, 0, 0), (0, -1.0, 0), X), st.ax2((-2.0, 0, 0), Z, X)]
+    st.items = list(in_top)
+    top_rep = st.rep("top", m, "SHAPE_REPRESENTATION")
+    b, r, p, t = [(st.product(n, i), i) for n, i in (("box", box_rep), ("rod", rod_rep), ("pair", pair_rep), ("top", top_rep))]
+    st.occurrence(p, b, in_pair[1], box_axis)
+    st.occurrence(p, r, in_pair[2], rod_axis)
+    st.occurrence(t, p, in_top[0], in_pair[0])
+    st.occurrence(t, p, in_top[1], in_pair[0])
+    st.occurrence(t, b, in_top[2], box_axis, reverse=True)
+
+
+def assembly_mapped(st):
+    """mapped items: a box moved, and a rod mirrored in x and doubled, beside
+    a box that belongs to the assembly itself"""
+    m = st.context()
+    box(st)
+    origin = st.ax2((0.1, 0, 0), Z, X)
+    box_map = st.add("REPRESENTATION_MAP(#%d,#%d)" % (origin, st.rep("box", m)))
+    cylinder(st, R=0.05, L=0.3)
+    zero = st.ax2((0, 0, 0), Z, X)
+    rod_map = st.add("REPRESENTATION_MAP(#%d,#%d)" % (zero, st.rep("rod", m)))
+    box(st)
+    st.items.append(st.add("MAPPED_ITEM('',#%d,#%d)" % (box_map, st.ax2((1.0, 0, 0), Z, Y))))
+    to = "CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#%d,#%d,#%d,2.,#%d)"
+    op = st.add(to % (st.dirn((-1, 0, 0)), st.dirn(Y), st.pt((0, 0, 1.0)), st.dirn(Z)))
+    st.items.append(st.add("MAPPED_ITEM('',#%d,#%d)" % (rod_map, op)))
+    st.rep("top", m)
+
+
 def one(name, build, scale=1.0, prefix="$", **kw):
     st = Step(scale)
     build(st, **kw)
@@ -457,3 +549,5 @@ if __name__ == "__main__":
     one("cyl_fuselage", cyl_fuselage)
     one("nacelle", nacelle)
     one("multi_shell", multi_shell)
+    one("assembly", assembly)
+    one("assembly_mapped", assembly_mapped)

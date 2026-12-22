@@ -1,6 +1,7 @@
 //! ISO 10303-21 (STEP physical file) reader: the DATA section as a map of
 //! entities, plus typed accessors for the geometric primitives (points,
-//! directions, vectors, placements) with the file's length unit applied.
+//! directions, vectors, placements) with the length unit of their
+//! representation applied.
 
 use super::surfaces::Frame;
 use foiley_core::Vec3;
@@ -61,6 +62,15 @@ impl Val {
     /// All references in a list.
     pub fn refs(&self) -> Vec<u64> {
         self.list().map(|l| l.iter().filter_map(|v| v.rf()).collect()).unwrap_or_default()
+    }
+    /// Call `f` on every reference in the value, at any depth.
+    pub fn each_ref(&self, f: &mut impl FnMut(u64)) {
+        match self {
+            Val::Ref(r) => f(*r),
+            Val::List(l) => l.iter().for_each(|v| v.each_ref(f)),
+            Val::Typed(_, v) => v.each_ref(f),
+            _ => {}
+        }
     }
 }
 
@@ -231,10 +241,15 @@ impl<'a> Lexer<'a> {
 /// A parsed STEP file.
 pub struct StepFile {
     ents: HashMap<u64, Ent>,
-    /// metres per file length unit
+    /// metres per file length unit (the first one declared)
     pub length_scale: f64,
     /// radians per file plane-angle unit
     pub angle_scale: f64,
+    /// the file declares a length unit
+    pub has_length_unit: bool,
+    /// (length, angle) scales of the entities of representations whose units
+    /// differ from the two above
+    local: HashMap<u64, (f64, f64)>,
 }
 
 impl StepFile {
@@ -278,10 +293,60 @@ impl StepFile {
             lx.expect(b';')?;
             map.insert(id, Ent { parts });
         }
-        let mut f = StepFile { ents: map, length_scale: 1.0, angle_scale: 1.0 };
-        f.length_scale = f.unit_scale("LENGTH_UNIT").unwrap_or(1.0);
-        f.angle_scale = f.unit_scale("PLANE_ANGLE_UNIT").unwrap_or(1.0);
+        let mut f = StepFile { ents: map, length_scale: 1.0, angle_scale: 1.0, has_length_unit: false, local: HashMap::new() };
+        let contexts = f.ids_of("GLOBAL_UNIT_ASSIGNED_CONTEXT");
+        let length = contexts.iter().find_map(|&c| f.unit_scale(c, "LENGTH_UNIT"));
+        f.has_length_unit = length.is_some();
+        f.length_scale = length.unwrap_or(1.0);
+        f.angle_scale = contexts.iter().find_map(|&c| f.unit_scale(c, "PLANE_ANGLE_UNIT")).unwrap_or(1.0);
+        f.read_local_units(&contexts);
         Ok(f)
+    }
+
+    /// Record the entities of the representations that use other units.
+    fn read_local_units(&mut self, contexts: &[u64]) {
+        let file = (self.length_scale, self.angle_scale);
+        let other: HashMap<u64, (f64, f64)> = contexts
+            .iter()
+            .map(|&c| (c, (self.unit_scale(c, "LENGTH_UNIT").unwrap_or(file.0), self.unit_scale(c, "PLANE_ANGLE_UNIT").unwrap_or(file.1))))
+            .filter(|(_, u)| *u != file)
+            .collect();
+        if other.is_empty() {
+            return;
+        }
+        for id in self.ids() {
+            let Some((items, ctx)) = self.representation(id) else { continue };
+            let Some(&units) = other.get(&ctx) else { continue };
+            self.local.insert(id, units);
+            for e in super::assembly::reach(self, items, &mut vec![]) {
+                self.local.insert(e, units);
+            }
+        }
+    }
+
+    /// Read the coordinates as `metres` per unit whatever the file declares
+    /// (parts in other units keep their ratio to the first one).
+    pub fn override_length_unit(&mut self, metres: f64) {
+        let k = metres / self.length_scale;
+        self.length_scale = metres;
+        self.local.values_mut().for_each(|u| u.0 *= k);
+    }
+
+    /// Items and context of a representation (None for other entities).
+    pub fn representation(&self, id: u64) -> Option<(Vec<u64>, u64)> {
+        let e = self.get(id)?;
+        e.parts.iter().filter(|(n, _)| n.ends_with("REPRESENTATION")).find_map(|(_, a)| {
+            a.get(1)?.list()?;
+            Some((a[1].refs(), a.get(2)?.rf()?))
+        })
+    }
+    /// Metres per length unit of entity `id` (a representation or anything in one).
+    pub fn scale_of(&self, id: u64) -> f64 {
+        self.local.get(&id).map_or(self.length_scale, |u| u.0)
+    }
+    /// Radians per plane-angle unit of entity `id`.
+    pub fn angle_of(&self, id: u64) -> f64 {
+        self.local.get(&id).map_or(self.angle_scale, |u| u.1)
     }
 
     pub fn get(&self, id: u64) -> Option<&Ent> {
@@ -315,9 +380,7 @@ impl StepFile {
 
     /// CARTESIAN_POINT in metres (missing coordinates are 0).
     pub fn point(&self, id: u64) -> Option<Vec3> {
-        let c = self.part(id, "CARTESIAN_POINT")?.get(1)?.list()?;
-        let s = self.length_scale;
-        Some(Vec3::new(c.first()?.num()?, c.get(1).and_then(|v| v.num()).unwrap_or(0.0), c.get(2).and_then(|v| v.num()).unwrap_or(0.0)) * s)
+        Some(self.point_raw(id)? * self.scale_of(id))
     }
     /// CARTESIAN_POINT as raw coordinates (parameter space: no unit applied).
     pub fn point_raw(&self, id: u64) -> Option<Vec3> {
@@ -336,23 +399,24 @@ impl StepFile {
         let a = self.part(id, "VECTOR")?;
         let d = self.direction(a.get(1)?.rf()?)?;
         let m = a.get(2)?.num()?;
-        Some(d * (m * if length { self.length_scale } else { 1.0 }))
+        Some(d * (m * if length { self.scale_of(id) } else { 1.0 }))
     }
-    /// AXIS2_PLACEMENT_3D (or _2D) as an orthonormal frame.
+    /// AXIS2_PLACEMENT_3D as an orthonormal frame, origin in metres.
     pub fn axis2(&self, id: u64) -> Option<Frame> {
+        self.axis2_scaled(id, self.scale_of(id))
+    }
+    /// AXIS2_PLACEMENT_3D or _2D with its origin multiplied by `scale`
+    /// (1 in parameter space).
+    pub fn axis2_scaled(&self, id: u64, scale: f64) -> Option<Frame> {
         let e = self.get(id)?;
-        if let Some(a) = e.part("AXIS2_PLACEMENT_3D") {
-            let o = self.point(a.get(1)?.rf()?)?;
-            let z = a.get(2).and_then(|v| v.rf()).and_then(|r| self.direction(r)).unwrap_or(Vec3::Z);
-            let x = a.get(3).and_then(|v| v.rf()).and_then(|r| self.direction(r));
-            return Some(Frame::new(o, z, x));
-        }
-        if let Some(a) = e.part("AXIS2_PLACEMENT_2D") {
-            let o = self.point_raw(a.get(1)?.rf()?)?;
-            let x = a.get(2).and_then(|v| v.rf()).and_then(|r| self.direction(r));
-            return Some(Frame::new(o, Vec3::Z, x));
-        }
-        None
+        let dir = |v: Option<&Val>| v.and_then(|v| v.rf()).and_then(|r| self.direction(r));
+        let (a, z, x) = if let Some(a) = e.part("AXIS2_PLACEMENT_3D") {
+            (a, dir(a.get(2)).unwrap_or(Vec3::Z), dir(a.get(3)))
+        } else {
+            let a = e.part("AXIS2_PLACEMENT_2D")?;
+            (a, Vec3::Z, dir(a.get(2)))
+        };
+        Some(Frame::new(self.point_raw(a.get(1)?.rf()?)? * scale, z, x))
     }
     /// AXIS1_PLACEMENT: (location, unit axis).
     pub fn axis1(&self, id: u64) -> Option<(Vec3, Vec3)> {
@@ -363,19 +427,10 @@ impl StepFile {
     }
 
     /// Scale of the unit of kind `what` (LENGTH_UNIT / PLANE_ANGLE_UNIT)
-    /// declared in a GLOBAL_UNIT_ASSIGNED_CONTEXT.
-    fn unit_scale(&self, what: &str) -> Option<f64> {
-        for id in self.ids_of("GLOBAL_UNIT_ASSIGNED_CONTEXT") {
-            let g = self.part(id, "GLOBAL_UNIT_ASSIGNED_CONTEXT")?;
-            for u in g.first().map(|v| v.refs()).unwrap_or_default() {
-                if self.get(u).map(|e| e.has(what)).unwrap_or(false) {
-                    if let Some(s) = self.unit_of(u, 0) {
-                        return Some(s);
-                    }
-                }
-            }
-        }
-        None
+    /// declared in the context `id`.
+    fn unit_scale(&self, id: u64, what: &str) -> Option<f64> {
+        let units = self.part(id, "GLOBAL_UNIT_ASSIGNED_CONTEXT")?.first()?.refs();
+        units.into_iter().filter(|&u| self.get(u).is_some_and(|e| e.has(what))).find_map(|u| self.unit_of(u, 0))
     }
     fn unit_of(&self, id: u64, depth: usize) -> Option<f64> {
         if depth > 6 {

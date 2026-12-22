@@ -64,16 +64,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 proj.planes.push(plane.clone());
                 proj.planes.len() - 1
             });
-            let scale = match units.to_lowercase().as_str() {
-                "auto" => None,
-                "m" => Some(1.0),
-                "mm" => Some(1e-3),
-                "cm" => Some(1e-2),
-                "in" | "inch" => Some(0.0254),
-                "ft" | "foot" => Some(0.3048),
-                u => return Err(format!("unknown unit '{u}'")),
-            };
-            let msg = proj.import_fuselage(&file, idx, scale, triangles)?;
+            let msg = proj.import_fuselage(&file, idx, foiley_app::jobs::parse_unit(&units)?, triangles)?;
             if let Some(f) = proj.planes[idx].fuses.first_mut() {
                 f.mass = mass;
             }

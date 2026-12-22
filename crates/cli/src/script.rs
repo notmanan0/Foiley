@@ -69,6 +69,7 @@ enum Step {
         file: PathBuf,
         #[serde(default)]
         plane: Option<String>,
+        /// metres per file unit (default: what a STEP file declares, metres for STL)
         #[serde(default)]
         scale: Option<f64>,
     },
