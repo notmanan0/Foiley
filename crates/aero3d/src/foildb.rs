@@ -386,9 +386,9 @@ impl FoilDb {
         self.family(id).re_range()
     }
 
-    /// Interpolate a 2D point at (Re, CL) in one family: linear in Re
-    /// between the bracketing polars.  Returns the point and where it fell
-    /// relative to the data (never `Missing`: that is `None`).
+    /// Interpolate a 2D point at (Re, CL) in one family: a power law in
+    /// Re for the drag and linear in log(Re) for the rest, between the
+    /// bracketing polars.  Returns the point and where it fell relative to the data (never `Missing`: that is `None`).
     pub fn at_re_cl(&self, id: FamilyId, re: f64, cl: f64) -> Option<(FoilPoint, Envelope)> {
         self.interp_re(id, re, |p| p.at_cl(cl))
     }
@@ -416,27 +416,13 @@ impl FoilDb {
         let (a, b) = (&v[j - 1], &v[j]);
         let (pa, oa) = f(a)?;
         let (pb, ob) = f(b)?;
-        let t = (re - a.re) / (b.re - a.re);
-        Some((foiley_foil2d::polar::lerp_point(&pa, &pb, t), Envelope::from_flags(false, oa || ob)))
-    }
-
-    /// Linearised lift: (zero-lift angle deg, slope per degree) at a Re.
-    pub fn linear_lift(&self, id: FamilyId, re: f64) -> Option<(f64, f64)> {
-        let v = &self.family(id).polars;
-        if v.is_empty() {
-            return None;
-        }
-        let pick = |p: &FoilPolar| Some((p.alpha0()?, p.cl_alpha()?));
-        if re <= v[0].re {
-            return pick(&v[0]);
-        }
-        if re >= v[v.len() - 1].re {
-            return pick(&v[v.len() - 1]);
-        }
-        let j = v.partition_point(|p| p.re < re);
-        let (a0a, sa) = pick(&v[j - 1])?;
-        let (a0b, sb) = pick(&v[j])?;
-        let t = (re - v[j - 1].re) / (v[j].re - v[j - 1].re);
-        Some((a0a + t * (a0b - a0a), sa + t * (sb - sa)))
+        let t = (re / a.re).ln() / (b.re / a.re).ln();
+        let mut p = foiley_foil2d::polar::lerp_point(&pa, &pb, t);
+        // drag falls roughly as a power of Re, so it is geometric in log(Re)
+        let geometric = |x: f64, y: f64| if x > 0.0 && y > 0.0 { x * (y / x).powf(t) } else { x + t * (y - x) };
+        p.cd = geometric(pa.cd, pb.cd);
+        p.cdf = geometric(pa.cdf, pb.cdf);
+        p.cdp = p.cd - p.cdf;
+        Some((p, Envelope::from_flags(false, oa || ob)))
     }
 }

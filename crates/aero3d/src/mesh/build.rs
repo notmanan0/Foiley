@@ -26,7 +26,7 @@ fn rotate_about(p: Vec3, a: Vec3, axis: Vec3, ang: f64) -> Vec3 {
 /// Build the mesh of a plane.
 pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, PlaneError> {
     plane.validate().map_err(PlaneError::Geometry)?;
-    let mut mesh = Mesh { panels: vec![], strips: vec![], wings: vec![], flaps: vec![], thick: opt.thick, neighbours: vec![], n_wing_panels: 0, carry: vec![] };
+    let mut mesh = Mesh { panels: vec![], strips: vec![], wings: vec![], flaps: vec![], thick: opt.thick, n_wing_panels: 0, carry: vec![] };
     let shape = |name: &str| -> Result<Arc<FoilShape>, PlaneError> {
         match db.shape(name) {
             Some(s) => Ok(s),
@@ -147,6 +147,8 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                     g.low[k][nl] = te;
                     g.up[k][nl] = te;
                 }
+                let strip_normal = |mid: &[Vec<Vec3>], k: usize| (mid[k + 1][nl] - mid[k][0]).cross(mid[k + 1][0] - mid[k][nl]).normalized();
+                let chord_normals: Vec<Vec3> = (0..g.ts.len() - 1).map(|k| strip_normal(&g.mid, k)).collect();
                 // flap
                 let mut flap_id = None;
                 let mut strip_flap = 0.0;
@@ -174,8 +176,6 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                             let ang = d * DEG;
                             let ff = g.flap_from.unwrap();
                             for k in 0..g.ts.len() {
-                                let hk = h_a.lerp(h_b, if left { 1.0 - g.ts[k] } else { g.ts[k] });
-                                let _ = hk;
                                 for l in ff + 1..g.xi.len() {
                                     g.mid[k][l] = rotate_about(g.mid[k][l], h_a, axis, ang);
                                     g.low[k][l] = rotate_about(g.low[k][l], h_a, axis, ang);
@@ -188,8 +188,7 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                 let flap_from = g.flap_from;
                 let is_flap = move |l: usize| flap_from.map(|f| l >= f).unwrap_or(false);
                 // strips
-                let ny = g.ts.len() - 1;
-                for k in 0..ny {
+                for (k, &chord_normal) in chord_normals.iter().enumerate() {
                     let (t0, t1) = (g.ts[k], g.ts[k + 1]);
                     let tm = 0.5 * (t0 + t1);
                     let lam = |a: Vec3, b: Vec3| a.lerp(b, 0.5);
@@ -204,7 +203,6 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         let cx = (te - le).normalized();
                         (d - cx * d.dot(cx)).norm()
                     };
-                    let nrm = (g.mid[k + 1][nl] - g.mid[k][0]).cross(g.mid[k + 1][0] - g.mid[k][nl]).normalized();
                     let span_dev = s0.y + tm * (s1.y - s0.y);
                     let twist = s0.twist + tm * (s1.twist - s0.twist) + wing.ry;
                     let strip_id = mesh.strips.len();
@@ -222,7 +220,8 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         le,
                         te_a,
                         te_b,
-                        normal: nrm,
+                        normal: strip_normal(&g.mid, k),
+                        chord_normal,
                         span_pos: if left { -span_dev } else { span_dev },
                         twist,
                         panels: vec![],
@@ -284,12 +283,10 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         caps.push(inner);
                     }
                     for c in caps {
-                        let ref_n = mesh.strips.last().map(|s| s.normal).unwrap_or(Vec3::Z);
                         let out_dir = {
                             let other = if c == 0 { 1 } else { c - 1 };
                             (g.mid[c][0] - g.mid[other][0]).normalized()
                         };
-                        let _ = ref_n;
                         for l in 0..nl {
                             let mut nodes = [g.low[c][l], g.low[c][l + 1], g.up[c][l + 1], g.up[c][l]];
                             let mut p = Panel::new(nodes, PanelKind::Tip, iw, None);
@@ -380,46 +377,6 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
         triangulate(&mut mesh);
     }
 
-    // neighbours: panels sharing an edge (not across the trailing edge)
-    let n = mesh.panels.len();
-    let mut nb: Vec<Vec<usize>> = vec![Vec::new(); n];
-    {
-        use std::collections::HashMap;
-        let size = mesh.panels.iter().map(|p| p.size).fold(0.0, f64::max).max(1e-9);
-        let tol = 1e-7 * size;
-        let key = |p: Vec3| ((p.x / tol).round() as i64, (p.y / tol).round() as i64, (p.z / tol).round() as i64);
-        type Key = (i64, i64, i64);
-        let mut edges: HashMap<(Key, Key), Vec<usize>> = HashMap::new();
-        for (i, p) in mesh.panels.iter().enumerate() {
-            for k in 0..4 {
-                let (a, b) = (key(p.nodes[k]), key(p.nodes[(k + 1) % 4]));
-                if a == b {
-                    continue;
-                }
-                let e = if a < b { (a, b) } else { (b, a) };
-                edges.entry(e).or_default().push(i);
-            }
-        }
-        for list in edges.values() {
-            for &i in list {
-                for &j in list {
-                    if i == j || nb[i].contains(&j) {
-                        continue;
-                    }
-                    let (pi, pj) = (&mesh.panels[i], &mesh.panels[j]);
-                    let across_te = pi.trailing && pj.trailing && pi.strip == pj.strip && pi.kind != pj.kind && matches!(pi.kind, PanelKind::Top | PanelKind::Bot) && matches!(pj.kind, PanelKind::Top | PanelKind::Bot);
-                    if !across_te {
-                        nb[i].push(j);
-                    }
-                }
-            }
-        }
-    }
-    // sorted, so that results do not depend on the HashMap's iteration order
-    for list in &mut nb {
-        list.sort_unstable();
-    }
-    mesh.neighbours = nb;
     if mesh.panels.iter().any(|p| !p.area.is_finite() || !p.centre.is_finite()) {
         return Err(PlaneError::Geometry("mesh contains degenerate panels".into()));
     }

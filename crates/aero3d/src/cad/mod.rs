@@ -5,7 +5,6 @@
 
 use foiley_core::Vec3;
 
-
 pub type Tri = [Vec3; 3];
 
 /// Clamped knot vector -> basis functions N_{i,p}(u) for i in 0..n.
@@ -52,8 +51,8 @@ pub fn bspline_basis(knots: &[f64], p: usize, u: f64, out: &mut Vec<f64>) {
 pub const MAX_DEGREE: usize = 15;
 
 /// Span index `i` (knots[i] <= u < knots[i+1], within [knots[p], knots[n]])
-/// and the `p + 1` non-zero basis functions N_{i-p..=i, p}(u) with zero heap
-/// allocations (The NURBS Book, A2.1 and A2.2).
+/// and the `p + 1` non-zero basis functions N_{i-p..=i, p}(u), without heap
+/// allocation (The NURBS Book, A2.1 and A2.2).
 #[inline]
 pub fn basis_span(knots: &[f64], p: usize, u: f64) -> Option<(usize, [f64; MAX_DEGREE + 1])> {
     let n = knots.len().checked_sub(p + 1)?;

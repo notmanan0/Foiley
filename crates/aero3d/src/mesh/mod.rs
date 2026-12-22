@@ -18,7 +18,7 @@
 //! error (BVH over the body triangles).
 
 use crate::geom::WingKind;
-use foiley_core::{Spacing, Vec3};
+use foiley_core::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -119,6 +119,9 @@ pub struct Strip {
     pub te_b: Vec3,
     /// mid-surface normal
     pub normal: Vec3,
+    /// normal of the chord plane without flap deflection: 2D polars measure
+    /// their angle of attack from it
+    pub chord_normal: Vec3,
     /// signed developed span position of the strip centre (negative = left half)
     pub span_pos: f64,
     /// geometric twist, degrees
@@ -140,17 +143,6 @@ pub struct Strip {
     /// flap), from `MeshOptions::flaps`
     #[serde(default)]
     pub flap_deg: f64,
-}
-
-impl Strip {
-    /// For thin strips the trailing panel; for thick the lower trailing panel.
-    pub fn te_panel_low(&self) -> usize {
-        if self.panels.is_empty() {
-            0
-        } else {
-            self.panels[0]
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,8 +178,6 @@ pub struct Mesh {
     pub wings: Vec<WingMesh>,
     pub flaps: Vec<FlapInfo>,
     pub thick: bool,
-    /// neighbour panels used for surface-gradient reconstruction
-    pub neighbours: Vec<Vec<usize>>,
     /// number of wing panels (fuse panels follow)
     pub n_wing_panels: usize,
     /// wing roots trimmed on a fuselage: (left root strip, right root strip);
@@ -223,23 +213,15 @@ pub struct MeshOptions {
     pub flap_normals: bool,
 }
 
-
 mod build;
 mod bvh;
 
 pub use build::build;
 
 impl Mesh {
-    pub fn total_wing_area(&self) -> f64 {
-        self.strips.iter().map(|s| s.area).sum()
-    }
     /// Strip index range of a wing.
     pub fn wing_strips(&self, iw: usize) -> std::ops::Range<usize> {
         self.wings.get(iw).map(|w| w.strips.clone()).unwrap_or(0..0)
-    }
-    /// Spacing helper re-export for UIs.
-    pub fn spacing_labels() -> Vec<(&'static str, Spacing)> {
-        Spacing::ALL.iter().map(|s| (s.label(), *s)).collect()
     }
 }
 
@@ -272,7 +254,8 @@ mod tests {
         assert!(m.panels.iter().all(|p| p.normal.z > 0.99));
         // strips ordered left to right
         assert!(m.strips[0].span_pos < 0.0 && m.strips[21].span_pos > 0.0);
-        assert!((m.total_wing_area() - 0.4).abs() < 1e-3);
+        let strips: f64 = m.strips.iter().map(|s| s.area).sum();
+        assert!((strips - 0.4).abs() < 1e-3, "{strips}");
     }
 
     #[test]

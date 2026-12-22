@@ -1,6 +1,6 @@
 use super::results::{PlaneOpp, PointDiagnostics, RawLoads, StripResult};
 use super::runner::envelope_warning;
-use super::types::{Method, PlanePolarDef, PolarKind, RefDims};
+use super::types::{Method, PlanePolarDef, RefDims};
 use crate::foildb::{Envelope, FamilyId, FoilDb};
 use crate::geom::{Inertia, Plane};
 use crate::linear_panel::LinearPanelSystem;
@@ -36,10 +36,7 @@ pub enum System<'a> {
 impl<'a> System<'a> {
     pub fn loads(&self, vinf: Vec3, omega: Vec3) -> RawLoads {
         match self {
-            System::Vlm(s) => {
-                let g = s.solve(vinf, omega);
-                s.loads(&g, vinf, omega)
-            }
+            System::Vlm(s) => s.loads_at(vinf, omega),
             System::PanelP1(s) => s.loads(vinf, omega),
         }
     }
@@ -157,8 +154,7 @@ impl<'a> Ctx<'a> {
             foil_family.push((f, id));
         }
         if !errors.is_empty() {
-            return Err(PlaneError::Input(errors.join("
-")));
+            return Err(PlaneError::Input(errors.join("\n")));
         }
         let fam = |name: &str| foil_family.iter().find(|(n, _)| n == name).and_then(|(_, id)| *id);
         let section_family = plane.wings.iter().map(|w| (0..w.sections.len()).map(|i| [fam(w.foil(i, false)), fam(w.foil(i, true))]).collect()).collect();
@@ -267,14 +263,13 @@ impl<'a> Ctx<'a> {
         let mut n_flap = 0usize;
         for (i, s) in mesh.strips.iter().enumerate() {
             // local air velocity of the strip (the freestream without rotation)
-            let (v, wd, q, da) = match omega {
+            let (v, wd, q) = match omega {
                 Some(w) => {
                     let vloc = wd * v - w.cross(s.c4 - cog);
                     let vl = vloc.norm().max(1e-30);
-                    let da = ((vloc.dot(s.normal) / vl).clamp(-1.0, 1.0).asin() - (wd.dot(s.normal)).clamp(-1.0, 1.0).asin()) / DEG;
-                    (vl, vloc / vl, 0.5 * rho * vl * vl, da)
+                    (vl, vloc / vl, 0.5 * rho * vl * vl)
                 }
-                None => (v, wd, q, 0.0),
+                None => (v, wd, q),
             };
             let f = raw.strip_force[i] * rho;
             let area = s.area.max(1e-30);
@@ -285,7 +280,9 @@ impl<'a> Ctx<'a> {
             let fi = wi.cross(s.te_b - s.te_a) * (gamma * rho);
             let cdi = fi.dot(wd) / (q * area);
             let re = v * s.chord / nu;
-            let alpha_eff = alpha + s.twist + ai + da;
+            // angle of the local wind to the section's chord plane (twist,
+            // dihedral, sideslip and rotation included) plus the induced one
+            let alpha_eff = wd.dot(s.chord_normal).clamp(-1.0, 1.0).asin() / DEG + ai;
             let mut sr = StripResult {
                 wing: s.wing,
                 span_pos: s.span_pos,
@@ -388,7 +385,7 @@ impl<'a> Ctx<'a> {
         let cdv = (f_visc.dot(wd) + d_extra) / qs;
         let cd = cdi + cdv;
         let cm = m_tot.dot(ws) / (qs * self.c_ref);
-        let cr = (raw.moment * rho).dot(wd) / (qs * self.b_ref);
+        let cr = m_tot.dot(wd) / (qs * self.b_ref);
         let cn = m_tot.dot(wn) / (qs * self.b_ref);
         let cy = f_tot.dot(ws) / qs;
         let x_cp = if lift.abs() > 1e-9 { cog.x - (raw.moment * rho).dot(Vec3::Y) / f_inv.dot(wn) } else { cog.x };
@@ -439,26 +436,33 @@ pub fn mesh_options(def: &PlanePolarDef, extra_flaps: &HashMap<(usize, usize), f
     MeshOptions { thick: def.method.is_panel(), include_fuse: def.include_fuse, flaps, tilts: tilts.clone(), allow_missing_foils: def.allow_missing_foils, triangulate: def.method == Method::PanelP1, fuse_in_thin: false, flap_normals: matches!(def.method, Method::Vlm1 | Method::Vlm2), elevator: None }
 }
 
-/// Build and factor the solver for a mesh.
-pub fn make_system<'a>(def: &PlanePolarDef, mesh: &'a Mesh, cog: Vec3, c_ref: f64, prog: &Progress) -> Result<System<'a>, PlaneError> {
-    make_system_with_fuses(def, mesh, cog, c_ref, &[], prog)
+/// Mach number the systems of a sweep over several speeds are factored at:
+/// the Prandtl-Glauert factor sqrt(1 - M^2) in steps of 0.005, so nearby speeds
+/// share one factorisation.
+pub fn system_mach(def: &PlanePolarDef, v: f64) -> f64 {
+    let m = def.fluid.mach(v).clamp(0.0, 0.85);
+    let beta = 1.0 - ((1.0 - (1.0 - m * m).sqrt()) / 0.005).round() * 0.005;
+    (1.0 - beta * beta).sqrt()
 }
 
-/// Build and factor the solver for a mesh, optionally coupling slender-body
-/// fuselage loads into VLM and applying Prandtl-Glauert compressibility.
-pub fn make_system_with_fuses<'a>(
+/// Build and factor the solver for a mesh, without fuselages, at the Mach
+/// number of the definition's `velocity`.
+pub fn make_system<'a>(def: &PlanePolarDef, mesh: &'a Mesh, cog: Vec3, c_ref: f64, prog: &Progress) -> Result<System<'a>, PlaneError> {
+    make_system_at(def, mesh, cog, c_ref, &[], def.fluid.mach(def.velocity), prog)
+}
+
+/// Build and factor the solver for a mesh at a Mach number (Prandtl-Glauert).
+/// The vortex lattices take the fuselages as slender bodies if the definition
+/// includes them; the panel method has them in its mesh.
+pub fn make_system_at<'a>(
     def: &PlanePolarDef,
     mesh: &'a Mesh,
     cog: Vec3,
     c_ref: f64,
     fuses: &[crate::geom::Fuse],
+    mach: f64,
     prog: &Progress,
 ) -> Result<System<'a>, PlaneError> {
-    let mach = match def.kind {
-        PolarKind::FixedSpeed | PolarKind::Sideslip | PolarKind::Control | PolarKind::Stability => def.fluid.mach(def.velocity),
-        PolarKind::List => def.list.first().map(|t| def.fluid.mach(t.2)).unwrap_or(0.0),
-        _ => 0.0,
-    };
     let active_fuses: &[crate::geom::Fuse] = if def.include_fuse { fuses } else { &[] };
     Ok(match def.method {
         Method::Vlm1 | Method::Vlm2 => System::Vlm(VlmSystem::build_full(mesh, def.method == Method::Vlm2, cog, def.ground_height, mach, active_fuses, prog, def.diagnostics)?),

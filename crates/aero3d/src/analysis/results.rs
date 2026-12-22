@@ -121,7 +121,7 @@ pub struct PlaneOpp {
     pub cd: f64,
     pub cdi: f64,
     pub cdv: f64,
-    /// side-force coefficient; None when the method has no lateral model (LLT)
+    /// side-force coefficient; None when the method has no lateral model
     pub cy: Option<f64>,
     pub cm: f64,
     /// rolling moment coefficient; None when the method has no lateral model

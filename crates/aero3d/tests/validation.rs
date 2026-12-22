@@ -1,5 +1,5 @@
 //! Physics validation of the 3D solvers against theory and consistency
-//! checks.  Run with `cargo test --release -p foiley-plane`.
+//! checks.  Run with `cargo test --release -p foiley-aero3d`.
 
 use foiley_core::{Progress, Spacing, Vec3};
 use foiley_foil2d::{analyze, AnalysisSettings, Foil, Sweep};

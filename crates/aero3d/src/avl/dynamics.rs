@@ -7,6 +7,7 @@
 use crate::avl::model::{LumpedMass, RunCase};
 use crate::avl::oper::AvlDerivatives;
 use crate::avl::solver::{AvlSolution, AvlSystem};
+use crate::stability::classify;
 use foiley_core::linalg::eigen;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -82,11 +83,11 @@ pub fn build_dynamics(
     // Stability-axis dimensional force & moment derivatives (divided by m or I)
     // Longitudinal: u, w, q, theta (indices 0, 1, 2, 3)
     let xu = -2.0 * qs * sol.cd / (m * v0);
-    let xw = qs * (sol.cl - 0.0) / (m * v0); // dX/dw = qS/V * (CL - CDa)
+    let xw = qs * (sol.cl - derivs.cda) / (m * v0);
     let zu = -2.0 * qs * sol.cl / (m * v0);
     let zw = -qs * (derivs.cla + sol.cd) / (m * v0);
     let zq = -qs * derivs.clq * c / (2.0 * m * v0);
-    let mu = 0.0;
+    let mu = 2.0 * qsc * sol.cm_mom / (iyy * v0); // zero in trim
     let mw = qsc * derivs.cma / (iyy * v0);
     let mq = qsc * derivs.cmq * c / (2.0 * iyy * v0);
 
@@ -110,7 +111,6 @@ pub fn build_dynamics(
     let nr = inv_ixz * lr_raw + inv_izz * nr_raw;
 
     // Cross-coupling derivatives (for asymmetric aircraft / sideslip)
-    let xv = qs * derivs.cya / (m * v0) * 0.0;
     let zv = -qs * derivs.clb_l / (m * v0);
     let mv = qsc * derivs.cmb / (iyy * v0);
     let yw = qs * derivs.cya / (m * v0);
@@ -128,7 +128,7 @@ pub fn build_dynamics(
     a[0][0] = xu;
     a[0][1] = xw - q0;
     a[0][3] = -g * ct0;
-    a[0][4] = xv + r0;
+    a[0][4] = r0;
     // Row 1: w_dot
     a[1][0] = zu + q0;
     a[1][1] = zw;
@@ -168,7 +168,9 @@ pub fn build_dynamics(
     let tt0 = st0 / ct0.abs().max(1e-3).copysign(ct0);
     a[7][5] = 1.0;
     a[7][2] = sp0 * tt0;
+    a[7][3] = (q0 * sp0 + r0 * cp0) * (1.0 + tt0 * tt0);
     a[7][6] = cp0 * tt0;
+    a[7][7] = (q0 * cp0 - r0 * sp0) * tt0;
 
     // Kinematic navigation states: x_e (8), y_e (9), z_e (10), psi (11)
     a[8][0] = ct0;
@@ -200,8 +202,10 @@ pub fn build_dynamics(
     }
 
     // Eigenvalues of the 8×8 dynamic core
-    let a8: Vec<Vec<f64>> = (0..8).map(|r| a[r][0..8].to_vec()).collect();
-    let (eigs, _) = eigen(&a8).map_err(|e| e.to_string())?;
+    let a8: [[f64; 8]; 8] = std::array::from_fn(|r| std::array::from_fn(|c| a[r][c]));
+    let rows: Vec<Vec<f64>> = a8.iter().map(|r| r.to_vec()).collect();
+    let (eigs, _) = eigen(&rows).map_err(|e| e.to_string())?;
+    let named = classify(&a8, v0).map_err(|e| e.to_string())?;
     let mut modes = Vec::with_capacity(eigs.len());
     for c_eig in eigs {
         let (re, im) = (c_eig.re, c_eig.im);
@@ -210,18 +214,11 @@ pub fn build_dynamics(
         let freq = im.abs() / (2.0 * PI);
         let period = if im.abs() > 1e-9 { Some(2.0 * PI / im.abs()) } else { None };
         let half_life = if re.abs() > 1e-9 { Some((2.0f64.ln() / re.abs()) * if re < 0.0 { 1.0 } else { -1.0 }) } else { None };
-        let label = if im.abs() > 1e-6 {
-            if wn > 1.5 {
-                "Short-period / Dutch-roll"
-            } else {
-                "Phugoid / Oscillatory"
-            }
-        } else if re < -1.0 {
-            "Roll subsidence"
-        } else {
-            "Spiral / Real"
-        }
-        .to_string();
+        // `classify` names one of each conjugate pair
+        let label = named
+            .iter()
+            .find(|n| (n.eigenvalue.re - re).abs() <= 1e-9 * wn && (n.eigenvalue.im.abs() - im.abs()).abs() <= 1e-9 * wn)
+            .map_or_else(|| "Real root".to_string(), |n| n.name.clone());
         modes.push(AvlMode {
             re,
             im,

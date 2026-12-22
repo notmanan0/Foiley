@@ -837,7 +837,6 @@ mod tests {
             wings: vec![],
             flaps: vec![],
             thick: true,
-            neighbours: vec![],
             n_wing_panels: 2,
             carry: vec![],
         };
@@ -912,7 +911,6 @@ mod tests {
             wings: vec![],
             flaps: vec![],
             thick: false,
-            neighbours: vec![],
             n_wing_panels: 2,
             carry: vec![],
         };
@@ -934,7 +932,6 @@ mod tests {
             wings: vec![],
             flaps: vec![],
             thick: false,
-            neighbours: vec![],
             n_wing_panels: 1,
             carry: vec![],
         };

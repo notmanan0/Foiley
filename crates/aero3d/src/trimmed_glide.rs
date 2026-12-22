@@ -1,8 +1,8 @@
 //! Longitudinal glide equilibrium at prescribed airspeeds.
 
 use crate::analysis::{
-    envelope_failure, evaluate, make_system, mesh_options, nonfinite_reason, wind_dir, Ctx,
-    ElevatorTrim, PlaneOpp, PlanePolar, G,
+    envelope_failure, evaluate, make_system_at, mesh_options, nonfinite_reason, system_mach,
+    wind_dir, Ctx, ElevatorTrim, PlaneOpp, PlanePolar, G,
 };
 use crate::evaluator::Evaluator;
 use crate::mesh::{build, Mesh};
@@ -72,6 +72,11 @@ fn mesh_at(ctx: &Ctx<'_>, trim: ElevatorTrim, deg: f64) -> Result<Mesh, PlaneErr
     build(ctx.plane, ctx.db, &options)
 }
 
+fn evaluator_at<'a>(ctx: &Ctx<'_>, mesh: &'a Mesh, mach: f64, prog: &Progress) -> Result<Evaluator<'a>, PlaneError> {
+    let sys = make_system_at(ctx.def, mesh, ctx.inertia.cog, ctx.c_ref, &ctx.plane.fuses, mach, prog)?;
+    Ok(Evaluator::new(sys, ctx.def, ctx.c_ref))
+}
+
 /// At a fixed elevator angle and airspeed, find the alpha where the
 /// aerodynamic resultant balances weight, then return Cm as the outer residual.
 fn pitch_sample(
@@ -131,31 +136,20 @@ pub(crate) fn run(
     trim.validate_mesh(ctx.plane, &first_mesh)?;
     polar.unknowns = first_mesh.panels.len();
 
-    // The rigid VLM2 systems at the bracket stations are independent of
-    // speed. Factor them once and reuse them for the full speed sweep.
     let mut meshes = vec![first_mesh];
     prog.stage("Preparing elevator stations");
     for &deg in &stations[1..] {
         prog.check()?;
         meshes.push(mesh_at(ctx, trim, deg)?);
     }
-    let prepare = prog.sub(0.0, 0.15);
-    let systems = meshes
-        .iter()
-        .enumerate()
-        .map(|(i, mesh)| {
-            make_system(
-                ctx.def,
-                mesh,
-                ctx.inertia.cog,
-                ctx.c_ref,
-                &prepare.part(i, meshes.len()),
-            )
-            .map(|sys| Evaluator::new(sys, ctx.def, ctx.c_ref))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
+    // The systems at the bracket stations serve every speed with the same
+    // compressibility factor.
+    let systems_at = |mach: f64, prog: &Progress| {
+        meshes.iter().enumerate().map(|(i, mesh)| evaluator_at(ctx, mesh, mach, &prog.part(i, meshes.len()))).collect::<Result<Vec<_>, _>>()
+    };
     let speeds = ctx.def.range.values();
+    let mut mach = speeds.first().map_or(0.0, |&v| system_mach(ctx.def, v));
+    let mut systems = systems_at(mach, &prog.sub(0.0, 0.15))?;
     let sweep = prog.sub(0.15, 1.0);
     for (i, &speed) in speeds.iter().enumerate() {
         let sub = sweep.part(i, speeds.len());
@@ -165,7 +159,11 @@ pub(crate) fn run(
             i + 1,
             speeds.len()
         ));
-        let solved = solve_speed(ctx, trim, speed, &stations, &systems, &sub)?;
+        if system_mach(ctx.def, speed) != mach {
+            mach = system_mach(ctx.def, speed);
+            systems = systems_at(mach, &sub.sub(0.0, 0.0))?;
+        }
+        let solved = solve_speed(ctx, trim, speed, &stations, &systems, mach, &sub)?;
         let result = match solved {
             Some(point) => match nonfinite_reason(&point).or_else(|| envelope_failure(ctx.def, &point)) {
                 Some(reason) => Err(reason),
@@ -195,22 +193,13 @@ fn solve_speed(
     speed: f64,
     stations: &[f64],
     systems: &[Evaluator<'_>],
+    mach: f64,
     prog: &Progress,
 ) -> Result<Option<PlaneOpp>, PlaneError> {
     let at = |deg| {
         prog.check()?;
         let mesh = mesh_at(ctx, trim, deg)?;
-        let ev = Evaluator::new(
-            make_system(
-                ctx.def,
-                &mesh,
-                ctx.inertia.cog,
-                ctx.c_ref,
-                &prog.sub(0.0, 0.0),
-            )?,
-            ctx.def,
-            ctx.c_ref,
-        );
+        let ev = evaluator_at(ctx, &mesh, mach, &prog.sub(0.0, 0.0))?;
         pitch_sample(ctx, &ev, speed, deg, prog)
     };
     let mut previous = None;
@@ -241,17 +230,7 @@ fn solve_speed(
     };
     if ctx.def.diagnostics != Diagnostics::Off {
         let mesh = mesh_at(ctx, trim, deg)?;
-        let ev = Evaluator::new(
-            make_system(
-                ctx.def,
-                &mesh,
-                ctx.inertia.cog,
-                ctx.c_ref,
-                &prog.sub(0.0, 0.0),
-            )?,
-            ctx.def,
-            ctx.c_ref,
-        );
+        let ev = evaluator_at(ctx, &mesh, mach, &prog.sub(0.0, 0.0))?;
         point.diagnostics = evaluate(
             ctx,
             &ev,

@@ -20,25 +20,18 @@ pub struct BodySegment {
     pub darea_dx: f64,
 }
 
+/// Segments per fuselage.
+const SEGMENTS: usize = 16;
 
-/// Discretize Foiley fuselages into slender-body `BodySegment`s via `Fuse::section_cache()`.
+/// Slender-body segments of the fuselages.
 pub fn slender_body_segments(fuses: &[crate::geom::Fuse]) -> Vec<BodySegment> {
     let mut segs = Vec::new();
     for (bi, fuse) in fuses.iter().enumerate() {
-        let len = fuse.length();
-        if len <= 1e-6 {
+        if fuse.length() <= 1e-6 {
             continue;
         }
-        let cache = fuse.section_cache();
-        let x0 = fuse.position.x + fuse.frames.first().map(|f| f.x).unwrap_or(0.0);
-        let n = 16usize;
-        let mut pts = Vec::with_capacity(n + 1);
-        for k in 0..=n {
-            let x = x0 + len * k as f64 / n as f64;
-            let (r, zc) = cache.section_at(x).map(|(w, h, z)| ((w * h).sqrt(), z)).unwrap_or((0.0, fuse.position.z));
-            pts.push((Vec3::new(x, fuse.position.y, zc), r));
-        }
-        for k in 0..n {
+        let pts = fuse.axis_stations(SEGMENTS);
+        for k in 0..SEGMENTS {
             let ((p1, r1), (p2, r2)) = (pts[k], pts[k + 1]);
             let length = (p2 - p1).norm().max(1e-12);
             let (a1, a2) = (PI * r1 * r1, PI * r2 * r2);
@@ -58,7 +51,10 @@ pub fn slender_body_segments(fuses: &[crate::geom::Fuse]) -> Vec<BodySegment> {
     segs
 }
 
-/// Velocity induced at `p` by slender-body source+doublet segments.
+/// Velocity induced at `p` by the bodies: line sources (volume) and crossflow
+/// doublets (angle of attack and sideslip) along each segment, integrated
+/// exactly.  Inside the body radius the distance from the axis is held at the
+/// radius, which leaves the velocity finite and continuous.
 pub fn slender_body_velocity(
     body_segs: &[BodySegment],
     ref_xyz: Vec3,
@@ -68,31 +64,30 @@ pub fn slender_body_velocity(
     vinf: Vec3,
     omega: Vec3,
 ) -> Vec3 {
-    if body_segs.is_empty() {
-        return Vec3::ZERO;
-    }
     let mut v = Vec3::ZERO;
-    let inv_beta = 1.0 / beta_pg;
     for seg in body_segs {
         let vloc = vinf - omega.cross(seg.mid - ref_xyz);
-        let q_src = vloc.x * seg.darea_dx * seg.length;
-        let d_y = 2.0 * seg.area_mid * vloc.y * seg.length;
-        let d_z = 2.0 * seg.area_mid * vloc.z * seg.length;
+        // strengths per unit length; the crossflow near the axis, and so the
+        // strengths, do not depend on the Mach number
+        let source = vloc.x * seg.darea_dx;
+        let doublet = Vec3::new(0.0, vloc.y, vloc.z) * (2.0 * seg.area_mid);
+        let r2 = seg.area_mid / PI;
         let eval_at = |pt: Vec3| -> Vec3 {
-            let dr = pt - seg.mid;
-            let dx = dr.x * inv_beta;
-            let r2 = dx * dx + dr.y * dr.y + dr.z * dr.z + (0.25 * seg.length).powi(2);
-            let r = r2.sqrt();
-            let r3 = r2 * r;
-            let r5 = r3 * r2;
-            let vs = Vec3::new(dx * inv_beta, dr.y, dr.z) * (q_src / (FOUR_PI * r3));
-            let mu_r = d_y * dr.y + d_z * dr.z;
-            let vd = Vec3::new(
-                -3.0 * mu_r * dx * inv_beta / r5,
-                d_y / r3 - 3.0 * mu_r * dr.y / r5,
-                d_z / r3 - 3.0 * mu_r * dr.z / r5,
-            ) / FOUR_PI;
-            vs + vd
+            let h = Vec3::new(0.0, pt.y - seg.mid.y, pt.z - seg.mid.z);
+            let h2 = h.norm2().max(r2).max(1e-24);
+            // antiderivatives along the axis (Prandtl-Glauert coordinates)
+            let at = |x: f64| {
+                let rho2 = x * x + h2;
+                let rho = rho2.sqrt();
+                let (i1, i3) = (-1.0 / rho, -1.0 / (rho2 * rho));
+                let j3 = x / (h2 * rho);
+                [i1, i3, j3, x / (h2 * rho2 * rho) + 2.0 * j3 / h2]
+            };
+            let (a, b) = (at((pt.x - seg.p1.x) / beta_pg), at((pt.x - seg.p2.x) / beta_pg));
+            let [i1, i3, j3, j5]: [f64; 4] = std::array::from_fn(|k| a[k] - b[k]);
+            let along = doublet.dot(h);
+            let velocity = Vec3::X * (source * i1 - along * i3) + h * (source * j3 - along * j5) + doublet * j3;
+            Vec3::new(velocity.x / beta_pg, velocity.y, velocity.z) / FOUR_PI
         };
         v += eval_at(p);
         if let Some((sz, zsym)) = z_sym {

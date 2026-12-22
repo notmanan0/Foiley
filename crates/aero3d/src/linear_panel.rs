@@ -513,8 +513,8 @@ impl<'a> LinearPanelSystem<'a> {
         let mut rhs = DenseMatrix { rows: n, cols: 6, data };
         prog.stage(format!("Factorising Galerkin system ({n} unknowns)"));
         let report = if diag == Diagnostics::Off && (512..=4096).contains(&n) {
-            // Fast path: f32 LU + f64 iterative refinement (~2x faster, full f64 residual <= 1e-14),
-            // falling back automatically to exact f64 LU if ill-conditioned.
+            // f32 LU with f64 iterative refinement, or a full f64 LU when that
+            // does not converge
             let solved_mixed = MixedLu::factor_f32(&a).ok().and_then(|mlu| mlu.solve_many_refined(&a, &mut rhs, 1e-14, 6).ok()).is_some();
             if !solved_mixed {
                 let lu = Lu::factor_with(a, prog)?;
@@ -599,7 +599,9 @@ impl<'a> LinearPanelSystem<'a> {
             for sample in q {
                 let v = vinf - omega.cross(sample.p - self.cog);
                 let vt = v - t.normal * v.dot(t.normal) + grad[i];
-                let pressure = (1.0 - vt.norm2() / v2) * sample.weight;
+                // Bernoulli relative to the local onset speed, which includes
+                // the rotation of the body axes
+                let pressure = (v.norm2() - vt.norm2()) / v2 * sample.weight;
                 let df = t.normal * (-0.5 * v2 * t.area * pressure);
                 c += pressure;
                 force += df;
@@ -881,7 +883,6 @@ mod tests {
         sliver.panels[id] = Panel::tri(a, s, c, p.kind, p.wing, p.strip);
         sliver.panels.push(Panel::tri(s, b, c, p.kind, p.wing, p.strip));
         sliver.panels.push(Panel::tri(a, b, s, p.kind, p.wing, p.strip));
-        sliver.neighbours.extend([vec![], vec![]]);
         let t = sliver.panels.last().unwrap();
         assert!(t.area > 1e-14 && 2.0 * t.area < 1e-12 * t.size * t.size, "area {} size {}", t.area, t.size);
         let r = solve(&sliver);
@@ -923,7 +924,7 @@ mod tests {
             }
             let panels: Vec<_> = faces.iter().map(|&[a, b, c]| Panel::tri(a, b, c, PanelKind::Fuse, usize::MAX, None)).collect();
             let n = panels.len();
-            let m = Mesh { panels, strips: vec![], wings: vec![], flaps: vec![], thick: true, neighbours: vec![vec![]; n], n_wing_panels: 0, carry: vec![] };
+            let m = Mesh { panels, strips: vec![], wings: vec![], flaps: vec![], thick: true, n_wing_panels: 0, carry: vec![] };
             let sys = LinearPanelSystem::build(&m, Vec3::ZERO, 100.0, 5, 1.1, None, &Progress::none()).unwrap();
             let loads = sys.loads(Vec3::X, Vec3::ZERO);
             let potential =
@@ -935,9 +936,18 @@ mod tests {
                 .sqrt();
             println!("sphere {n}: potential rms {potential} pressure rms {pressure}");
             assert!(loads.panel_force.iter().copied().fold(Vec3::ZERO, |a, b| a + b).norm() < 1e-8);
-            errors.push((potential, pressure));
+            // A sphere flying a steady circle feels its added mass, half the
+            // displaced fluid, times the centripetal acceleration omega x V.
+            let omega = Vec3::Z * 0.1;
+            let turning = sys.loads(Vec3::X, omega).panel_force.iter().copied().fold(Vec3::ZERO, |a, b| a + b);
+            let volume = m.panels.iter().map(|p| p.centre.dot(p.normal) * p.area).sum::<f64>() / 3.0;
+            let exact = omega.cross(Vec3::X) * (0.5 * volume);
+            let turning = (turning - exact).norm() / exact.norm();
+            println!("  added-mass force error {turning}");
+            errors.push((potential, pressure, turning));
         }
         assert!(errors[1].0 < 0.5 * errors[0].0 && errors[1].0 < 0.015);
         assert!(errors[1].1 < 0.65 * errors[0].1 && errors[1].1 < 0.05);
+        assert!(errors[1].2 < 0.65 * errors[0].2 && errors[1].2 < 0.05);
     }
 }

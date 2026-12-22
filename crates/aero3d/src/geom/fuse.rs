@@ -140,6 +140,35 @@ impl Fuse {
         }
     }
 
+    /// First and last x of the body, plane axes.
+    pub fn x_range(&self) -> (f64, f64) {
+        let first = if !self.triangles.is_empty() {
+            crate::cad::bbox(&self.triangles).0.x
+        } else if let Some(n) = &self.nurbs {
+            n.frames.first().map_or(0.0, |f| f.x)
+        } else {
+            self.frames.first().map_or(0.0, |f| f.x)
+        };
+        let x0 = self.position.x + first;
+        (x0, x0 + self.length())
+    }
+
+    /// `(point on the axis, equivalent radius)` at `n + 1` evenly spaced
+    /// stations.  The end stations are taken just inside the body, where a
+    /// section always exists.
+    pub fn axis_stations(&self, n: usize) -> Vec<(Vec3, f64)> {
+        let (x0, x1) = self.x_range();
+        let cache = self.section_cache();
+        let inset = 1e-6 * (x1 - x0);
+        (0..=n)
+            .map(|k| {
+                let x = x0 + (x1 - x0) * k as f64 / n as f64;
+                let (w, h, z) = cache.section_at(x.clamp(x0 + inset, x1 - inset)).unwrap_or((0.0, 0.0, self.position.z));
+                (Vec3::new(x, self.position.y, z), (w * h).sqrt())
+            })
+            .collect()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.triangles.is_empty() {
             if self.triangles.len() < 4 {
@@ -291,19 +320,7 @@ impl Fuse {
         if l <= 0.0 {
             return 0.0;
         }
-        let cache = self.section_cache();
-        let lo_x = match &cache {
-            FuseSectionCache::Tris(tris) => crate::cad::bbox(tris).0.x,
-            FuseSectionCache::Elliptic { x0, pos_x, .. } => x0 + pos_x,
-            FuseSectionCache::Empty => return 0.0,
-        };
-        let mut d: f64 = 0.0;
-        for k in 1..40 {
-            if let Some((w, h, _)) = cache.section_at(lo_x + l * k as f64 / 40.0) {
-                d = d.max(2.0 * (w * h).sqrt());
-            }
-        }
-        d / l
+        self.axis_stations(40).iter().map(|(_, r)| 2.0 * r / l).fold(0.0, f64::max)
     }
 }
 

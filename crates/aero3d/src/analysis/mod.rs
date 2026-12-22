@@ -5,7 +5,7 @@ mod results;
 mod runner;
 mod types;
 
-pub use context::{make_system, make_system_with_fuses, mesh_options, wind_dir, wind_normal, wind_side, Ctx, StripViscous, System};
+pub use context::{make_system, make_system_at, mesh_options, system_mach, wind_dir, wind_normal, wind_side, Ctx, StripViscous, System};
 pub use results::{PlaneOpp, PlanePolar, PointDiagnostics, RawLoads, StationPoint, StripResult, WingStation};
 pub(crate) use results::trefftz_force;
 pub(crate) use runner::evaluate;

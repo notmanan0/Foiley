@@ -1,4 +1,4 @@
-use super::context::{make_system_with_fuses, mesh_options, wind_dir, wind_normal, Ctx};
+use super::context::{make_system_at, mesh_options, system_mach, wind_dir, wind_normal, Ctx};
 use super::results::{PlaneOpp, PlanePolar, RawLoads};
 use super::types::{ControlTarget, PlanePolarDef, PolarKind, G};
 use crate::evaluator::Evaluator;
@@ -150,7 +150,6 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
             let mesh = build(plane, db, &mesh_options(def, &HashMap::new(), &HashMap::new()))?;
             polar.unknowns = def.method.unknowns(mesh.panels.len());
             prog.info(format!("mesh: {} panels, {} strips", mesh.panels.len(), mesh.strips.len()));
-            let ev = Evaluator::new(make_system_with_fuses(def, &mesh, cog, ctx.c_ref, &plane.fuses, &prog.sub(0.0, 0.5))?, def, ctx.c_ref);
             let ops: Vec<(f64, f64, f64)> = match def.kind {
                 PolarKind::FixedSpeed | PolarKind::FixedLift | PolarKind::Glide => def.range.values().into_iter().map(|a| (a, def.beta, def.velocity)).collect(),
                 PolarKind::FixedAlpha => def.range.values().into_iter().map(|v| (def.alpha, def.beta, v)).collect(),
@@ -158,6 +157,7 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
                 PolarKind::List => def.list.clone(),
                 _ => unreachable!(),
             };
+            let (evs, assigned) = sweep_evaluators(&ctx, &mesh, cog, mass, &ops, &prog.sub(0.0, 0.5))?;
             let rest = prog.sub(0.5, 1.0);
             let n = ops.len();
             let results: Vec<Result<Result<PlaneOpp, String>, PlaneError>> = {
@@ -167,7 +167,7 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
                     .map(|(k, &(a, b, v))| {
                         rest.check()?;
                         let part = rest.part(k, n);
-                        let r = solve_point(&ctx, &ev, cog, mass, a, b, v, &part);
+                        let r = solve_point(&ctx, &evs[assigned[k]], cog, mass, a, b, v, &part);
                         if !matches!(r, Err(PlaneError::Cancelled)) {
                             part.set(1.0);
                         }
@@ -215,6 +215,48 @@ fn drop_strips(polar: &mut PlanePolar) {
     if polar.def.as_ref().is_some_and(|d| !d.keep_strips) {
         for p in &mut polar.points {
             p.strips = Vec::new();
+        }
+    }
+}
+
+fn evaluator_at<'a>(ctx: &Ctx, mesh: &'a Mesh, cog: Vec3, mach: f64, prog: &Progress) -> Result<Evaluator<'a>, PlaneError> {
+    Ok(Evaluator::new(make_system_at(ctx.def, mesh, cog, ctx.c_ref, &ctx.plane.fuses, mach, prog)?, ctx.def, ctx.c_ref))
+}
+
+/// The evaluators a sweep over `ops` (alpha, beta, speed) needs, one per
+/// compressibility factor, and the index of each point's evaluator.  Where
+/// lift = weight sets the speed, the factor follows from the balance.
+fn sweep_evaluators<'a>(ctx: &Ctx, mesh: &'a Mesh, cog: Vec3, mass: f64, ops: &[(f64, f64, f64)], prog: &Progress) -> Result<(Vec<Evaluator<'a>>, Vec<usize>), PlaneError> {
+    let def = ctx.def;
+    if matches!(def.kind, PolarKind::FixedSpeed | PolarKind::Sideslip) {
+        return Ok((vec![evaluator_at(ctx, mesh, cog, def.fluid.mach(def.velocity), prog)?], vec![0; ops.len()]));
+    }
+    let balanced = matches!(def.kind, PolarKind::FixedLift | PolarKind::Glide);
+    let mut wanted: Vec<f64> = ops.iter().map(|o| if balanced { 0.0 } else { system_mach(def, o.2) }).collect();
+    let (mut machs, mut evs): (Vec<f64>, Vec<Evaluator>) = (Vec::new(), Vec::new());
+    let index = |machs: &[f64], m: f64| machs.iter().position(|&x| x == m);
+    loop {
+        let mut new: Vec<f64> = Vec::new();
+        for &m in &wanted {
+            if index(&machs, m).is_none() && !new.contains(&m) {
+                new.push(m);
+            }
+        }
+        for (k, &m) in new.iter().enumerate() {
+            evs.push(evaluator_at(ctx, mesh, cog, m, &prog.part(k, new.len()))?);
+            machs.push(m);
+        }
+        let assigned: Vec<usize> = wanted.iter().map(|&m| index(&machs, m).unwrap()).collect();
+        // a balance that keeps finding new factors has settled to within one step
+        if !balanced || new.is_empty() || machs.len() > 20 {
+            return Ok((evs, assigned));
+        }
+        for ((w, &(alpha, beta, _)), &e) in wanted.iter_mut().zip(ops).zip(&assigned) {
+            let ev = &evs[e];
+            let (raw, _) = ev.loads(wind_dir(alpha, beta), 1.0, Vec3::ZERO, prog)?;
+            if let Some(v) = balance_speed(ctx, &raw, alpha, mass) {
+                *w = system_mach(def, v);
+            }
         }
     }
 }
@@ -280,35 +322,23 @@ fn run_control(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &(d
     let def = ctx.def;
     let ts = def.range.values();
     let n = ts.len();
-    // If no range alters geometry (flaps, tilts, or CoG for unit-rotation RHS),
-    // build and factor the mesh ONCE and reuse it across the entire sweep.
-    let geom_varies = def.ranges.iter().any(|r| {
-        matches!(
-            r.target,
-            ControlTarget::Flap { .. } | ControlTarget::Tilt { .. } | ControlTarget::CogX | ControlTarget::CogZ
-        )
-    });
-    let mut cached_mesh: Option<Mesh> = None;
-    let mut cached_ev_cog: Option<(Vec3, Evaluator<'_>)> = None;
-    if !geom_varies && !ts.is_empty() {
-        let flaps = HashMap::new();
-        let tilts = HashMap::new();
-        let m = build(ctx.plane, ctx.db, &mesh_options(def, &flaps, &tilts))?;
+    // Without a flap or tilt range one mesh serves every point, and one system
+    // every point with the same CoG and compressibility factor.
+    let geom_varies = def.ranges.iter().any(|r| matches!(r.target, ControlTarget::Flap { .. } | ControlTarget::Tilt { .. }));
+    let speed_varies = def.ranges.iter().any(|r| r.target == ControlTarget::Velocity);
+    let fixed_mesh = if geom_varies || ts.is_empty() { None } else { Some(build(ctx.plane, ctx.db, &mesh_options(def, &HashMap::new(), &HashMap::new()))?) };
+    if let Some(m) = &fixed_mesh {
         polar.unknowns = def.method.unknowns(m.panels.len());
-        cached_mesh = Some(m);
     }
-    if let Some(ref mesh) = cached_mesh {
-        let base_cog = if ctx.inertia.mass > 0.0 { ctx.inertia.cog } else { Vec3::ZERO };
-        let ev = Evaluator::new(make_system_with_fuses(def, mesh, base_cog, ctx.c_ref, &ctx.plane.fuses, &prog.sub(0.0, 0.4))?, def, ctx.c_ref);
-        cached_ev_cog = Some((base_cog, ev));
-    }
+    let mut fixed_system: Option<(Vec3, f64, Evaluator<'_>)> = None;
     for (k, &t) in ts.iter().enumerate() {
         prog.check()?;
-        let sub = if cached_ev_cog.is_some() { prog.sub(0.4, 1.0).part(k, n) } else { prog.part(k, n) };
+        let sub = prog.part(k, n);
         sub.stage(format!("Control parameter {t:.3} ({}/{n})", k + 1));
         let v = control_value(def, t, ControlTarget::Velocity).unwrap_or(def.velocity);
         let a = control_value(def, t, ControlTarget::Alpha).unwrap_or(def.alpha);
         let b = control_value(def, t, ControlTarget::Beta).unwrap_or(def.beta);
+        let mach = if speed_varies { system_mach(def, v) } else { def.fluid.mach(def.velocity) };
         let mut inertia = ctx.inertia;
         if let Some(m) = control_value(def, t, ControlTarget::Mass) {
             inertia.mass = m;
@@ -345,16 +375,13 @@ fn run_control(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &(d
             polar.points.push(o);
             Ok(())
         };
-        if let Some((base_cog, ref ev)) = cached_ev_cog {
-            if (cog - base_cog).norm2() < 1e-24 {
-                let o = evaluate(ctx, ev, cog, a, b, v, inertia.mass, &sub)?;
-                finish_point(o, ev, polar)?;
-            } else {
-                let m = cached_mesh.as_ref().unwrap();
-                let ev2 = Evaluator::new(make_system_with_fuses(def, m, cog, ctx.c_ref, &ctx.plane.fuses, &sub.sub(0.0, 0.9))?, def, ctx.c_ref);
-                let o = evaluate(ctx, &ev2, cog, a, b, v, inertia.mass, &sub)?;
-                finish_point(o, &ev2, polar)?;
+        if let Some(mesh) = &fixed_mesh {
+            if fixed_system.as_ref().is_none_or(|s| s.0 != cog || s.1 != mach) {
+                fixed_system = Some((cog, mach, evaluator_at(ctx, mesh, cog, mach, &sub.sub(0.0, 0.9))?));
             }
+            let ev = &fixed_system.as_ref().unwrap().2;
+            let o = evaluate(ctx, ev, cog, a, b, v, inertia.mass, &sub)?;
+            finish_point(o, ev, polar)?;
         } else {
             let mut flaps = HashMap::new();
             let mut tilts = HashMap::new();
@@ -372,7 +399,7 @@ fn run_control(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &(d
             }
             let mesh = build(ctx.plane, ctx.db, &mesh_options(def, &flaps, &tilts))?;
             polar.unknowns = def.method.unknowns(mesh.panels.len());
-            let ev = Evaluator::new(make_system_with_fuses(def, &mesh, cog, ctx.c_ref, &ctx.plane.fuses, &sub.sub(0.0, 0.9))?, def, ctx.c_ref);
+            let ev = evaluator_at(ctx, &mesh, cog, mach, &sub.sub(0.0, 0.9))?;
             let o = evaluate(ctx, &ev, cog, a, b, v, inertia.mass, &sub)?;
             finish_point(o, &ev, polar)?;
         }
@@ -411,8 +438,17 @@ fn run_stability(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &
         let (flaps, tilts) = gain_deflections(def, t);
         let mesh = build(ctx.plane, ctx.db, &mesh_options(def, &flaps, &tilts))?;
         polar.unknowns = def.method.unknowns(mesh.panels.len());
-        let ev = Evaluator::new(make_system_with_fuses(def, &mesh, cog, ctx.c_ref, &ctx.plane.fuses, &sub.sub(0.0, 0.7))?, def, ctx.c_ref);
-        match stability::trim(ctx, &ev, def.beta, &sub)? {
+        // the trim speed sets the compressibility factor, which moves the trim
+        let mut mach = 0.0;
+        let mut ev = evaluator_at(ctx, &mesh, cog, mach, &sub.sub(0.0, 0.7))?;
+        let mut trimmed = stability::trim(ctx, &ev, def.beta, &sub)?;
+        for _ in 0..4 {
+            let Some(m) = trimmed.map(|(_, u0)| system_mach(def, u0)).filter(|&m| m != mach) else { break };
+            mach = m;
+            ev = evaluator_at(ctx, &mesh, cog, mach, &sub.sub(0.7, 0.7))?;
+            trimmed = stability::trim(ctx, &ev, def.beta, &sub)?;
+        }
+        match trimmed {
             Some((alpha, u0)) => {
                 let mut opp = evaluate(ctx, &ev, cog, alpha, def.beta, u0, mass, &sub)?;
                 opp.ctrl = t;
@@ -432,7 +468,7 @@ fn run_stability(ctx: &Ctx, polar: &mut PlanePolar, prog: &Progress, on_point: &
                             let (f2, t2) = gain_deflections(def, t + dt);
                             let r = (|| -> Result<(), PlaneError> {
                                 let m2 = build(ctx.plane, ctx.db, &mesh_options(def, &f2, &t2))?;
-                                let ev2 = Evaluator::new(make_system_with_fuses(def, &m2, cog, ctx.c_ref, &ctx.plane.fuses, &Progress::none())?, def, ctx.c_ref);
+                                let ev2 = evaluator_at(ctx, &m2, cog, mach, &Progress::none())?;
                                 stability::add_control_derivatives(ctx, &ev, &ev2, &mut s, dt, &sub)
                             })();
                             match r {
@@ -536,7 +572,7 @@ mod station_tests {
             ..Default::default()
         };
 
-        // T4 fixed-alpha speed sweep (10, 20, 30 m/s): Slow flight MUST be 10 m/s, Fast glide 30 m/s!
+        // T4 fixed-alpha speed sweep (10, 20, 30 m/s): slow flight is 10 m/s, fast glide 30 m/s
         let t4 = PlanePolar {
             name: "T4".into(),
             plane: "P".into(),

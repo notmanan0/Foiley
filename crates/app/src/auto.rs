@@ -20,7 +20,7 @@ use foiley_core::hash::Hash32;
 use foiley_core::{Progress, Vec3};
 use foiley_foil2d::batch::{re_list_geometric, BatchCase};
 use foiley_foil2d::{AnalysisSettings, Foil, FoilPolar, Sweep};
-use foiley_aero3d::analysis::{make_system, mesh_options, wind_dir, wind_normal, ControlTarget, Ctx, PolarKind, G};
+use foiley_aero3d::analysis::{make_system_at, mesh_options, wind_dir, wind_normal, ControlTarget, Ctx, PolarKind, G};
 use foiley_aero3d::mesh::build;
 use foiley_aero3d::{FamilyId, FoilDb, Method, Plane, PlanePolarDef};
 use std::collections::HashMap;
@@ -194,7 +194,7 @@ fn required_with_progress(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, progr
         if let Some(trim) = def.elevator_trim.filter(|_| elevator.is_some()) {
             trim.validate_mesh(plane, &mesh).map_err(|e| e.to_string())?;
         }
-        let sys = make_system(&pre, &mesh, cog, ctx.c_ref, &progress.part(i, groups.len())).map_err(|e| e.to_string())?;
+        let sys = make_system_at(&pre, &mesh, cog, ctx.c_ref, &plane.fuses, 0.0, &progress.part(i, groups.len())).map_err(|e| e.to_string())?;
         for s in sts {
             let mut alpha = s.alpha;
             if s.trim {
