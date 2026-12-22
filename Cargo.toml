@@ -40,5 +40,14 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
+# CI's test binaries only (.github/workflows/ci.yml, `--profile ci`): the release
+# optimisation level without a fat-LTO link for each of the ~40 of them.
+# What ships stays on fat LTO with one codegen unit (`release`, `dist`).
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug = false
+
 [profile.bench]
 inherits = "release"
