@@ -1,5 +1,6 @@
 //! Project model and file exchange.
 
+use crate::jobs::{read_cad, CadFormat, CadImport, CadSurface};
 use foiley_foil2d::{Foil, FoilPolar};
 use foiley_aero3d::{FoilDb, Plane, PlanePolar};
 use serde::{Deserialize, Serialize};
@@ -246,27 +247,16 @@ impl Project {
     }
 
     /// Add a fuselage from an STL or STEP file to plane `plane`.
-    /// `scale` converts file units to metres (None = automatic: STEP files
-    /// carry their units, STL files are assumed to be in metres).
-    pub fn import_fuselage(&mut self, path: &Path, plane: usize, scale: Option<f64>, target_triangles: usize) -> Result<String, String> {
-        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let (mut tris, mut notes) = match ext.as_str() {
-            "stl" => (foiley_aero3d::cad::read_stl(&std::fs::read(path).map_err(|e| e.to_string())?)?, vec![]),
-            "step" | "stp" => crate::companion::step_triangles(path, target_triangles, &foiley_core::Progress::none())?,
-            _ => return Err("fuselage files must be .stl, .step or .stp".into()),
-        };
-        if let Some(s) = scale {
-            for t in &mut tris {
-                for p in t.iter_mut() {
-                    *p = *p * s;
-                }
-            }
-            notes.push(format!("scaled by {s}"));
-        }
-        let n = tris.len();
+    /// `unit` is as in [`crate::jobs::CadImport`].
+    pub fn import_fuselage(&mut self, path: &Path, plane: usize, unit: Option<f64>, target_triangles: usize) -> Result<String, String> {
+        let format = CadFormat::from_path(path).ok_or("fuselage files must be .stl, .step or .stp")?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Fuselage".into());
+        let req = CadImport { name: name.clone(), format, bytes, unit, target_triangles, body: 0 };
+        let CadSurface { triangles, notes, warnings } = read_cad(&req, &foiley_core::Progress::none())?;
+        let n = triangles.len();
         let pl = self.planes.get_mut(plane).ok_or("no such plane")?;
-        let f = foiley_aero3d::Fuse::from_triangles(&name, tris, 0.0);
+        let f = foiley_aero3d::Fuse::from_triangles(&name, triangles, 0.0);
         let len = f.length();
         pl.fuses.clear();
         pl.fuses.push(f);
@@ -274,7 +264,7 @@ impl Project {
         if n > 6000 {
             msg.push_str(" (large: panel analyses will be slow; consider a coarser export)");
         }
-        for nt in notes {
+        for nt in notes.into_iter().chain(warnings) {
             msg.push_str(&format!("; {nt}"));
         }
         Ok(msg)

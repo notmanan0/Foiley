@@ -77,9 +77,9 @@ pub struct CadImport {
     pub name: String,
     pub format: CadFormat,
     pub bytes: Vec<u8>,
-    /// extra factor to metres applied after reading (1 = automatic: STEP
-    /// files carry their units, STL files are taken as metres)
-    pub scale: f64,
+    /// metres per file unit (None = automatic: the unit a STEP file
+    /// declares; STL files declare none and are read as metres)
+    pub unit: Option<f64>,
     /// approximate triangle count for STEP tessellation
     pub target_triangles: usize,
     /// index of the plane body (`Plane::fuses`) to replace; the length of
@@ -95,6 +95,8 @@ pub struct CadImportResult {
     pub triangles: Vec<Tri>,
     /// reader notes (also logged on the job)
     pub notes: Vec<String>,
+    /// what the user should check (also logged on the job)
+    pub warnings: Vec<String>,
 }
 
 impl CadImportResult {
@@ -109,7 +111,10 @@ impl CadImportResult {
         let mass = plane.fuses.get(self.body).map(|f| f.mass).unwrap_or(0.0);
         let nt = self.triangles.len();
         let f = Fuse::from_triangles(&self.name, self.triangles, mass);
-        let msg = format!("body {} '{}': {} triangles, length {:.3} m", self.body + 1, self.name, nt, f.length());
+        let mut msg = format!("body {} '{}': {} triangles, length {:.3} m", self.body + 1, self.name, nt, f.length());
+        for w in &self.warnings {
+            msg.push_str(&format!("; {w}"));
+        }
         if self.body == n {
             plane.fuses.push(f);
         } else {
@@ -119,29 +124,57 @@ impl CadImportResult {
     }
 }
 
+/// Metres per unit from a name (m, mm, cm, in, ft) or a number; None for "auto".
+pub fn parse_unit(unit: &str) -> Result<Option<f64>, String> {
+    Ok(Some(match unit.trim().to_lowercase().as_str() {
+        "auto" | "" => return Ok(None),
+        "m" => 1.0,
+        "cm" => 1e-2,
+        "mm" => 1e-3,
+        "in" | "inch" => 0.0254,
+        "ft" | "foot" => 0.3048,
+        s => s.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0).ok_or_else(|| format!("unknown unit '{unit}' (auto, m, mm, cm, in, ft or metres per unit)"))?,
+    }))
+}
+
+/// A CAD surface in metres.
+pub struct CadSurface {
+    pub triangles: Vec<Tri>,
+    pub notes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Read and tessellate a CAD body (the work of a [`JobKind::CadImport`] job).
-pub fn read_cad(req: &CadImport, p: &Progress) -> Result<(Vec<Tri>, Vec<String>), String> {
+pub fn read_cad(req: &CadImport, p: &Progress) -> Result<CadSurface, String> {
     p.check().map_err(|e| e.to_string())?;
-    let (mut tris, mut notes) = match req.format {
-        CadFormat::Stl => (foiley_aero3d::cad::read_stl(&req.bytes)?, vec![]),
+    if let Some(u) = req.unit.filter(|u| !(u.is_finite() && *u > 0.0)) {
+        return Err(format!("bad unit {u}"));
+    }
+    let mut warnings = vec![];
+    let (triangles, notes) = match req.format {
+        CadFormat::Stl => {
+            let mut tris = foiley_aero3d::cad::read_stl(&req.bytes)?;
+            if let Some(u) = req.unit {
+                tris.iter_mut().flatten().for_each(|v| *v = *v * u);
+            } else {
+                let (lo, hi) = foiley_aero3d::cad::bbox(&tris);
+                let l = hi.x - lo.x;
+                warnings.push(format!(
+                    "STL files do not say their unit: read as metres, {l:.3} m long. If that is wrong, choose the unit (mm gives {:.3} m, cm {:.3} m, inches {:.3} m, feet {:.3} m)",
+                    l * 1e-3,
+                    l * 1e-2,
+                    l * 0.0254,
+                    l * 0.3048
+                ));
+            }
+            (tris, vec![])
+        }
         CadFormat::Step => {
-            crate::companion::step_triangles_from_bytes(&req.bytes, req.target_triangles.max(1), p).map_err(|e| if p.is_cancelled() { "cancelled by user".to_string() } else { e })?
+            crate::companion::step_triangles_from_bytes(&req.bytes, req.target_triangles.max(1), req.unit, p).map_err(|e| if p.is_cancelled() { "cancelled by user".to_string() } else { e })?
         }
     };
     p.check().map_err(|e| e.to_string())?;
-    if !(req.scale.is_finite() && req.scale > 0.0) {
-        return Err(format!("bad unit scale {}", req.scale));
-    }
-    if req.scale != 1.0 {
-        for t in &mut tris {
-            for v in t.iter_mut() {
-                *v = *v * req.scale;
-            }
-        }
-        notes.push(format!("scaled by {}", req.scale));
-    }
-    notes.push(format!("{} triangles", tris.len()));
-    Ok((tris, notes))
+    Ok(CadSurface { triangles, notes, warnings })
 }
 
 impl JobKind {
@@ -330,10 +363,7 @@ impl JobManager {
                             JobStatus::Done
                         }
                     }
-                    Ok(Err(e)) if j.progress.is_cancelled() => {
-                        let _ = e;
-                        JobStatus::Cancelled
-                    }
+                    Ok(Err(_)) if j.progress.is_cancelled() => JobStatus::Cancelled,
                     Ok(Err(e)) => JobStatus::Failed(e),
                     Err(p) => {
                         let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());
@@ -442,12 +472,16 @@ fn execute(job: &Job, kind: JobKind, notify: &Notify) -> Result<JobOutput, Strin
         }
         JobKind::CadImport(req) => {
             p.stage(format!("Reading {}", req.name));
-            let (triangles, notes) = read_cad(&req, p)?;
+            let CadSurface { triangles, notes, warnings } = read_cad(&req, p)?;
             for n in &notes {
                 p.info(format!("{}: {n}", req.name));
             }
+            p.info(format!("{}: {} triangles", req.name, triangles.len()));
+            for w in &warnings {
+                p.warn(format!("{}: {w}", req.name));
+            }
             p.set(1.0);
-            Ok(JobOutput::CadImport(CadImportResult { body: req.body, name: req.name, triangles, notes }))
+            Ok(JobOutput::CadImport(CadImportResult { body: req.body, name: req.name, triangles, notes, warnings }))
         }
         JobKind::Mesh { plane, db, options } => {
             p.stage("Meshing");

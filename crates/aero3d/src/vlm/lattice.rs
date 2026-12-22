@@ -2,47 +2,7 @@ use crate::mesh::Mesh;
 use foiley_core::Vec3;
 use std::f64::consts::PI;
 
-
 pub(super) const FOUR_PI: f64 = 4.0 * PI;
-
-#[cfg(test)]
-mod junction_tests {
-    use super::*;
-    use crate::{foildb::FoilDb, geom::Plane, mesh::{build, MeshOptions}};
-
-    #[test]
-    fn leishman_wake_retains_the_analytic_velocity_at_one_core_radius() {
-        let a = -Vec3::Y;
-        let b = Vec3::Y;
-        let far_downstream = Vec3::X * 1e6;
-        let velocity = leishman_horseshoe(far_downstream, a, b, 1.0);
-        // Two opposite trailing legs each contribute 1/(2*pi*sqrt(2)).
-        assert!((velocity.z + 1.0 / (PI * 2.0_f64.sqrt())).abs() < 1e-10);
-        assert!(leishman_horseshoe(a, a, b, 1.0).is_finite());
-        let p = Vec3::new(0.3, 0.1, -0.7);
-        let finite = leishman_horseshoe(p, a, b, 0.1);
-        assert!((finite + leishman_horseshoe(p, b, a, 0.1)).norm() < 1e-14);
-        let filament = segment(p, a, b, 0.0) + semi_infinite(p, b, Vec3::X, 0.0)
-            - semi_infinite(p, a, Vec3::X, 0.0);
-        assert!((leishman_horseshoe(p, a, b, 1e-8) - filament).norm() < 1e-14);
-    }
-
-    #[test]
-    fn nearby_foreign_collocation_point_has_bounded_influence() {
-        let plane = Plane::default_plane("flat", "flat");
-        let options = MeshOptions { allow_missing_foils: true, ..Default::default() };
-        let mut mesh = build(&plane, &FoilDb::new(), &options).unwrap();
-        let source = &mesh.panels[0];
-        let i = mesh.panels.iter().position(|p| p.wing != source.wing).unwrap();
-        let probe = (source.va + source.vb) * 0.5 + Vec3::Z * 1e-6;
-        mesh.panels[i].ctrl = probe;
-        for rings in [false, true] {
-            let lattice = Lattice::new(&mesh, rings, None);
-            assert_eq!(lattice.control_velocity(0, 0), lattice.element_velocity(0, mesh.panels[0].ctrl, false));
-            assert!(lattice.control_velocity(0, i).norm() < 0.01 * lattice.element_velocity(0, probe, false).norm());
-        }
-    }
-}
 
 /// Velocity induced at `p` by a straight vortex segment a->b of unit
 /// circulation (Biot-Savart), with a small viscous core `rc`.
@@ -134,13 +94,6 @@ pub fn leishman_horseshoe(p: Vec3, start: Vec3, end: Vec3, radius: f64) -> Vec3 
     pg_horseshoe(p, start, end, radius.max(0.0), 1.0, true)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Ground {
-    None,
-    /// ground plane at z = -height (mirror image with reversed circulation)
-    Ground { height_mm: i64 },
-}
-
 /// The vortex elements of a thin mesh.
 #[derive(Clone)]
 pub struct Lattice<'a> {
@@ -192,14 +145,14 @@ impl<'a> Lattice<'a> {
     }
 
     #[inline]
-    pub(super) fn source_cross_core(&self, j: usize) -> f64 {
+    fn source_cross_core(&self, j: usize) -> f64 {
         let source = &self.mesh.panels[j];
         let width = source.vb - source.va;
         self.rc.max(2.0 * width.y.hypot(width.z))
     }
 
     #[inline]
-    fn collocation_core(&self, j: usize, i: usize) -> f64 {
+    pub(super) fn collocation_core(&self, j: usize, i: usize) -> f64 {
         if self.mesh.panels[j].wing == self.mesh.panels[i].wing {
             self.rc
         } else {
@@ -216,12 +169,23 @@ impl<'a> Lattice<'a> {
         self.with_ground_fn(p, |q| self.element_velocity_free(j, q, wake_only, rc))
     }
 
+    /// Prandtl-Glauert coordinates of `q`: x stretched by 1 / beta.
+    #[inline]
+    pub(super) fn pg_point(&self, q: Vec3) -> Vec3 {
+        if self.beta < 1.0 { Vec3::new(q.x / self.beta, q.y, q.z) } else { q }
+    }
+
+    /// Physical velocity of a velocity evaluated in Prandtl-Glauert coordinates.
+    #[inline]
+    pub(super) fn pg_velocity(&self, v: Vec3) -> Vec3 {
+        if self.beta < 1.0 { Vec3::new(v.x / self.beta, v.y, v.z) } else { v }
+    }
+
     fn element_velocity_free(&self, j: usize, p: Vec3, wake_only: bool, rc: f64) -> Vec3 {
         let pj = &self.mesh.panels[j];
         let (va, vb) = (pj.va, pj.vb);
-        let inv_b = 1.0 / self.beta;
-        let pg_pt = |q: Vec3| if self.beta < 1.0 { Vec3::new(q.x * inv_b, q.y, q.z) } else { q };
-        let pg_vel = |v: Vec3| if self.beta < 1.0 { Vec3::new(v.x * inv_b, v.y, v.z) } else { v };
+        let pg_pt = |q: Vec3| self.pg_point(q);
+        let pg_vel = |v: Vec3| self.pg_velocity(v);
         let pp = pg_pt(p);
         let (pva, pvb) = (pg_pt(va), pg_pt(vb));
         let d = Vec3::X;
@@ -252,17 +216,11 @@ impl<'a> Lattice<'a> {
         pg_vel(v)
     }
 
-    /// Bound-midpoint velocity of element `j` at `p`, excluding the singular self-bound segment when `exclude_bound` is true.
-    pub(super) fn bound_midpoint_velocity(&self, j: usize, p: Vec3, rc: f64, exclude_bound: bool) -> Vec3 {
-        let mut v = self.element_velocity_with_core(j, p, false, rc);
-        if exclude_bound {
-            let pj = &self.mesh.panels[j];
-            let inv_b = 1.0 / self.beta;
-            let pg_pt = |q: Vec3| if self.beta < 1.0 { Vec3::new(q.x * inv_b, q.y, q.z) } else { q };
-            let bs = segment(pg_pt(p), pg_pt(pj.va), pg_pt(pj.vb), rc);
-            v -= if self.beta < 1.0 { Vec3::new(bs.x * inv_b, bs.y, bs.z) } else { bs };
-        }
-        v
+    /// Velocity at `p` of element `j`'s own bound segment alone, without its
+    /// ground image.
+    pub(super) fn own_bound_velocity(&self, j: usize, p: Vec3) -> Vec3 {
+        let pj = &self.mesh.panels[j];
+        self.pg_velocity(segment(self.pg_point(p), self.pg_point(pj.va), self.pg_point(pj.vb), self.rc))
     }
 
     /// Net bound circulation on the 1/4-chord segment of each panel.
@@ -300,3 +258,41 @@ impl<'a> Lattice<'a> {
     }
 }
 
+#[cfg(test)]
+mod junction_tests {
+    use super::*;
+    use crate::{foildb::FoilDb, geom::Plane, mesh::{build, MeshOptions}};
+
+    #[test]
+    fn leishman_wake_retains_the_analytic_velocity_at_one_core_radius() {
+        let a = -Vec3::Y;
+        let b = Vec3::Y;
+        let far_downstream = Vec3::X * 1e6;
+        let velocity = leishman_horseshoe(far_downstream, a, b, 1.0);
+        // Two opposite trailing legs each contribute 1/(2*pi*sqrt(2)).
+        assert!((velocity.z + 1.0 / (PI * 2.0_f64.sqrt())).abs() < 1e-10);
+        assert!(leishman_horseshoe(a, a, b, 1.0).is_finite());
+        let p = Vec3::new(0.3, 0.1, -0.7);
+        let finite = leishman_horseshoe(p, a, b, 0.1);
+        assert!((finite + leishman_horseshoe(p, b, a, 0.1)).norm() < 1e-14);
+        let filament = segment(p, a, b, 0.0) + semi_infinite(p, b, Vec3::X, 0.0)
+            - semi_infinite(p, a, Vec3::X, 0.0);
+        assert!((leishman_horseshoe(p, a, b, 1e-8) - filament).norm() < 1e-14);
+    }
+
+    #[test]
+    fn nearby_foreign_collocation_point_has_bounded_influence() {
+        let plane = Plane::default_plane("flat", "flat");
+        let options = MeshOptions { allow_missing_foils: true, ..Default::default() };
+        let mut mesh = build(&plane, &FoilDb::new(), &options).unwrap();
+        let source = &mesh.panels[0];
+        let i = mesh.panels.iter().position(|p| p.wing != source.wing).unwrap();
+        let probe = (source.va + source.vb) * 0.5 + Vec3::Z * 1e-6;
+        mesh.panels[i].ctrl = probe;
+        for rings in [false, true] {
+            let lattice = Lattice::new(&mesh, rings, None);
+            assert_eq!(lattice.control_velocity(0, 0), lattice.element_velocity(0, mesh.panels[0].ctrl, false));
+            assert!(lattice.control_velocity(0, i).norm() < 0.01 * lattice.element_velocity(0, probe, false).norm());
+        }
+    }
+}

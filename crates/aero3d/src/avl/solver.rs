@@ -12,10 +12,10 @@ use std::f64::consts::PI;
 
 /// Pre-factored AVL aerodynamic influence system.
 ///
-/// Solves all `6` flow/rate unit RHS + `N_ctrl` control-deflection unit RHS +
-/// `N_des` design-variable unit RHS against ONE single LU factorization, AND
-/// caches the bound-midpoint induced velocity operator so Kutta-Joukowski force
-/// and moment integration includes `V_ind` (matching AVL 3.52 `Cnp` and `Cnr`).
+/// One LU factorisation gives the unit solutions of the six flow and rate
+/// components, of every control and of every design variable, together with the
+/// velocities they induce at the bound midpoints, which the Kutta-Joukowski
+/// forces and moments need (AVL's `Cnp` and `Cnr`).
 pub struct AvlSystem {
     pub lat: AvlLattice,
     /// Factored AIC matrix kept for discrete adjoints (`Lu::solve_transpose`) & custom RHS
@@ -26,11 +26,9 @@ pub struct AvlSystem {
     pub unit_ctrl: Vec<Vec<f64>>,
     /// Unit vortex circulations per unit of each design variable
     pub unit_design: Vec<Vec<f64>>,
-    /// Cached bound-midpoint unit induced velocity `bind_v[j * n + i]` = velocity
-    /// at bound midpoint `i` due to unit horseshoe `j` (column-major for cache-friendly GEMV).
-    bind_vx: Vec<f64>,
-    bind_vy: Vec<f64>,
-    bind_vz: Vec<f64>,
+    /// Velocity at every bound midpoint per unit of `[u, v, w, p, q, r]`, then
+    /// of each control and design variable; slender bodies included
+    unit_velocity: Vec<Vec<Vec3>>,
 }
 
 /// Complete aerodynamic solution at one operating state `(alpha, beta, p, q, r, d, g)`.
@@ -157,61 +155,23 @@ pub struct AvlState {
 }
 
 impl AvlSystem {
-    /// Assemble the AIC + bound-midpoint velocity operator, LU-factor ONCE, and
-    /// solve all `6 + N_ctrl + N_des` unit solutions in parallel.
+    /// Assemble and factor the influence matrix and solve for all unit solutions.
     pub fn build(lat: AvlLattice, prog: &Progress) -> Result<Self, String> {
         let n = lat.vortices.len();
         let nc = lat.control_names.len();
         let nd = lat.design_names.len();
 
-        // Pack SoA target arrays for cache-friendly inner loops
-        let ctrl_pts: Vec<Vec3> = lat.vortices.iter().map(|v| v.ctrl).collect();
-        let normals: Vec<Vec3> = lat.vortices.iter().map(|v| v.normal).collect();
-        let vmids: Vec<Vec3> = lat.vortices.iter().map(|v| v.vmid).collect();
-        let comps: Vec<usize> = lat.vortices.iter().map(|v| v.component).collect();
-
-        prog.stage(format!("AVL: building {n} x {n} AIC and bound-midpoint operators"));
-        let mut a = DenseMatrix::zeros(n, n);
-        let mut bind_vx = vec![0.0f64; n * n];
-        let mut bind_vy = vec![0.0f64; n * n];
-        let mut bind_vz = vec![0.0f64; n * n];
-
-        // Parallel column fill for AIC and bound-midpoint induced velocity
-        let bvx_ptr = bind_vx.as_mut_ptr() as usize;
-        let bvy_ptr = bind_vy.as_mut_ptr() as usize;
-        let bvz_ptr = bind_vz.as_mut_ptr() as usize;
-        a.data.par_chunks_mut(n).enumerate().for_each(|(j, col)| {
+        let core = |j: usize, i: usize| {
             let vj = &lat.vortices[j];
-            let c_same = lat.rc_base;
-            let c_cross = lat.rc_base.max(vj.core_cross);
-            // SAFETY: each column `j` writes strictly disjoint slice `[j*n .. (j+1)*n]`.
-            let (col_vx, col_vy, col_vz) = unsafe {
-                (
-                    std::slice::from_raw_parts_mut((bvx_ptr as *mut f64).add(j * n), n),
-                    std::slice::from_raw_parts_mut((bvy_ptr as *mut f64).add(j * n), n),
-                    std::slice::from_raw_parts_mut((bvz_ptr as *mut f64).add(j * n), n),
-                )
-            };
-            for i in 0..n {
-                let rc = if vj.component == comps[i] { c_same } else { c_cross };
-                let vel_c = lat.horseshoe_velocity(j, ctrl_pts[i], rc);
-                col[i] = vel_c.dot(normals[i]);
+            if vj.component == lat.vortices[i].component { lat.rc_base } else { lat.rc_base.max(vj.core_cross) }
+        };
 
-                // Bound-midpoint induced velocity (exclude self bound filament singularity; keep wake/images)
-                let vel_b = if i == j {
-                    // Self-induced velocity from wake legs + images only
-                    let wake_self = pg_horseshoe(vmids[i], vj.va, vj.vb, rc, lat.beta_pg, !vj.no_wake)
-                        - pg_horseshoe(vmids[i], vj.va, vj.vb, rc, lat.beta_pg, false);
-                    // Add symmetry images of full horseshoe
-                    let full_minus_direct = lat.horseshoe_velocity(j, vmids[i], rc)
-                        - pg_horseshoe(vmids[i], vj.va, vj.vb, rc, lat.beta_pg, !vj.no_wake);
-                    wake_self + full_minus_direct
-                } else {
-                    lat.horseshoe_velocity(j, vmids[i], rc)
-                };
-                col_vx[i] = vel_b.x;
-                col_vy[i] = vel_b.y;
-                col_vz[i] = vel_b.z;
+        prog.stage(format!("AVL: building {n} x {n} influence matrix"));
+        let mut a = DenseMatrix::zeros(n, n);
+        a.fill_columns_par(|j, col| {
+            for (i, c) in col.iter_mut().enumerate() {
+                let vi = &lat.vortices[i];
+                *c = lat.horseshoe_velocity(j, vi.ctrl, core(j, i)).dot(vi.normal);
             }
         });
 
@@ -255,7 +215,32 @@ impl AvlSystem {
         let unit_ctrl: Vec<Vec<f64>> = (0..nc).map(|k| rhs.col(6 + k).to_vec()).collect();
         let unit_design: Vec<Vec<f64>> = (0..nd).map(|k| rhs.col(6 + nc + k).to_vec()).collect();
 
-        Ok(AvlSystem { lat, lu, unit_flow, unit_ctrl, unit_design, bind_vx, bind_vy, bind_vz })
+        let by_target: Vec<Vec<Vec3>> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let mid = lat.vortices[i].vmid;
+                let mut v = vec![Vec3::ZERO; nrhs];
+                for j in 0..n {
+                    let mut unit = lat.horseshoe_velocity(j, mid, core(j, i));
+                    if i == j {
+                        // singular at its own midpoint; its wake and images stay
+                        let vj = &lat.vortices[j];
+                        unit -= pg_horseshoe(mid, vj.va, vj.vb, core(j, j), lat.beta_pg, false);
+                    }
+                    for (k, vk) in v.iter_mut().enumerate() {
+                        *vk += unit * rhs.at(j, k);
+                    }
+                }
+                for (k, &ek) in e.iter().enumerate() {
+                    v[k] += lat.body_velocity(mid, ek, Vec3::ZERO);
+                    v[3 + k] += lat.body_velocity(mid, Vec3::ZERO, ek);
+                }
+                v
+            })
+            .collect();
+        let unit_velocity = (0..nrhs).map(|k| by_target.iter().map(|v| v[k]).collect()).collect();
+
+        Ok(AvlSystem { lat, lu, unit_flow, unit_ctrl, unit_design, unit_velocity })
     }
 
     /// Freestream unit vector and angular rate vector (at unit airspeed `V = 1`)
@@ -301,29 +286,21 @@ impl AvlSystem {
         let (vinf, omega) = self.flow_vectors(st);
         let gamma = self.solve_gamma(st);
 
-        // Compute bound-midpoint induced velocities via cached column-major GEMV:
-        // V_ind[i] = sum_j bind_v[j*n + i] * gamma[j]
-        let mut vind_x = vec![0.0f64; n];
-        let mut vind_y = vec![0.0f64; n];
-        let mut vind_z = vec![0.0f64; n];
-        for (j, &gj) in gamma.iter().enumerate() {
-            if gj == 0.0 {
-                continue;
-            }
-            let base = j * n;
-            let bx = &self.bind_vx[base..base + n];
-            let by = &self.bind_vy[base..base + n];
-            let bz = &self.bind_vz[base..base + n];
-            for i in 0..n {
-                vind_x[i] += bx[i] * gj;
-                vind_y[i] += by[i] * gj;
-                vind_z[i] += bz[i] * gj;
+        // velocity induced at the bound midpoints
+        let mut induced = vec![Vec3::ZERO; n];
+        let flow = [vinf.x, vinf.y, vinf.z, omega.x, omega.y, omega.z];
+        let setting = |v: &[f64], count: usize| (0..count).map(|k| v.get(k).copied().unwrap_or(0.0)).collect::<Vec<f64>>();
+        let state = flow.into_iter().chain(setting(&st.controls, lat.control_names.len())).chain(setting(&st.designs, lat.design_names.len()));
+        for (c, unit) in state.zip(&self.unit_velocity) {
+            if c != 0.0 {
+                for (v, u) in induced.iter_mut().zip(unit) {
+                    *v += *u * c;
+                }
             }
         }
 
         // Stability / wind axes: wd along freestream, ws right, wn lift (up)
         let a = st.alpha_deg * PI / 180.0;
-        let b = st.beta_deg * PI / 180.0;
         let wd = vinf.normalized();
         let wn = Vec3::new(-a.sin(), 0.0, a.cos());
         let ws = wn.cross(wd).normalized();
@@ -332,19 +309,19 @@ impl AvlSystem {
         let qsc = qs * lat.cref.max(1e-12);
         let qsb = qs * lat.bref.max(1e-12);
 
-        // Element Kutta-Joukowski forces (including V_ind & slender-body velocity!)
+        // Element Kutta-Joukowski forces (induced and slender-body velocities included)
         let mut elem_forces = Vec::with_capacity(n);
         let mut elem_fvec = Vec::with_capacity(n);
         let mut f_tot = Vec3::ZERO;
         let mut m_tot = Vec3::ZERO;
+        let (mut f_body, mut m_body) = (Vec3::ZERO, Vec3::ZERO);
         let mut surf_f = vec![Vec3::ZERO; lat.surface_names.len()];
         let mut surf_m = vec![Vec3::ZERO; lat.surface_names.len()];
         let mut surf_area = vec![0.0f64; lat.surface_names.len()];
         let mut hm_acc = vec![0.0f64; lat.control_names.len()];
 
         for (i, v) in lat.vortices.iter().enumerate() {
-            let v_body = lat.body_velocity(v.vmid, vinf, omega);
-            let v_tot = vinf - omega.cross(v.vmid - lat.ref_xyz) + Vec3::new(vind_x[i], vind_y[i], vind_z[i]) + v_body;
+            let v_tot = vinf - omega.cross(v.vmid - lat.ref_xyz) + induced[i];
             let dl = v.vb - v.va;
             // Kutta-Joukowski force per unit density: F = Gamma * (V_tot x dl)
             // Note: in our orientation dl runs left->right (+Y), V_tot runs +X, so V_tot x dl points +Z (lift)
@@ -395,8 +372,8 @@ impl AvlSystem {
             bm_sum[seg.body] += mb;
             blen[seg.body] += seg.length;
             bvol[seg.body] += seg.area_mid * seg.length;
-            f_tot += fb;
-            m_tot += mb;
+            f_body += fb;
+            m_body += mb;
         }
         for (bi, name) in lat.body_names.iter().enumerate() {
             let f = bf_sum[bi];
@@ -545,13 +522,22 @@ impl AvlSystem {
             }
         }
 
-        // Totals (double if IYsym != None and half-span model)
-        let sym_mult = if lat.iysym == SymFlag::Symmetric { 2.0 } else { 1.0 };
-        let cl = sym_mult * f_tot.dot(wn) / qs;
-        let cy = sym_mult * f_tot.dot(ws) / qs;
-        let cdi_nf = sym_mult * f_tot.dot(wd) / qs;
+        // A symmetric half model stands for both halves of the lifting surfaces:
+        // the image doubles x, z and pitch and cancels y, roll and yaw.  Bodies
+        // lie on the symmetry plane and are already whole.
+        let mirrored = lat.iysym == SymFlag::Symmetric;
+        let sym_mult = if mirrored { 2.0 } else { 1.0 };
+        if mirrored {
+            f_tot = Vec3::new(2.0 * f_tot.x, 0.0, 2.0 * f_tot.z);
+            m_tot = Vec3::new(0.0, 2.0 * m_tot.y, 0.0);
+            f_ff_side = 0.0;
+        }
+        f_tot += f_body;
+        m_tot += m_body;
+        let cl = f_tot.dot(wn) / qs;
+        let cy = f_tot.dot(ws) / qs;
         let cl_ff = sym_mult * f_ff_lift / qs;
-        let cy_ff = sym_mult * f_ff_side / qs;
+        let cy_ff = f_ff_side / qs;
         let cd_ff = (sym_mult * f_ff_drag / qs).max(0.0);
         let ar = lat.bref * lat.bref / lat.sref.max(1e-12);
         let oswald_e = if cd_ff > 1e-12 { (cl_ff * cl_ff + cy_ff * cy_ff) / (PI * ar * cd_ff) } else { 0.0 };
@@ -559,11 +545,11 @@ impl AvlSystem {
         let cd = cd_ff + cdv;
 
         // Body-axis & stability-axis moments (AVL sign convention: +Cl roll right-wing-down = -Mx_geom, +Cm nose-up = +My_geom, +Cn nose-right = -Mz_geom)
-        let cx = -sym_mult * f_tot.x / qs;
-        let cz = -sym_mult * f_tot.z / qs;
-        let cl_body = -sym_mult * m_tot.x / qsb;
-        let cm_body = sym_mult * m_tot.y / qsc;
-        let cn_body = -sym_mult * m_tot.z / qsb;
+        let cx = -f_tot.x / qs;
+        let cz = -f_tot.z / qs;
+        let cl_body = -m_tot.x / qsb;
+        let cm_body = m_tot.y / qsc;
+        let cn_body = -m_tot.z / qsb;
         let cl_mom = cl_body * a.cos() + cn_body * a.sin();
         let cm_mom = cm_body;
         let cn_mom = -cl_body * a.sin() + cn_body * a.cos();
@@ -597,7 +583,6 @@ impl AvlSystem {
             .map(|(k, name)| HingeMoment { name: name.clone(), c_hinge: hm_acc[k] / qsc })
             .collect();
 
-        let _ = (b, cdi_nf);
         AvlSolution {
             alpha_deg: st.alpha_deg,
             beta_deg: st.beta_deg,
@@ -633,10 +618,9 @@ impl AvlSystem {
         }
     }
 
-    /// Solve the discrete adjoint equation `A^T lambda = dJ_dgamma` in O(N^2)
-    /// reusing the already-factored LU (`Lu::solve_transpose`).
-    /// Gives exact sensitivities of any aerodynamic objective `J` w.r.t. all
-    /// panel normal/twist/camber/control variables in ONE back-substitution!
+    /// Solve the discrete adjoint equation `A^T lambda = dJ_dgamma` with the
+    /// factored matrix.  `lambda` gives the sensitivity of the objective `J`
+    /// to every panel's boundary condition.
     pub fn solve_adjoint(&self, dj_dgamma: &[f64]) -> Vec<f64> {
         let mut lambda = dj_dgamma.to_vec();
         self.lu.solve_transpose(&mut lambda);

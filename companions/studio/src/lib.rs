@@ -23,7 +23,7 @@ use foiley_foil2d::analysis::PointDetail;
 use foiley_aero3d::provenance::RenamedLabels;
 use foiley_aero3d::{FoilDb, Plane, PlanePolar, PlanePolarDef};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ impl Module {
         (Module::FoilDesign, "Foil design", "Create and modify airfoils: NACA, flaps, thickness, camber, LE radius, TE gap, paneling, interpolation"),
         (Module::FoilAnalysis, "2D analysis", "XFoil viscous/inviscid analysis: polars (types 1-4, 6), single points with Cp and boundary layer, batch polar meshes"),
         (Module::PlaneDesign, "Plane design", "Wings, sections, fuselage, masses; geometry, reference dimensions and inertia"),
-        (Module::PlaneAnalysis, "3D analysis", "LLT, VLM and 3D panel analyses (polar types 1-8), span distributions, Cp"),
+        (Module::PlaneAnalysis, "3D analysis", "VLM and 3D panel analyses (polar types 1-9), span distributions, Cp"),
         (Module::Stability, "Stability", "Trimmed stability: derivatives, modes, root locus, time responses"),
     ];
 }
@@ -385,6 +385,14 @@ impl App {
         self.log.push(LogLine { level: if error { LogLevel::Error } else { LogLevel::Info }, text: m.clone(), job: String::new() });
         self.toast = Some((m, Instant::now(), error));
     }
+
+    /// Write an exported file and report the outcome.
+    fn export(&mut self, path: &Path, bytes: impl AsRef<[u8]>) {
+        match std::fs::write(path, bytes) {
+            Ok(()) => self.notify(format!("wrote {}", path.display()), false),
+            Err(e) => self.notify(format!("{}: {e}", path.display()), true),
+        }
+    }
 }
 
 /// What Foiley Studio opens at start-up (`foiley studio --help`).
@@ -643,7 +651,7 @@ mod review_regressions {
         let target = PolarTarget::new(&plane);
         app.apply_output(old, "old chain", Pending::AutoPolarsThen(Box::new((plane, PlanePolarDef::default(), target))), JobOutput::Batch(vec![polar]));
         app.apply_output(old, "old point", Pending::FoilPoint, JobOutput::FoilPoint(Some(PointDetail::default())));
-        app.apply_output(old, "old CAD", Pending::CadImport { plane: "successor".into() }, JobOutput::CadImport(foiley_app::CadImportResult { body: 0, name: "stale".into(), triangles: vec![], notes: vec![] }));
+        app.apply_output(old, "old CAD", Pending::CadImport { plane: "successor".into() }, JobOutput::CadImport(foiley_app::CadImportResult { body: 0, name: "stale".into(), triangles: vec![], notes: vec![], warnings: vec![] }));
         assert!(app.project.foil_polars.is_empty());
         assert!(app.jobs.jobs().is_empty(), "an old automatic batch must not launch a 3D successor job");
         assert!(app.details.is_empty());

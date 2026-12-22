@@ -18,6 +18,9 @@ pub struct AvlDerivatives {
     pub cl_a: f64,
     pub cma: f64,
     pub cna: f64,
+    /// `dCD/dalpha` (Trefftz-plane induced plus profile drag)
+    #[serde(default)]
+    pub cda: f64,
     pub clb_l: f64, // CLb
     pub cyb: f64,
     pub clb: f64,   // Clb (dihedral effect)
@@ -63,7 +66,8 @@ pub struct ControlDeriv {
 }
 
 /// Solve an AVL `RunCase` with arbitrary coupled `constraints` via Newton iteration
-/// on the superposed `AvlSystem` (zero LU refactors!).
+/// on the superposed `AvlSystem`; the matrix is not factored again.
+/// An iteration that does not reach the constraints is an error.
 pub fn solve_run_case(sys: &AvlSystem, case: &RunCase) -> Result<(AvlState, AvlSolution), String> {
     let lat = &sys.lat;
     let nc = lat.control_names.len();
@@ -180,11 +184,11 @@ pub fn solve_run_case(sys: &AvlSystem, case: &RunCase) -> Result<(AvlState, AvlS
         }
     };
 
-    // Coupled Newton iteration on the m x m trim system (each eval is O(N^2) GEMV, <0.1 ms)
-    for _iter in 0..25 {
+    let mut max_r = 0.0f64;
+    for _ in 0..25 {
         let sol = sys.evaluate(&st);
         let mut r = vec![0.0; m];
-        let mut max_r = 0.0f64;
+        max_r = 0.0;
         for i in 0..m {
             r[i] = residual(&st, &sol, active_cons[i]);
             max_r = max_r.max(r[i].abs());
@@ -224,13 +228,11 @@ pub fn solve_run_case(sys: &AvlSystem, case: &RunCase) -> Result<(AvlState, AvlS
             set_var(&mut st, &active_vars[j], v0 + relax * rhs[j]);
         }
     }
-    let sol = sys.evaluate(&st);
-    Ok((st, sol))
+    Err(format!("AVL OPER trim: constraints not met after 25 iterations (largest residual {max_r:.2e})"))
 }
 
-/// Compute complete AVL stability-axis (`ST`), body-axis (`SB`), control, and design
-/// derivatives about state `st` using high-order central differences on the already-factored
-/// `AvlSystem` (zero LU refactors!).
+/// Stability-axis (`ST`), body-axis (`SB`), control and design derivatives about
+/// state `st`, by central differences on the factored system.
 pub fn compute_derivatives(sys: &AvlSystem, st: &AvlState) -> AvlDerivatives {
     let mut d = AvlDerivatives::default();
     let deg_to_rad = PI / 180.0;
@@ -256,6 +258,7 @@ pub fn compute_derivatives(sys: &AvlSystem, st: &AvlState) -> AvlDerivatives {
         ((p.cl - m.cl) * s, (p.cy - m.cy) * s, (p.cl_mom - m.cl_mom) * s, (p.cm_mom - m.cm_mom) * s, (p.cn_mom - m.cn_mom) * s)
     };
     (d.cla, d.cya, d.cl_a, d.cma, d.cna) = stab5(&spa, &sma, inv);
+    d.cda = (spa.cd - sma.cd) * inv;
     (d.clb_l, d.cyb, d.clb, d.cmb, d.cnb) = stab5(&spb, &smb, inv);
     (d.clp_l, d.cyp, d.clp, d.cmp, d.cnp) = stab5(&spp, &smp, inv_r);
     (d.clq, d.cyq, d.cl_q, d.cmq, d.cnq) = stab5(&spq, &smq, inv_r);

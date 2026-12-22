@@ -1,4 +1,4 @@
-"""Component tests at the matched Ultra Stick flight point; see mechanisms.md."""
+"""Component tests at the matched Ultra Stick flight point."""
 import argparse
 import copy
 import json

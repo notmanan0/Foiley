@@ -75,7 +75,7 @@ fn lifting_wing_refines_and_preserves_symmetry() {
 
 /// The 24x24 mesh (14,100 unknowns, a 1.6 GB dense matrix) and the 40x40
 /// quad reference are too heavy for the default suite. Run with
-/// `cargo test --release -p foiley-plane --test trilinear -- --ignored`.
+/// `cargo test --release -p foiley-aero3d --test trilinear -- --ignored`.
 #[test]
 #[ignore]
 fn lifting_wing_fine_mesh_convergence() {

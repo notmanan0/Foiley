@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 enum Menu {
     Top,
     Oper,
+    /// `M` in OPER: parameters of the run case, one per line
+    Params,
     Mode,
     Time,
 }
@@ -60,8 +62,14 @@ impl AvlSession {
     pub fn load_avl_file(&mut self, path: &Path) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let dir = path.parent();
-        let ac = parse_avl(&text, dir)?;
+        self.set_aircraft(parse_avl(&text, dir)?);
         self.base_dir = dir.map(Path::to_path_buf);
+        Ok(())
+    }
+
+    /// Analyse `ac` from now on; the current run case takes its Mach number,
+    /// profile drag and moment reference.
+    pub fn set_aircraft(&mut self, ac: AvlAircraft) {
         if let Some(c) = self.cases.get_mut(self.cur_case) {
             c.mach = ac.mach;
             c.cdp = ac.cdp;
@@ -69,7 +77,14 @@ impl AvlSession {
         }
         self.aircraft = Some(ac);
         self.system = None;
-        Ok(())
+        self.forget_results();
+    }
+
+    fn forget_results(&mut self) {
+        self.last_state = None;
+        self.last_sol = None;
+        self.last_derivs = None;
+        self.last_dyn = None;
     }
 
     pub fn load_mass_file(&mut self, path: &Path) -> Result<(), String> {
@@ -86,6 +101,7 @@ impl AvlSession {
         if !cases.is_empty() {
             self.cases = cases;
             self.cur_case = 0;
+            self.forget_results();
         }
         Ok(())
     }
@@ -100,21 +116,27 @@ impl AvlSession {
             c.density = m.density;
             c.inertia = Some(l);
         }
+        self.forget_results();
     }
 
     fn ensure_system(&mut self) -> Result<(), String> {
         let ac = self.aircraft.as_ref().ok_or("No aircraft loaded (use LOAD <file.avl>)")?;
-        let mach = self.cases[self.cur_case].mach;
-        let rebuild = self.system.as_ref().is_none_or(|s| (s.lat.mach - mach).abs() > 1e-9);
-        if rebuild {
-            let lat = AvlLattice::build(ac, Some(mach))?;
-            let sys = AvlSystem::build(lat, &Progress::none())?;
-            self.system = Some(sys);
+        let case = &self.cases[self.cur_case];
+        let stale = self.system.as_ref().is_none_or(|s| (s.lat.mach - case.mach).abs() > 1e-9 || (s.lat.ref_xyz - case.cog).norm() > 1e-12);
+        if stale {
+            let mut lat = AvlLattice::build(ac, Some(case.mach))?;
+            // moments and rates are about the case's centre of gravity
+            lat.ref_xyz = case.cog;
+            self.system = Some(AvlSystem::build(lat, &Progress::none())?);
+        }
+        if let Some(sys) = &mut self.system {
+            sys.lat.cdp = case.cdp;
         }
         Ok(())
     }
 
-    fn execute_current(&mut self) -> Result<(), String> {
+    /// Solve the current run case.
+    pub fn execute_current(&mut self) -> Result<(), String> {
         self.ensure_system()?;
         let sys = self.system.as_ref().unwrap();
         let case = &self.cases[self.cur_case];
@@ -126,7 +148,8 @@ impl AvlSession {
         Ok(())
     }
 
-    fn ensure_derivs(&mut self) -> Result<(), String> {
+    /// Derivatives of the current run case, in `last_derivs`.
+    pub fn ensure_derivs(&mut self) -> Result<(), String> {
         if self.last_sol.is_none() {
             self.execute_current()?;
         }
@@ -138,19 +161,17 @@ impl AvlSession {
         Ok(())
     }
 
-    fn ensure_dynamics(&mut self) -> Result<(), String> {
+    /// Flight dynamics of the current run case, in `last_dyn`; needs its mass
+    /// and moments of inertia.
+    pub fn ensure_dynamics(&mut self) -> Result<(), String> {
         self.ensure_derivs()?;
         if self.last_dyn.is_none() {
             let sys = self.system.as_ref().unwrap();
             let case = &self.cases[self.cur_case];
-            let mass = case.inertia.or_else(|| self.mass.as_ref().map(|m| m.lumped())).unwrap_or(LumpedMass {
-                mass: case.mass,
-                cog: case.cog,
-                ixx: 1.0,
-                iyy: 1.0,
-                izz: 1.0,
-                ..Default::default()
-            });
+            let mass = case
+                .inertia
+                .or_else(|| self.mass.as_ref().map(|m| m.lumped()))
+                .ok_or("MODE needs moments of inertia: load a .mass file, or a .run file with Ixx, Iyy and Izz")?;
             let sol = self.last_sol.as_ref().unwrap();
             let derivs = self.last_derivs.as_ref().unwrap();
             self.last_dyn = Some(build_dynamics(sys, case, mass, sol, derivs)?);
@@ -167,20 +188,20 @@ impl AvlSession {
         while let Some(Ok(raw)) = lines.next() {
             let line = raw.trim();
             if line.is_empty() {
-                if self.menu != Menu::Top {
-                    self.menu = Menu::Top;
-                }
+                self.menu = if self.menu == Menu::Params { Menu::Oper } else { Menu::Top };
                 continue;
             }
             let mut parts = line.split_whitespace();
             let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
             let rest: Vec<&str> = parts.collect();
             let next_arg = |rest: &[&str], lines: &mut std::io::Lines<R>| -> Option<String> {
-                rest.first().map(|s| (*s).to_string()).or_else(|| lines.next().and_then(Result::ok).map(|s| s.trim().to_string()))
+                // the rest of the line: a file name may contain spaces
+                if rest.is_empty() { lines.next().and_then(Result::ok).map(|s| s.trim().to_string()) } else { Some(rest.join(" ")) }
             };
             let emit = |out: &mut W, rest: &[&str], label: Option<&str>, txt: &str| -> Result<(), String> {
-                if let Some(fname) = rest.first() {
-                    std::fs::write(fname, txt).map_err(|e| format!("{fname}: {e}"))?;
+                if !rest.is_empty() {
+                    let fname = rest.join(" ");
+                    std::fs::write(&fname, txt).map_err(|e| format!("{fname}: {e}"))?;
                     if let Some(cmd) = label {
                         let _ = writeln!(out, " Wrote {cmd} to {fname}");
                     }
@@ -222,7 +243,7 @@ impl AvlSession {
                     "OPER" => self.menu = Menu::Oper,
                     "MODE" => self.menu = Menu::Mode,
                     "TIME" => self.menu = Menu::Time,
-                    _ => {}
+                    _ => unknown(&mut out, &cmd),
                 },
                 Menu::Oper => match cmd.as_str() {
                     "Q" | "QUIT" => self.menu = Menu::Top,
@@ -260,24 +281,8 @@ impl AvlSession {
                         };
                         apply_constraint(&mut self.cases[self.cur_case], var, &rest);
                     }
-                    "M" => {
-                        if rest.len() >= 2 {
-                            if let Ok(val) = rest[1].parse::<f64>() {
-                                let c = &mut self.cases[self.cur_case];
-                                match rest[0].to_ascii_uppercase().as_str() {
-                                    "MN" | "MACH" => c.mach = val,
-                                    "V" | "VEL" => c.velocity = val,
-                                    "D" | "RHO" => c.density = val,
-                                    "G" => c.gravity = val,
-                                    "M" | "MASS" => c.mass = val,
-                                    "B" | "BANK" => c.bank_deg = val,
-                                    "E" | "ELEV" => c.elevation_deg = val,
-                                    "CD" | "CDP" => c.cdp = val,
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
+                    "M" if rest.is_empty() => self.menu = Menu::Params,
+                    "M" => set_parameter(&mut self.cases[self.cur_case], &rest),
                     "+" => {
                         let c = self.cases[self.cur_case].clone();
                         self.cases.push(c);
@@ -290,8 +295,9 @@ impl AvlSession {
                             apply_constraint(&mut self.cases[self.cur_case], TrimVar::Control(cname), &rest);
                         }
                     }
-                    _ => {}
+                    _ => unknown(&mut out, &cmd),
                 },
+                Menu::Params => set_parameter(&mut self.cases[self.cur_case], &line.split_whitespace().collect::<Vec<_>>()),
                 Menu::Mode => match cmd.as_str() {
                     "Q" | "QUIT" => self.menu = Menu::Top,
                     "N" | "EIG" => {
@@ -302,7 +308,7 @@ impl AvlSession {
                         self.ensure_dynamics()?;
                         emit(&mut out, &rest, None, &format_sys(self.last_dyn.as_ref().unwrap()))?;
                     }
-                    _ => {}
+                    _ => unknown(&mut out, &cmd),
                 },
                 Menu::Time => match cmd.as_str() {
                     "Q" | "QUIT" => self.menu = Menu::Top,
@@ -318,11 +324,36 @@ impl AvlSession {
                             let _ = writeln!(out, "   final t={t:.2}s: u={:.4} w={:.4} q={:.4} theta={:.4} phi={:.4}", x[0], x[1], x[2], x[3], x[7]);
                         }
                     }
-                    _ => {}
+                    _ => unknown(&mut out, &cmd),
                 },
             }
         }
         Ok(())
+    }
+}
+
+/// AVL ignores a command it does not know, but says so.  Bare numbers are
+/// answers to AVL's prompts (`MSET`, `0`) and pass without a message.
+fn unknown(out: &mut impl Write, cmd: &str) {
+    if cmd.parse::<f64>().is_err() {
+        let _ = writeln!(out, " {cmd} command not recognized.");
+    }
+}
+
+/// `name value` of OPER's `M` menu.
+fn set_parameter(c: &mut RunCase, words: &[&str]) {
+    let [name, value, ..] = words else { return };
+    let Ok(val) = value.parse::<f64>() else { return };
+    match name.to_ascii_uppercase().as_str() {
+        "MN" | "MACH" => c.mach = val,
+        "V" | "VEL" => c.velocity = val,
+        "D" | "RHO" => c.density = val,
+        "G" => c.gravity = val,
+        "M" | "MASS" => c.mass = val,
+        "B" | "BANK" => c.bank_deg = val,
+        "E" | "ELEV" => c.elevation_deg = val,
+        "CD" | "CDP" => c.cdp = val,
+        _ => {}
     }
 }
 

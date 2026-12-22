@@ -26,6 +26,7 @@ impl App {
         egui::SidePanel::right("an3d_right").resizable(true).default_width(240.0).max_width(polar_list_max).show_inside(ui, |ui| {
             heading(ui, "3D polars");
             egui::ScrollArea::both().auto_shrink([false, true]).show(ui, |ui| {
+                let mut export = None;
                 let mut del = None;
                 let mut vis_idx = 0;
                 for (i, p) in self.project.plane_polars.iter().enumerate() {
@@ -61,13 +62,13 @@ impl App {
                         ui.menu_button("...", |ui| {
                             if ui.button("Export CSV").clicked() {
                                 if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}_{}.csv", p.plane, p.name)).save_file()) {
-                                    let _ = std::fs::write(path, p.to_csv());
+                                    export = Some((path, p.to_csv()));
                                 }
                                 ui.close();
                             }
                             if ui.button("Export JSON (all results)").clicked() {
                                 if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}_{}.json", p.plane, p.name)).save_file()) {
-                                    let _ = std::fs::write(path, serde_json::to_string_pretty(p).unwrap_or_default());
+                                    export = Some((path, serde_json::to_string_pretty(p).unwrap_or_default()));
                                 }
                                 ui.close();
                             }
@@ -77,6 +78,9 @@ impl App {
                             }
                         });
                     });
+                }
+                if let Some((path, text)) = export {
+                    self.export(&path, text);
                 }
                 if let Some(i) = del {
                     self.snapshot();

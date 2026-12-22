@@ -7,7 +7,6 @@ use crate::foildb::FoilDb;
 use foiley_core::Vec3;
 use serde::{Deserialize, Serialize};
 
-
 mod fuse;
 mod wing;
 

@@ -23,7 +23,7 @@ fn archives_and_step_through_the_binary_match_the_library() {
     let step = data("cad", "torus.stp");
     let text = std::fs::read_to_string(&step).unwrap();
     let lib = foiley_import::step::read_step_target(&text, 500).unwrap();
-    let exe = foiley_app::companion::step_triangles(&step, 500, &Progress::none()).unwrap();
+    let exe = foiley_app::companion::step_triangles(&step, 500, None, &Progress::none()).unwrap();
     assert_eq!(lib.1, exe.1);
     assert_eq!(lib.0.len(), exe.0.len());
     assert!(lib.0.iter().zip(&exe.0).all(|(x, y)| x == y), "triangles are bit-identical");

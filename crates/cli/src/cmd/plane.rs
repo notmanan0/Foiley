@@ -64,16 +64,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 proj.planes.push(plane.clone());
                 proj.planes.len() - 1
             });
-            let scale = match units.to_lowercase().as_str() {
-                "auto" => None,
-                "m" => Some(1.0),
-                "mm" => Some(1e-3),
-                "cm" => Some(1e-2),
-                "in" | "inch" => Some(0.0254),
-                "ft" | "foot" => Some(0.3048),
-                u => return Err(format!("unknown unit '{u}'")),
-            };
-            let msg = proj.import_fuselage(&file, idx, scale, triangles)?;
+            let msg = proj.import_fuselage(&file, idx, foiley_app::jobs::parse_unit(&units)?, triangles)?;
             if let Some(f) = proj.planes[idx].fuses.first_mut() {
                 f.mass = mass;
             }
@@ -102,7 +93,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 _ => return Err("--type must be t1..t9".into()),
             };
             let mut viscous = !inviscid;
-            let method = match method.to_lowercase().as_str() {
+            let method = match method.to_lowercase().replace(['-', '_'], "").as_str() {
                 "vlm1" => Method::Vlm1,
                 "vlm2" | "vlm" => Method::Vlm2,
                 "panelp1" | "p1" | "trilinear" => Method::PanelP1,
@@ -123,7 +114,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 kind, method, velocity: speed, alpha, beta, range: Range { from: a, to: b, step: s }, viscous, fluid,
                 ground_height: ground, derivatives, free_wake, wake_nseg, wake_relax, wake_tol, strict_envelope, ..Default::default()
             };
-            if kind == PolarKind::Stability && a == -4.0 && b == 10.0 {
+            if kind == PolarKind::Stability && range.is_none() {
                 def.range = Range { from: 0.0, to: 0.0, step: 1.0 };
             }
             if kind == PolarKind::TrimmedGlide && range.is_none() {
@@ -163,7 +154,10 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 let mut i: Inertia = plane.inertia(&proj.foil_db());
                 if let Some(m) = mass {
                     let k = if i.mass > 0.0 { m / i.mass } else { 1.0 };
-                    (i.ixx, i.iyy, i.izz, i.ixz, i.mass) = (i.ixx * k, i.iyy * k, i.izz * k, i.ixz * k, m);
+                    for v in [&mut i.ixx, &mut i.iyy, &mut i.izz, &mut i.ixz, &mut i.ixy, &mut i.iyz] {
+                        *v *= k;
+                    }
+                    i.mass = m;
                 }
                 if let Some(c) = cog {
                     let [x, y, z] = parse_n::<3>(&c, "--cog needs x,y,z")?;

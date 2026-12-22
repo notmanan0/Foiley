@@ -10,7 +10,7 @@ pub fn run_avl(file: Option<PathBuf>, mass: Option<PathBuf>, run: Option<PathBuf
             let proj = Project::load(f)?;
             let plane = proj.planes.first().ok_or("project contains no planes")?;
             let db = proj.foil_db();
-            sess.aircraft = Some(foiley_aero3d::avl::plane_to_avl(plane, &db, 0.0, None));
+            sess.set_aircraft(foiley_aero3d::avl::plane_to_avl(plane, &db, 0.0, None));
             sess.mass = Some(foiley_aero3d::avl::plane_to_mass(plane, &db, 1.225));
             sess.apply_mass_to_cases();
         } else {
@@ -27,26 +27,27 @@ pub fn run_avl(file: Option<PathBuf>, mass: Option<PathBuf>, run: Option<PathBuf
         let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
         return sess.run_stream(stdin.lock(), stdout.lock());
     }
-    let ac = sess.aircraft.as_ref().ok_or("AVL --exec requires an input file")?;
-    let case = &sess.cases[sess.cur_case];
-    let lat = foiley_aero3d::avl::AvlLattice::build(ac, Some(case.mach))?;
-    let sys = foiley_aero3d::avl::AvlSystem::build(lat, &foiley_core::Progress::none())?;
-    let (st, sol) = foiley_aero3d::avl::solve_run_case(&sys, case)?;
-    let derivs = foiley_aero3d::avl::compute_derivatives(&sys, &st);
-    let dyn_sys = case
-        .inertia
-        .or_else(|| sess.mass.as_ref().map(|m| m.lumped()))
-        .and_then(|lm| if lm.mass > 0.0 { foiley_aero3d::avl::build_dynamics(&sys, case, lm, &sol, &derivs).ok() } else { None });
+    if sess.aircraft.is_none() {
+        return Err("AVL --exec requires an input file".into());
+    }
+    sess.ensure_derivs()?;
+    if sess.cases[sess.cur_case].inertia.is_some_and(|i| i.mass > 0.0) {
+        sess.ensure_dynamics()?;
+    }
+    let (Some(sys), Some(sol), Some(derivs)) = (&sess.system, &sess.last_sol, &sess.last_derivs) else {
+        return Err("AVL --exec produced no solution".into());
+    };
+    let dyn_sys = &sess.last_dyn;
     if json {
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "solution": sol, "derivatives": derivs, "dynamics": dyn_sys })).unwrap());
     } else {
-        print!("{}", foiley_aero3d::avl::output::format_ft(&sys, &sol));
-        print!("{}", foiley_aero3d::avl::output::format_st(&derivs));
+        print!("{}", foiley_aero3d::avl::output::format_ft(sys, sol));
+        print!("{}", foiley_aero3d::avl::output::format_st(derivs));
         if !sol.hinge_moments.is_empty() {
-            print!("{}", foiley_aero3d::avl::output::format_hm(&sol));
+            print!("{}", foiley_aero3d::avl::output::format_hm(sol));
         }
-        print!("{}", foiley_aero3d::avl::output::format_vm(&sol));
-        if let Some(ref d) = dyn_sys {
+        print!("{}", foiley_aero3d::avl::output::format_vm(sol));
+        if let Some(d) = dyn_sys {
             print!("{}", foiley_aero3d::avl::output::format_eig(d));
         }
     }

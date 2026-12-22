@@ -229,18 +229,13 @@ pub fn parse_avl(text: &str, base_dir: Option<&Path>) -> Result<AvlAircraft, Str
                 }
             }
             "BFIL" => {
-                let crop = parse_x1_x2(line);
-                let _ = crop;
                 idx += 1;
                 if idx < lines.len() {
                     let fname = lines[idx].trim().trim_matches('"').to_string();
                     if let Cur::Body(b) = &mut cur {
                         b.bfile = fname.clone();
                         if let Some(dir) = base_dir {
-                            let path = dir.join(&fname);
-                            if let Ok(txt) = std::fs::read_to_string(&path) {
-                                b.profile = parse_bfile(&txt);
-                            }
+                            b.profile = parse_bfile(&read_near(dir, &fname)?);
                         }
                     }
                     idx += 1;
@@ -290,13 +285,11 @@ pub fn parse_avl(text: &str, base_dir: Option<&Path>) -> Result<AvlAircraft, Str
                     let fname = lines[idx].trim().trim_matches('"').to_string();
                     if let Some(dir) = base_dir {
                         if !ac.foil_files.contains_key(&fname) {
-                            let path = dir.join(&fname);
-                            if let Ok(txt) = std::fs::read_to_string(&path) {
-                                let pts = parse_coord_block(&txt);
-                                if !pts.is_empty() {
-                                    ac.foil_files.insert(fname.clone(), pts);
-                                }
+                            let pts = parse_coord_block(&read_near(dir, &fname)?);
+                            if pts.is_empty() {
+                                return Err(format!("AVL: no coordinates in '{fname}'"));
                             }
+                            ac.foil_files.insert(fname.clone(), pts);
                         }
                     }
                     if let Cur::Surface(s) = &mut cur {
@@ -385,6 +378,13 @@ pub fn parse_avl(text: &str, base_dir: Option<&Path>) -> Result<AvlAircraft, Str
     }
     flush(&mut cur, &mut ac);
     Ok(ac)
+}
+
+/// Read a file an `.avl` refers to.  A missing one is an error: the section
+/// would silently lose its camber, or the body its shape.
+fn read_near(dir: &Path, name: &str) -> Result<String, String> {
+    let path = dir.join(name);
+    std::fs::read_to_string(&path).map_err(|e| format!("AVL: {}: {e}", path.display()))
 }
 
 /// Parse an AVL `BFILE` axisymmetric body coordinate file into sorted `(x, radius)` stations.
@@ -554,12 +554,12 @@ pub fn parse_run(text: &str) -> Result<Vec<RunCase>, String> {
             }
         }
     }
-    if let Some(mut c) = cur.take() {
-        if let Some(ref mut inr) = c.inertia {
+    cases.extend(cur);
+    for c in &mut cases {
+        if let Some(inr) = &mut c.inertia {
             inr.mass = c.mass;
             inr.cog = c.cog;
         }
-        cases.push(c);
     }
     Ok(cases)
 }

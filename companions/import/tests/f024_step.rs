@@ -12,7 +12,7 @@ const BOX_STEP: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
 ENDSEC;\nEND-ISO-10303-21;\n";
 
 fn request(format: CadFormat, bytes: &[u8], body: usize) -> CadImport {
-    CadImport { name: "part".into(), format, bytes: bytes.to_vec(), scale: 1.0, target_triangles: 200, body }
+    CadImport { name: "part".into(), format, bytes: bytes.to_vec(), unit: None, target_triangles: 200, body }
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn f024_step_import_is_job() {
 
     // re-importing into body 0 keeps its structural mass
     let mut req = request(CadFormat::Step, BOX_STEP.as_bytes(), 0);
-    req.scale = 2.0;
+    req.unit = Some(2.0);
     let j = m.submit("import part.step", JobKind::CadImport(req));
     assert_eq!(m.wait(j.id, |_| {}), JobStatus::Done);
     let Some(JobOutput::CadImport(r)) = j.take_output() else { panic!() };

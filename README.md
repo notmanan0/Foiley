@@ -43,7 +43,7 @@ companions/studio/target/release/foiley-studio   # GUI
 `foiley studio` runs `foiley-studio` from the same directory as `foiley`
 (else from `PATH`), so copy it next to `foiley` to launch Studio through the
 CLI. `foiley` itself links no windowing or GL code (a piped `QUIT` takes
-about 7 ms; see `docs/refactor-v2.md`).
+about 7 ms).
 
 How a start is routed (`crates/cli/src/launch.rs`):
 
@@ -93,8 +93,7 @@ cargo snap project.foiley --module 3d --script capture.snap --out target/snap/ex
 uses the CPU painter. Egui rasterizes the result with wgpu and records the
 adapter in the manifest. Windows can use WARP, and Linux can use a Mesa
 software adapter when one is available. The published archives omit snap
-to keep their download size down. The [viewport checks](docs/snap-review/README.md)
-include scripts for recording the review cases.
+to keep their download size down.
 
 ## Layout
 
@@ -103,7 +102,7 @@ include scripts for recording the review cases.
 | `crates/foil2d` | the 2D engine and airfoil layer. Engine: the XFoil 6.99 panel method, boundary layer and Newton solver, the XFoil-compatible batch script runner (`script`), design operations (`gdes`) and inverse design (`inverse`: QDES/MDES) as functions. The regression tests can still select 6.97 numerics to compare with the 6.97 Fortran (F015 matrix); Foiley's pipelined, fine-parallel, scalar and AVX2 paths are bit-identical to its own sequential run. Airfoil layer: `Foil` geometry and file I/O (Selig and Lednicer .dat), generators (NACA 4/5-digit, 4-digit modified, 16-, 6- and 6A-series, CST, PARSEC, Kármán–Trefftz, cambered plates; see [docs/airfoil-families.md](docs/airfoil-families.md)), the optimiser (MOPSO/GA), the 2D analysis service with convergence recovery, polar types 1/2/3/4/6, batch polar meshes |
 | `crates/core` | `Vec3`, progress and cancellation handles, dense LU and eigenvalues (faer, multithreaded), interpolation, ISA atmosphere |
 | `crates/aero3d` | plane/wing/fuselage model (elliptic, NURBS, STL/STEP), reference dimensions, inertia, meshing (thin and thick triangles, flaps, tips, fuselage), VLM1/VLM2 (free wake, compressibility, slender-body fuselage, near-field yaw moments), Galerkin linear-doublet `PanelP1`, integrated AVL 3.52 solver, polar types T1 to T9 (T9: elevator-trimmed glide), trim, stability and control derivatives, modes, time responses, XML/AVL/STL exchange |
-| `crates/prop` | QMIL / QPROP / XROTOR propeller design, coupled motor-propeller performance, and tonal acoustics |
+| `crates/prop` | minimum-induced-loss propeller design and blade-element analysis (the relations of QMIL and QPROP), motor-propeller matching, and tonal noise (Gutin) |
 | `crates/app` | project file (`.foiley`, JSON), imports (including xflr5 `.xfl`, flow5 `.fl5`, `.plr`), automatic 2D polar meshes for 3D runs, the background **job manager** |
 | `crates/cli` | the headless `foiley` binary: command line, XFoil mode, start-up routing to the companions |
 | `companions/studio` | `foiley-studio`: Foiley Studio (egui) and `snap`, a workspace of its own run by `foiley studio` |
@@ -156,8 +155,8 @@ foiley plane info glider.xml                     # xflr5 / flow5 XML or a .foile
 foiley plane analyze glider.xml --type t2 --method vlm2 --range=-2:10:1 --strips span.csv
 foiley plane analyze glider.xml --type t7 --gain 1,0,5 --gain 1,1,5 --response doublet:0.5 --response-out r.csv
 foiley plane analyze tests/data/projects/flapped.foiley --type t9 --elevator 1,-10,10 --range 7:21:1 --save trimmed.foiley
-foiley plane analyze glider.xml --method panel-p1 --inviscid --speed 20 -f json -o out.json
-foiley plane analyze glider.xml --method panel-p1 --inviscid --range=0:6:2  # Galerkin linear doublets
+foiley plane analyze glider.xml --method panelp1 --inviscid --speed 20 -f json -o out.json
+foiley plane analyze glider.xml --method panelp1 --inviscid --range=0:6:2  # Galerkin linear doublets
 foiley plane analyze glider.xml --free-wake 4 --range 2:8:2            # relaxed VLM wake
 foiley plane import-fuselage glider.xml --file body.step --units auto --mass 0.3 --save g.foiley
 foiley plane export g.foiley --avl g.avl --mass g.mass --stl g.stl --xml g.xml
@@ -216,13 +215,15 @@ the Jobs and Log panel is always visible at the bottom.
   * Wing, section and point-mass tables, with a live 3D view meshed in the
     background.
   * Fuselages: elliptic frames, NURBS frames of control points, or an
-    imported STL/STEP surface (with unit choice).
+    imported STL/STEP surface. STEP files carry their unit; STL files do
+    not and are read as metres unless you choose one.
   * A summary shows span, area, MAC, aspect ratio, wing loading, tail
     volumes, CoG and inertia.
   * Export to AVL (.avl + foil files, .mass), STL and xflr5 XML.
 * **3D analysis.**
-  * Polar types T1 to T8 with the methods LLT, VLM1, VLM2, quad panels and
-    triangle panels.
+  * Polar types T1 to T8 with the methods VLM1, VLM2 and `PanelP1`
+    (linear-doublet triangles). Definitions that name the retired LLT and
+    constant-doublet methods run viscous VLM2 and `PanelP1`.
   * T9 elevator-trimmed glide polars with VLM2. Compare sink rate, L/D and
     elevator deflection across the same airspeeds for two aircraft variants.
   * Optional free (relaxed) wake for VLM, drawn in the 3D view.
@@ -280,8 +281,7 @@ A ray from the cursor selects wings or bodies in Plane Design and reads
 panel pressure in 3D Analysis. The toolbar, clickable orientation gizmo and
 ground grid accompany labelled CoG, point-mass and neutral-point markers.
 Analysis overlays require a manifest matching the geometry and, for mesh-based
-methods, the mesh hash. A mismatch shows the geometry and a notice. LLT
-loads are drawn at their own stations.
+methods, the mesh hash. A mismatch shows the geometry and a notice.
 
 `foiley studio project.foiley --module 3d` opens a project in a given
 workspace. File › Import also reads xflr5 `.xfl`, flow5 `.fl5`, `.plr` and
@@ -298,8 +298,8 @@ approximated and skipped, and why); `foiley project` prints the same report.
 | Mixed and full inverse design (QDES / MDES) | ✔ GUI and CLI (all other XFoil menus via `foiley xfoil`) |
 | Foil optimiser: MOPSO and genetic algorithm, Hicks–Henne bumps or CST weights, flap, multi-point operating-point table with spar floor, 3D wing-station handoff and rerun | ✔ |
 | Planes: multi-section wings, dihedral, twist, sweep, fins, flaps (control surfaces), point masses, inertia | ✔ |
-| Fuselages: elliptic frames, NURBS (xflr5/flow5 frames), STL and STEP surfaces | ✔ (STEP: B-spline/NURBS surfaces and planar faces; other analytic surface types are skipped with a note) |
-| LLT, VLM1, VLM2, 3D panels on quads and triangles, Galerkin linear-doublet triangles, ground effect | ✔ |
+| Fuselages: elliptic frames, NURBS (xflr5/flow5 frames), STL and STEP surfaces | ✔ (STEP: planes, cylinders, cones, spheres, tori, revolutions, extrusions and B-spline/NURBS surfaces; other surface types, such as offset surfaces, are skipped with a note; assemblies are placed part by part, and parts that touch or overlap are not joined) |
+| VLM1, VLM2, Galerkin linear-doublet triangles (`PanelP1`), ground effect | ✔ |
 | Free (relaxed) wake for VLM | ✔ |
 | Polar types T1 fixed speed, T2 fixed lift, T3 glide, T4 fixed α, T5 sideslip, T6 control, T7 stability, T8 list | ✔ |
 | T9 elevator-trimmed glide at prescribed airspeeds (Foiley extension) | ✔ (VLM2) |
@@ -307,8 +307,18 @@ approximated and skipped, and why); `foiley project` prints the same report.
 | Import: xflr5 `.xfl` and flow5 `.fl5` projects (foils, polars, planes, plane polar definitions), `.plr` polars, AVL `.avl` geometry, plane/wing XML, `.dat`, XFoil polar text | ✔ (plane polar results and operating points are not imported; every import lists what it mapped, approximated and skipped; the readers were tested against byte streams built from the C++ write code and hand-written minimal files, not real project files) |
 | Export: AVL `.avl` and `.mass`, STL mesh, xflr5 XML, `.dat`, XFoil polar text, CSV, JSON | ✔ |
 
-LLT treats the wing as straight and planar (sweep and dihedral are ignored), as
-in xflr5 and flow5; use VLM or panels for swept or dihedral wings.
+`PanelP1` has no carry-through of circulation across a fuselage: with a body it
+loses lift (16–18% on a mid-wing test case, at every mesh density tried). Use
+VLM2 for the lift of a wing-body.
+
+Viscous drag is interpolated between the 2D polars in log Re and log CD (skin
+friction and total drag are close to power laws of Re). Against withheld polars
+of five NACA sections, the rms error between stations a factor of two apart is
+1.2–3.3% (2.1–13.8% when interpolated linearly).
+
+Airfoil coordinates in percent, millimetres or metres are scaled to unit chord
+when a `.dat` file is read. A deflected flap is recognised by its contour
+length and keeps its scale.
 
 ## Validation
 
@@ -360,12 +370,11 @@ per half-wing. [NACA Report 530, Figure 4 and Table VI](https://ntrs.nasa.gov/ci
 
 | Method | Max. absolute CL error | Max. absolute Cm error |
 |---|---:|---:|
-| VLM2 | 0.0158 | 0.0115 |
-| Quad panels | 0.0307 | 0.0074 |
-| Linear-doublet triangles | 0.0594 | 0.0177 |
+| VLM2 | 0.0162 | 0.0119 |
+| `PanelP1` | 0.0616 | 0.0178 |
 
 The measured Cm values in this sample range from −0.008 to −0.005, with a
-reported precision of ±0.003. All three methods predict nose-down moments,
+reported precision of ±0.003. Both methods predict nose-down moments,
 but each exceeds that precision at some angles. This comparison covers
 attached flow on one wing. Run it with
 `cargo test --release -p foiley-aero3d --test wind_tunnel -- --nocapture`.
@@ -374,20 +383,22 @@ attached flow on one wing. Run it with
   efficiency 0.98, consistent with lifting-surface theory. VLM1 and VLM2 agree.
 * In potential flow, a 12% thick wing lifts more than a flat plate; a
   symmetric section at 0° gives exactly zero lift.
-* Triangle panels agree with quad panels within 3%, with no spurious yaw.
-* With a fuselage, the induced drag stays positive and scales with CL², because
-  circulation is carried across the fuselage.
+* With a fuselage, VLM2 induced drag stays positive and scales with CL²,
+  because circulation is carried across the fuselage.
 * Ground effect reduces induced drag and increases lift.
 * Galerkin linear-doublet triangles (`crates/aero3d/tests/trilinear.rs`) pass
   thin-wing lift-slope, trailing-edge pressure, mesh and quadrature refinement,
   symmetry, camber, ground, fuselage and flap checks.
 * The free wake stays within 5% of the rigid-wake lift and trails downwards.
 * The sideslip response is antisymmetric.
-* LLT and VLM agree to within 12% in the linear range.
+* Different polar types give the same coefficients at the same speed and angle.
+* The slender-body crossflow is that around a circular cylinder within 5%.
 * T2 lift equals the weight, and T3 aerodynamic force equals the weight.
 * The elevator flap moves Cm the right way.
 * A NURBS fuselage matches the elliptic one's wetted area. flow5's STEP and
   STL example fuselages import, the STEP file with its foot units resolved.
+* STEP assemblies (nested, repeated, mirrored, mixed units) put every part
+  where its placement says.
 
 **Stability**
 
@@ -400,18 +411,21 @@ an AVL executable:
 python bench/compare_avl.py --foiley target/release/foiley.exe --avl path/to/avl352.exe
 ```
 
-For the flapped aircraft fixture, Foiley VLM1 trims at 9.324° angle of
-attack and 5.638 m/s. AVL uses that same operating point, exported geometry
-and mass properties, zero sideslip and zero elevator. Its residual pitching
-moment coefficient there is −0.00848. Both calculations are inviscid.
+The table compares the flapped aircraft fixture at 9.324° angle of attack and
+5.638 m/s, with zero sideslip and zero elevator. AVL uses the exported geometry
+and mass properties. Both calculations are inviscid. That point was Foiley's
+trim when AVL was run; since then the pitching moment includes the velocity the
+wake induces on the bound vortices, and VLM1 trims at 5.769° and 6.828 m/s.
+Foiley's own AVL port (`foiley avl`) gives Cm = −0.00792 at the table's point,
+where AVL gives −0.00848.
 
-| Stability-axis quantity at Foiley trim | Foiley | AVL 3.52 |
+| Stability-axis quantity | Foiley VLM1 | AVL 3.52 |
 |---|---:|---:|
-| Roll damping, Clp | −0.59706 | −0.57753 |
-| Pitch damping, Cmq | −13.54892 | −13.58296 |
-| Yaw damping, Cnr | −0.03192 | −0.04241 |
-| Yawing moment due to roll rate, Cnp | −0.14731 | −0.08976 |
-| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.48009 | −0.40700 |
+| Roll damping, Clp | −0.58863 | −0.57753 |
+| Pitch damping, Cmq | −13.63019 | −13.58296 |
+| Yaw damping, Cnr | −0.04206 | −0.04241 |
+| Yawing moment due to roll rate, Cnp | −0.08982 | −0.08976 |
+| Pitch acceleration per degree of symmetric elevator, rad/s²/deg (recorded with AVL, not rerun) | −0.48009 | −0.40700 |
 
 The rates for these coefficient derivatives are normalized by b/(2V)
 for roll and yaw and c/(2V) for pitch. The script also prints the eight
@@ -444,9 +458,9 @@ Measured on an i7-14650HX, release build.
 |---|---|
 | NACA 4412, 20-point viscous polar (Re 3e5, transition and stall) | < 0.1 s |
 | 2D polar mesh: 2 foils × 6 Re × 57 points (696 points) | 2.7 s |
-| T2 VLM2 polar of the default glider (634 panels) | 0.03 s |
-| T7 trim, derivatives and modes | 0.2 s |
-| 3D panel method, 6,120 unknowns, 15 operating points (single factorisation, unit-solution superposition) | 1.1 s |
+| T2 VLM2 polar of the flapped glider, 21 points (whole command) | 0.02 s |
+| T7 trim, derivatives and modes (whole command) | 0.02 s |
+| `PanelP1`, 7,896 unknowns, 15 operating points (single factorisation, unit-solution superposition) | 2.3 s |
 | complete scripted study: XFoil polar, batch, XML import, T2, T7, T6 | 2.0 s |
 
 **Engine speed against Fortran XFoil.** The XFoil engine keeps its own
@@ -468,13 +482,14 @@ gfortran-built Fortran XFoil are in `bench/run_bench.py`:
 **3D method details.** The panel method takes forces from the far field
 (Kutta–Joukowski on the shed circulation) and moments from the integrated
 pressures, as flow5 does. Far-field forces converge much faster with
-chordwise panel count. In the default 3D methods all operating points of a
-polar share one LU factorisation.
+chordwise panel count. Operating points of a polar share one LU factorisation;
+polars over several speeds build one system per Prandtl–Glauert factor, in
+steps of 0.005.
 
-`trilinear` uses three independent doublet values per triangle, linear
+`PanelP1` uses three independent doublet values per triangle, linear
 Galerkin test functions, and a wake tied to the actual trailing-edge values.
-Select it in the GUI's method list or use `"method": "TriLinear"` in JSON jobs.
-It needs more memory and computation than `tripanel`; start with fewer panels.
+Select it in the GUI's method list or use `"method": "PanelP1"` in JSON jobs.
+Its cost grows with three unknowns per triangle; start with fewer panels.
 
 ## Reference sources
 

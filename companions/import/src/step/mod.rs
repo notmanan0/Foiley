@@ -3,11 +3,13 @@
 //! * [`parse`]: the STEP physical file (entities, units, placements);
 //! * [`surfaces`]: curves and surfaces (analytic, revolution, extrusion,
 //!   B-spline) with evaluation and point inversion;
+//! * [`assembly`]: where each part of an assembly goes;
 //! * [`build`]: curves, surfaces and topology built from the entities;
 //! * [`trim`]: edge sampling and the trimmed parameter-space domain of each
 //!   face, with seam handling;
 //! * [`tessellate`]: watertight triangulation of the trimmed faces.
 
+pub mod assembly;
 pub mod build;
 pub mod parse;
 pub mod surfaces;
@@ -76,13 +78,27 @@ pub fn read_step(text: &str, density: usize) -> Result<(Vec<Tri>, Vec<String>), 
 
 /// STEP surfaces tessellated to roughly `target` triangles in total.
 pub fn read_step_target(text: &str, target: usize) -> Result<(Vec<Tri>, Vec<String>), String> {
-    read_step_target_with(text, target, &foiley_core::Progress::none())
+    read_step_target_with(text, target, None, &foiley_core::Progress::none())
 }
 
 /// [`read_step_target`] with progress and cancellation: tolerances are
 /// scaled from the default until the triangle count is near the target.
-pub fn read_step_target_with(text: &str, target: usize, p: &foiley_core::Progress) -> Result<(Vec<Tri>, Vec<String>), String> {
-    let file = parse::StepFile::parse(text)?;
+/// `unit` (metres per file unit) replaces the length unit the file declares.
+pub fn read_step_target_with(text: &str, target: usize, unit: Option<f64>, p: &foiley_core::Progress) -> Result<(Vec<Tri>, Vec<String>), String> {
+    let mut file = parse::StepFile::parse(text)?;
+    let mut unit_note = None;
+    if let Some(u) = unit {
+        if !(u.is_finite() && u > 0.0) {
+            return Err(format!("bad length unit {u}"));
+        }
+        let declared = file.length_scale;
+        if file.has_length_unit && (u - declared).abs() > 1e-9 * declared {
+            unit_note = Some(format!("the file says its unit is {declared} m; read as {u} m instead, as asked"));
+        }
+        file.override_length_unit(u);
+    } else if !file.has_length_unit {
+        unit_note = Some("the file does not say its length unit; taken as metres".to_string());
+    }
     let target = target.max(8) as f64;
     let mut opts = StepOptions::default();
     let mut best: Option<(f64, CadMesh, Vec<String>)> = None;
@@ -103,7 +119,8 @@ pub fn read_step_target_with(text: &str, target: usize, p: &foiley_core::Progres
         opts.rel_max_edge = (opts.rel_max_edge * k).clamp(1e-4, 1.0);
         opts.rel_chord_tol = (opts.rel_chord_tol * k * k).clamp(1e-7, 0.05);
     }
-    let (_, mesh, notes) = best.unwrap();
+    let (_, mesh, mut notes) = best.unwrap();
+    notes.extend(unit_note);
     Ok((mesh.to_tris(), notes))
 }
 

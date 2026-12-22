@@ -175,6 +175,12 @@ pub fn tessellate(model: &Model, strict: bool, p: &Progress) -> Result<(CadMesh,
     if mesh.triangles.is_empty() {
         return Err("no face could be tessellated".into());
     }
+    let bodies = if model.parts.is_empty() {
+        model.n_shells
+    } else {
+        mesh = place_parts(model, &mesh);
+        mesh.shell.last().map_or(0, |&s| s as usize + 1)
+    };
     if model.bare_surfaces {
         // patches carry their own parametrisation: make their windings agree
         let flipped = super::orient_indexed(&mut mesh.triangles, &mesh.vertices);
@@ -182,8 +188,41 @@ pub fn tessellate(model: &Model, strict: bool, p: &Progress) -> Result<(CadMesh,
             notes.push(format!("{flipped} triangle(s) reoriented for a consistent outward winding"));
         }
     }
-    notes.insert(0, format!("{} face(s) in {} body(ies), unit scale {} m, {} triangles, {} vertices", n - failed, model.n_shells, model.length_scale, mesh.triangles.len(), mesh.vertices.len()));
+    notes.insert(0, format!("{} face(s) in {} body(ies), unit scale {} m, {} triangles, {} vertices", n - failed, bodies, model.length_scale, mesh.triangles.len(), mesh.vertices.len()));
     Ok((mesh, notes))
+}
+
+/// Copy each part's triangles to its places in the assembly; every copy of
+/// a shell is a body of its own.
+fn place_parts(model: &Model, local: &CadMesh) -> CadMesh {
+    let mut of_shell: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (k, &s) in local.shell.iter().enumerate() {
+        of_shell.entry(s).or_default().push(k);
+    }
+    let mut out = CadMesh::default();
+    let mut body = 0;
+    for part in &model.parts {
+        for at in &part.places {
+            let flip = at.mirrors();
+            // shells of one part may share vertices
+            let mut map: HashMap<u32, u32> = HashMap::new();
+            for tris in part.shells.iter().filter_map(|&s| of_shell.get(&(s as u32))) {
+                for &k in tris {
+                    let [a, b, c] = local.triangles[k].map(|v| {
+                        *map.entry(v).or_insert_with(|| {
+                            out.vertices.push(at.apply(local.vertices[v as usize]));
+                            (out.vertices.len() - 1) as u32
+                        })
+                    });
+                    out.triangles.push(if flip { [a, c, b] } else { [a, b, c] });
+                    out.face.push(local.face[k]);
+                    out.shell.push(body);
+                }
+                body += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Mean |dS/du| and |dS/dv| over the domain's bounding box.

@@ -53,7 +53,7 @@ fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
 }
 
 /// Calls whose `Result`/`Option` carries a solver outcome.
-const SOLVER_CALLS: [&str; 7] = ["loads(", "solve", "analyse(", "trim(", "build(", "make_system(", "add_control_derivatives("];
+const SOLVER_CALLS: [&str; 7] = ["loads(", "solve", "analyse(", "trim(", "build(", "make_system_at(", "add_control_derivatives("];
 
 /// Silent result-swallowing in the 3D drivers: none is allowed (the count was
 /// a ratchet that has reached zero).

@@ -7,8 +7,7 @@ use super::*;
 /// invariant surface `ladij` block) that can be shared read-only across all
 /// Reynolds numbers, polar branches, and recovery attempts of one foil.
 ///
-/// Building this once per foil cuts 50+ redundant O(N^3) panel LU builds and
-/// surface back-substitutions down to 1 while staying bit-identical (Gate A).
+/// Building it once per foil does not change a bit of the results.
 #[derive(Clone)]
 pub struct PreparedFoil {
     base: XFoil,

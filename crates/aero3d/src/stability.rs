@@ -50,7 +50,8 @@ fn cm_at(ctx: &Ctx, ev: &Evaluator, alpha: f64, beta: f64, prog: &Progress) -> R
 
 /// Find the trimmed angle of attack (Cm = 0, with the definition's
 /// `stability_model`) and the speed at which lift equals weight.  Returns
-/// (alpha deg, speed m/s), or None when there is no trim; `Err` only for a solver failure or cancellation.
+/// (alpha deg, speed m/s), or None when there is no trim; `Err` only for a
+/// solver failure or cancellation.
 pub fn trim(ctx: &Ctx, ev: &Evaluator, beta: f64, prog: &Progress) -> Result<Option<(f64, f64)>, PlaneError> {
     let cm_at = |a: f64| cm_at(ctx, ev, a, beta, prog);
     // coarse scan for a stable crossing (Cm decreasing through zero)
@@ -84,6 +85,9 @@ pub fn trim(ctx: &Ctx, ev: &Evaluator, beta: f64, prog: &Progress) -> Result<Opt
     let mut side = 0;
     let mut am = a0;
     for _ in 0..60 {
+        if c1 == c0 {
+            break; // both ends of the bracket are roots
+        }
         am = (a0 * c1 - a1 * c0) / (c1 - c0);
         let cm = cm_at(am)?;
         if cm.abs() < 1e-8 || (a1 - a0).abs() < 1e-7 {
@@ -107,7 +111,7 @@ pub fn trim(ctx: &Ctx, ev: &Evaluator, beta: f64, prog: &Progress) -> Result<Opt
     }
     let (raw, _) = ev.loads(wind_dir(am, beta), 1.0, Vec3::ZERO, prog)?;
     let l1 = (raw.force + raw.induced_force).dot(wind_normal(am)) * ctx.def.fluid.rho;
-    if l1 <= 1e-12 || ctx.inertia.mass <= 0.0 {
+    if l1.is_nan() || l1 <= 1e-12 || ctx.inertia.mass <= 0.0 {
         return Ok(None);
     }
     Ok(Some((am, (ctx.inertia.mass * G / l1).sqrt())))
@@ -536,10 +540,12 @@ pub fn classify(a: &[[f64; 8]; 8], u0: f64) -> Result<Vec<Mode>, PlaneError> {
         }
     }
     // lateral
-    let tp: Vec<usize> = lat.iter().copied().filter(|&k| vals[k].im > 1e-9).collect();
+    let mut tp: Vec<usize> = lat.iter().copied().filter(|&k| vals[k].im > 1e-9).collect();
     let mut tr: Vec<usize> = lat.iter().copied().filter(|&k| vals[k].im.abs() <= 1e-9).collect();
-    for &k in &tp {
-        modes.push(mode("Dutch roll", k, false));
+    // a second, slower pair is the coupled roll-spiral oscillation
+    tp.sort_by(|&a, &b| vals[b].abs().total_cmp(&vals[a].abs()));
+    for (n, &k) in tp.iter().enumerate() {
+        modes.push(mode(if n == 0 { "Dutch roll" } else { "Lateral phugoid" }, k, false));
     }
     tr.sort_by(|&a, &b| vals[a].re.total_cmp(&vals[b].re));
     if !tr.is_empty() {

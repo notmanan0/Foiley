@@ -1,5 +1,6 @@
-//! `foiley-avl`: Full Athena Vortex Lattice (AVL 3.52) solver, 12-state flight dynamics,
-//! slender-body modeling, file formats, and interactive CLI integrated into Foiley.
+//! AVL-compatible vortex lattice (after Drela & Youngren's AVL 3.52): geometry,
+//! mass and run files, slender bodies, trim, derivatives, flight dynamics and
+//! the interactive menus of `foiley avl`.
 
 pub mod body;
 pub mod bridge;
@@ -188,7 +189,9 @@ rudder 1.0 0.65 0.0 0.0 0.0 1.0
         // Interactive script session
         case.controls.clear();
         let mut sess = AvlSession::default();
-        sess.aircraft = Some(ac);
+        sess.set_aircraft(ac);
+        sess.mass = Some(MassModel { items: vec![MassItem { name: "glider".into(), mass: 2.5, xyz: Vec3::new(0.15, 0.0, 0.0), ixx: 0.35, iyy: 0.25, izz: 0.55, ixy: 0.0, ixz: 0.0, iyz: 0.0 }], ..Default::default() });
+        sess.apply_mass_to_cases();
         let script = "OPER\nA C 0.5\nD2 PM 0.0\nX\nST\nHM\nVM\n\nMODE\nN\n\nQUIT\n";
         let mut buf = Vec::new();
         sess.run_stream(script.as_bytes(), &mut buf).expect("script");

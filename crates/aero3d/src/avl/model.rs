@@ -42,31 +42,30 @@ pub struct CdClPolar {
 }
 
 impl CdClPolar {
-    /// Evaluate AVL's piecewise-parabolic section drag polar `CD(CL)`.
+    /// Section drag: a parabola through the three points with its minimum at
+    /// the middle one; beyond either outer point its tangent plus AVL's stall
+    /// rise of 0.05 per (0.2 in CL)^2.
     pub fn eval(&self, cl: f64) -> f64 {
         let [cl1, cl2, cl3] = self.cl;
         let [cd1, cd2, cd3] = self.cd;
-        // Guard degenerate polars
         if (cl2 - cl1).abs() < 1e-12 || (cl3 - cl2).abs() < 1e-12 {
             return cd2.max(0.0);
         }
-        let cdmin = cd2;
-        let clmin = cl2;
-        let cdinc = if cl < cl1 {
-            // Below CL1: steeper quadratic stall rise matching AVL's CDCL
-            let cdx1 = cd1 + 2.0 * (cd1 - cdmin) * (cl1 - clmin) / (cl1 - clmin).powi(2) * (cl - cl1);
-            let k = (cd1 - cdmin) / (cl1 - clmin).powi(2);
-            cdx1.max(cdmin) + 2.0 * k.abs() * (cl - cl1).powi(2)
-        } else if cl < clmin {
-            cdmin + (cd1 - cdmin) * ((cl - clmin) / (cl1 - clmin)).powi(2)
-        } else if cl <= cl3 {
-            cdmin + (cd3 - cdmin) * ((cl - clmin) / (cl3 - clmin)).powi(2)
+        let (cl_end, cd_end) = if cl < cl2 { (cl1, cd1) } else { (cl3, cd3) };
+        let k = (cd_end - cd2) / (cl_end - cl2).powi(2);
+        let cd = if (cl1..=cl3).contains(&cl) {
+            cd2 + k * (cl - cl2).powi(2)
         } else {
-            // Above CL3: steeper quadratic stall rise
-            let k = (cd3 - cdmin) / (cl3 - clmin).powi(2);
-            cd3 + 2.0 * k.abs() * (cl - cl3).powi(2)
+            let past = cl - cl_end;
+            cd_end + 2.0 * k * (cl_end - cl2) * past + 0.05 * (past / 0.2).powi(2)
         };
-        cdinc.max(0.0)
+        cd.max(0.0)
+    }
+
+    /// The polar a fraction `t` of the way from `self` to `other`.
+    pub fn lerp(&self, other: &CdClPolar, t: f64) -> CdClPolar {
+        let mix = |a: [f64; 3], b: [f64; 3]| std::array::from_fn(|k| a[k] + t * (b[k] - a[k]));
+        CdClPolar { cl: mix(self.cl, other.cl), cd: mix(self.cd, other.cd) }
     }
 }
 
@@ -110,14 +109,15 @@ pub struct AvlSection {
     pub yle: f64,
     pub zle: f64,
     pub chord: f64,
-    /// Section incidence angle in degrees (about LE, nose-up positive)
+    /// Section incidence angle in degrees, nose-up positive (turns the panel
+    /// normals about the span; the geometry stays)
     pub ainc_deg: f64,
     /// Optional spanwise strip count and spacing to the next section
     pub nspan: Option<usize>,
     pub sspace: Option<f64>,
     /// Airfoil camber source
     pub foil: SectionFoil,
-    /// Section lift-slope factor `CLaf` (default `1.0`; shifts collocation to `0.5 + 0.25*CLaf`)
+    /// Section lift-slope factor `CLaf` (default `1.0`; collocation at `0.25 + 0.5*CLaf` of the panel)
     pub claf: f64,
     /// Optional section-level `CDCL` drag polar (overrides surface-level `CDCL`)
     pub cdcl: Option<CdClPolar>,

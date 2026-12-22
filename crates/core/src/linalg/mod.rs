@@ -32,8 +32,38 @@ impl std::fmt::Display for LinalgError {
 }
 impl std::error::Error for LinalgError {}
 
-pub(crate) fn par() -> Par {
-    Par::rayon(0)
+fn threads(k: usize) -> Par {
+    if k > 1 { Par::rayon(k) } else { Par::Seq }
+}
+
+/// Tasks for factoring `n` unknowns.  One task per logical CPU is slower than
+/// a few: on a 24-thread desktop the f64 LU of 634 unknowns takes 27 ms split
+/// 24 ways and 3 ms sequentially, and 4096 unknowns are fastest at 12 to 16.
+/// The count depends on `n` only, never on the machine, so the factors are
+/// bitwise the same everywhere.
+pub(crate) fn par_factor(n: usize) -> Par {
+    threads(match n {
+        0..=799 => 1,
+        800..=1799 => 4,
+        1800..=3499 => 8,
+        _ => 12,
+    })
+}
+
+/// Tasks for the tiled factorisation of large systems, whose tile updates
+/// keep gaining from more: 7,896 unknowns take 1.38 s split 12 ways, 1.29 s
+/// split 16 ways and 1.17 s split 24 ways.
+pub(crate) fn par_factor_tiled(n: usize) -> Par {
+    threads(if n < 2500 { 16 } else { 24 })
+}
+
+/// Tasks for a triangular solve or a residual with `nrhs` right-hand sides.
+pub(crate) fn par_solve(n: usize, nrhs: usize) -> Par {
+    threads(match n * n * nrhs {
+        0..=19_999_999 => 1,
+        20_000_000..=99_999_999 => 4,
+        _ => 8,
+    })
 }
 
 /// Column-major dense matrix.
@@ -101,7 +131,6 @@ impl DenseMatrix {
         m
     }
 }
-
 
 mod diag;
 mod lu;

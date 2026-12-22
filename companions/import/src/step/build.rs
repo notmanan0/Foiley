@@ -30,17 +30,9 @@ pub(crate) fn kind_of(f: &StepFile, id: u64) -> String {
 /// false for parameter-space curves).
 pub(crate) fn build_curve(f: &StepFile, id: u64, length: bool) -> Result<Curve, String> {
     let e = f.get(id).ok_or_else(|| format!("missing entity #{id}"))?;
-    let s = if length { f.length_scale } else { 1.0 };
+    let s = if length { f.scale_of(id) } else { 1.0 };
     let pt = |r: Option<&Val>| -> Option<Vec3> { r.and_then(|v| v.rf()).and_then(|r| if length { f.point(r) } else { f.point_raw(r) }) };
-    let frame = |r: Option<&Val>| -> Option<Frame> {
-        let fr = f.axis2(r?.rf()?)?;
-        if length {
-            Some(fr)
-        } else {
-            // parameter-space placement: undo the unit applied to the origin
-            Some(Frame { o: fr.o / f.length_scale, ..fr })
-        }
-    };
+    let frame = |r: Option<&Val>| -> Option<Frame> { f.axis2_scaled(r?.rf()?, s) };
     let bad = || kind_of(f, id);
     if let Some(a) = e.part("LINE") {
         let p = pt(a.get(1)).ok_or_else(bad)?;
@@ -126,7 +118,7 @@ pub(crate) fn pcurves_of(f: &StepFile, geom: u64) -> Vec<(u64, Curve)> {
 /// Build a surface from a STEP surface entity.
 pub(crate) fn build_surface(f: &StepFile, id: u64) -> Result<Surface, String> {
     let e = f.get(id).ok_or_else(|| format!("missing entity #{id}"))?;
-    let s = f.length_scale;
+    let s = f.scale_of(id);
     let bad = || kind_of(f, id);
     let frame = |v: Option<&Val>| v.and_then(|v| v.rf()).and_then(|r| f.axis2(r));
     let num = |v: Option<&Val>| v.and_then(|v| v.num());
@@ -137,7 +129,7 @@ pub(crate) fn build_surface(f: &StepFile, id: u64) -> Result<Surface, String> {
         return Ok(Surface::Cylinder { f: frame(a.get(1)).ok_or_else(bad)?, r: num(a.get(2)).ok_or_else(bad)? * s });
     }
     if let Some(a) = e.part("CONICAL_SURFACE") {
-        let ang = num(a.get(3)).ok_or_else(bad)? * f.angle_scale;
+        let ang = num(a.get(3)).ok_or_else(bad)? * f.angle_of(id);
         return Ok(Surface::Cone { f: frame(a.get(1)).ok_or_else(bad)?, r: num(a.get(2)).ok_or_else(bad)? * s, tan_a: ang.tan() });
     }
     if let Some(a) = e.part("SPHERICAL_SURFACE") {
@@ -467,18 +459,54 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Bounding-box diagonal of a STEP file's geometry (points, and the extent
-/// of circles and elementary surfaces).
+/// Bounding box (lo, hi) of points and of circles and elementary surfaces.
+pub(crate) type Extent = (Vec3, Vec3);
+
+pub(crate) const NO_EXTENT: Extent = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
+
+pub(crate) fn grow((lo, hi): &mut Extent, p: Vec3, r: f64) {
+    *lo = Vec3::new(lo.x.min(p.x - r), lo.y.min(p.y - r), lo.z.min(p.z - r));
+    *hi = Vec3::new(hi.x.max(p.x + r), hi.y.max(p.y + r), hi.z.max(p.z + r));
+}
+
+/// Diagonal of a box (1 m when it is empty or a point).
+pub(crate) fn diagonal((lo, hi): Extent) -> f64 {
+    let d = (hi - lo).norm();
+    if d.is_finite() && d > 0.0 {
+        d
+    } else {
+        1.0
+    }
+}
+
+const ROUND: [&str; 6] = ["CIRCLE", "ELLIPSE", "CYLINDRICAL_SURFACE", "CONICAL_SURFACE", "SPHERICAL_SURFACE", "TOROIDAL_SURFACE"];
+
+/// Grow `ext` by one entity: a 3D point, or a round curve or surface.
+pub(crate) fn add_extent(f: &StepFile, id: u64, ext: &mut Extent) {
+    let Some(e) = f.get(id) else { return };
+    if let Some(a) = e.part("CARTESIAN_POINT") {
+        if a.get(1).and_then(|v| v.list()).map_or(0, |l| l.len()) == 3 {
+            if let Some(p) = f.point(id) {
+                grow(ext, p, 0.0);
+            }
+        }
+        return;
+    }
+    for kind in ROUND {
+        let Some(a) = e.part(kind) else { continue };
+        let radius = |k: usize| a.get(k).and_then(|v| v.num()).unwrap_or(0.0) * f.scale_of(id);
+        let r = radius(2) + if kind == "TOROIDAL_SURFACE" { radius(3) } else { 0.0 };
+        if let Some(fr) = a.get(1).and_then(|v| v.rf()).and_then(|r| f.axis2(r)) {
+            grow(ext, fr.o, r.abs());
+        }
+    }
+}
+
+/// Bounding-box diagonal of all of a STEP file's geometry.
 pub(crate) fn file_diag(f: &StepFile) -> f64 {
-    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi = -lo;
-    let mut add = |p: Vec3, r: f64| {
-        lo = Vec3::new(lo.x.min(p.x - r), lo.y.min(p.y - r), lo.z.min(p.z - r));
-        hi = Vec3::new(hi.x.max(p.x + r), hi.y.max(p.y + r), hi.z.max(p.z + r));
-    };
     let mut in_2d = std::collections::HashSet::new();
     for id in f.ids_of("DEFINITIONAL_REPRESENTATION") {
-        // points of parameter-space curves are not geometry
+        // parameter-space curves are not geometry
         let mut stack: Vec<u64> = f.part(id, "DEFINITIONAL_REPRESENTATION").and_then(|a| a.get(1)).map(|v| v.refs()).unwrap_or_default();
         let mut guard = 0;
         while let Some(r) = stack.pop() {
@@ -498,30 +526,30 @@ pub(crate) fn file_diag(f: &StepFile) -> f64 {
             }
         }
     }
-    for id in f.ids_of("CARTESIAN_POINT") {
-        if in_2d.contains(&id) {
-            continue;
-        }
-        let dims = f.part(id, "CARTESIAN_POINT").and_then(|a| a.get(1)).and_then(|v| v.list()).map(|l| l.len()).unwrap_or(0);
-        if dims == 3 {
-            if let Some(p) = f.point(id) {
-                add(p, 0.0);
-            }
-        }
+    let mut ext = NO_EXTENT;
+    for id in std::iter::once(&"CARTESIAN_POINT").chain(&ROUND).flat_map(|k| f.ids_of(k)).filter(|id| !in_2d.contains(id)) {
+        add_extent(f, id, &mut ext);
     }
-    for (kind, k) in [("CIRCLE", 2), ("ELLIPSE", 2), ("CYLINDRICAL_SURFACE", 2), ("CONICAL_SURFACE", 2), ("SPHERICAL_SURFACE", 2), ("TOROIDAL_SURFACE", 2)] {
-        for id in f.ids_of(kind) {
-            let a = f.part(id, kind).unwrap();
-            let r = a.get(k).and_then(|v| v.num()).unwrap_or(0.0) * f.length_scale + if kind == "TOROIDAL_SURFACE" { a.get(3).and_then(|v| v.num()).unwrap_or(0.0) * f.length_scale } else { 0.0 };
-            if let Some(fr) = a.get(1).and_then(|v| v.rf()).and_then(|r| f.axis2(r)) {
-                add(fr.o, r.abs());
-            }
-        }
-    }
-    let d = (hi - lo).norm();
-    if d.is_finite() && d > 0.0 {
-        d
-    } else {
-        1.0
+    diagonal(ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parameter-space curves carry no length unit, and do not count
+    /// towards the size of the model.
+    #[test]
+    fn parameter_space_circle_is_not_scaled() {
+        let text = "ISO-10303-21;\nDATA;\n\
+            #1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n\
+            #2=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1)) REPRESENTATION_CONTEXT('',''));\n\
+            #3=CARTESIAN_POINT('',(30.,20.));\n#4=DIRECTION('',(1.,0.));\n#5=AXIS2_PLACEMENT_2D('',#3,#4);\n#6=CIRCLE('',#5,8.);\n\
+            #7=DEFINITIONAL_REPRESENTATION('',(#6),#8);\n#8=(GEOMETRIC_REPRESENTATION_CONTEXT(2) REPRESENTATION_CONTEXT('',''));\n\
+            #9=CARTESIAN_POINT('',(0.,0.,0.));\n#10=CARTESIAN_POINT('',(3.,4.,0.));\nENDSEC;\n";
+        let f = StepFile::parse(text).unwrap();
+        let Ok(Curve::Circle { f: fr, r }) = build_curve(&f, 6, false) else { panic!("not a circle") };
+        assert_eq!((fr.o, r), (Vec3::new(30.0, 20.0, 0.0), 8.0));
+        assert!((file_diag(&f) - 5e-3).abs() < 1e-15);
     }
 }

@@ -665,13 +665,12 @@ impl MdesState {
     }
 
     /// Newton iteration on CN(1) to fix the TE gap (shared by MAPGEN and PERT).
-    fn tegap_newton(&mut self, reset_qq: bool, failmsg: &str) {
+    fn tegap_newton(&mut self, failmsg: &str) {
         let nc = self.nc;
         let mct = self.mct;
         let mut converged = false;
         for itercn in 1..=10 {
             // single free coefficient (NCN = 1): CGAUSS reduces to one division
-            let _ = reset_qq;
             let mut dcn = self.zc[1] - self.zc[nc] - self.dzte;
             let qq = self.zc_cn[1][1] - self.zc_cn[nc][1];
             dcn = dcn / qq;
@@ -710,7 +709,7 @@ impl MdesState {
 
         self.cn[0] = c(0.0, self.cn[0].im);
 
-        self.tegap_newton(true, "\n MAPGEN: Geometric constraints not fully converged");
+        self.tegap_newton("\n MAPGEN: Geometric constraints not fully converged");
 
         let nc = self.nc;
         for i in 1..=nc {

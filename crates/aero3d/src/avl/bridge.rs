@@ -127,27 +127,20 @@ pub fn plane_to_avl(plane: &Plane, db: &FoilDb, mach: f64, ground_height: Option
         });
     }
 
-    // Map fuselages to AVL slender `BODY` elements via `Fuse::section_cache()`
     for (fi, fuse) in plane.fuses.iter().enumerate() {
-        let len = fuse.length();
-        if len <= 1e-6 {
+        if fuse.length() <= 1e-6 {
             continue;
         }
-        let cache = fuse.section_cache();
-        let x0 = fuse.position.x + fuse.frames.first().map(|f| f.x).unwrap_or(0.0);
-        let n_pts = 20usize;
-        let mut profile = Vec::with_capacity(n_pts + 1);
-        for k in 0..=n_pts {
-            let x = x0 + len * k as f64 / n_pts as f64;
-            let r = cache.section_at(x).map(|(w, h, _)| (w * h).sqrt()).unwrap_or(0.0);
-            profile.push((x, r));
-        }
+        let stations = fuse.axis_stations(20);
+        // an AVL body is straight: put it at the height of its thickest section
+        let axis = stations.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(Vec3::ZERO, |s| s.0);
+        let profile = stations.iter().map(|(p, r)| (p.x, *r)).collect();
         ac.bodies.push(AvlBody {
             name: if fuse.name.is_empty() { format!("Body {}", fi + 1) } else { fuse.name.clone() },
             nbody: 16,
             bspace: 1.0,
             y_duplicate: None,
-            transforms: Vec::new(),
+            transforms: vec![SurfaceTransform::Translate(Vec3::new(0.0, axis.y, axis.z))],
             bfile: String::new(),
             profile,
         });
@@ -168,9 +161,9 @@ pub fn plane_to_mass(plane: &Plane, db: &FoilDb, rho: f64) -> MassModel {
             ixx: inr.ixx,
             iyy: inr.iyy,
             izz: inr.izz,
-            ixy: 0.0,
+            ixy: inr.ixy,
             ixz: inr.ixz,
-            iyz: 0.0,
+            iyz: inr.iyz,
         });
     }
     m

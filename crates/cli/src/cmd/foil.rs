@@ -1,5 +1,5 @@
 use crate::args::{FoilCmd, Format, GenFamily};
-use crate::io::{csv_escape, emit_foil, foil_polar_table, guard_paths, load_project, parse_list, parse_range, preflight_output, publish, resolve_foil, run_job, same_file, write_out, write_point_details};
+use crate::io::{csv_escape, emit_foil, foil_polar_table, guard_paths, load_project, parse_list, parse_n, parse_range, preflight_output, publish, resolve_foil, run_job, same_file, write_out, write_point_details};
 use crate::progress_ui::Ui;
 use foiley_aero3d::PlanePolar;
 use foiley_app::{JobKind, JobManager, JobOutput, Project};
@@ -44,10 +44,8 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                 _ => return Err("--type must be 1, 2, 3, 4 or 6".into()),
             };
             st.alpha_fixed = at_alpha;
-            let h = parse_list(&hinge)?;
-            if h.len() == 2 {
-                st.flap_hinge = (h[0], h[1]);
-            }
+            let [hx, hy] = parse_n::<2>(&hinge, "--hinge needs x/c,y/t")?;
+            st.flap_hinge = (hx, hy);
             let sweep = match (alpha, cl, re_sweep, flap_sweep) {
                 (_, _, Some(r), _) => {
                     let (a, b, s) = parse_range(&r)?;
@@ -261,10 +259,11 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                             o => return Err(format!("unknown objective '{o}'")),
                         };
                         let goal = match parts.get(1).map(|s| s.to_lowercase()) {
+                            None if obj == Objective::Cd => Goal::Minimise,
                             None => Goal::Maximise,
                             Some(g) if g == "max" => Goal::Maximise,
                             Some(g) if g == "min" => Goal::Minimise,
-                            Some(g) => Goal::Target { value: g.parse().map_err(|_| format!("bad target '{g}'"))?, tolerance: parts.get(2).and_then(|t| t.parse().ok()).unwrap_or(1e-3) },
+                            Some(g) => Goal::Target { value: g.parse().map_err(|_| format!("bad target '{g}'"))?, tolerance: parts.get(2).map_or(Ok(1e-3), |t| t.parse()).map_err(|_| format!("bad tolerance in '{t}'"))? },
                         };
                         Ok(ObjectiveSpec { objective: obj, enabled: true, goal })
                     })

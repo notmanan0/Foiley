@@ -622,7 +622,7 @@ mod polar_label_regressions {
 
         let mut app = App::from_project(project, JobManager::new(1), true);
         app.open_section_optimiser((plane.name.clone(), "T2-N5".into()), 0, 0.72);
-        // Must pick Ncrit=5 from the resolved family, NOT Ncrit=9 from the first polar!
+        // Ncrit 5 of the resolved family, not 9 of the first polar
         assert!((app.fui.opt.analysis.ncrit - 5.0).abs() < 1e-9, "got ncrit {}", app.fui.opt.analysis.ncrit);
         assert_eq!(app.fui.opt_3d_origin.as_ref().unwrap().source_analysis.as_ref().unwrap().ncrit, 5.0);
 
@@ -638,7 +638,7 @@ mod polar_label_regressions {
         app.fui.opt_result = Some((OptimResult::default(), main_meta));
         let elev_pts: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
         app.apply_3d_station_points(&(plane.name.clone(), "T2-N5".into()), 1, 0.15, &elev_pts);
-        // Applying elevator points MUST detach the earlier main-wing job and result!
+        // applying elevator points detaches the earlier main-wing job and result
         assert!(app.fui.opt_job.is_none());
         assert!(app.fui.opt_result.is_none());
         assert!(app.live_optim().is_none());

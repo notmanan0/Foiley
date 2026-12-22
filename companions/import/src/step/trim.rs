@@ -17,8 +17,8 @@
 //!   (a band without a seam edge) gets an artificial seam joining them, and
 //!   a face bounded by one winding loop is closed through the surface pole.
 
-use super::build::{file_diag, Builder};
-
+use super::assembly::{self, Placement};
+use super::build::{add_extent, diagonal, file_diag, grow, Builder, NO_EXTENT};
 use super::parse::StepFile;
 use super::surfaces::{wrap, Curve, Surface};
 use foiley_core::Vec3;
@@ -211,8 +211,97 @@ pub struct Model {
     pub diag: f64,
     pub tol: Tol,
     pub n_shells: usize,
+    /// parts of an assembly (empty: every shell stays where it is)
+    pub parts: Vec<Part>,
     /// the file had no faces, only bare surfaces (GEOMETRIC_SET etc.)
     pub bare_surfaces: bool,
+}
+
+/// Shells that move together and where their copies go.
+#[derive(Clone, Debug)]
+pub struct Part {
+    /// indices as in `Face::shell`
+    pub shells: Vec<usize>,
+    pub places: Vec<Placement>,
+}
+
+/// Group shells, given as the entities each is made of, into the parts of
+/// an assembly.
+fn parts_of(asm: &assembly::Assembly, shells: &[Vec<u64>], notes: &mut Vec<String>) -> Vec<Part> {
+    let mut groups: BTreeMap<Vec<u32>, Vec<usize>> = BTreeMap::new();
+    for (k, ids) in shells.iter().enumerate() {
+        let owners = ids.first().map(|&id| asm.owners(id)).unwrap_or_default();
+        groups.entry(owners).or_default().push(k);
+    }
+    let mut copies = 0;
+    let parts: Vec<Part> = groups
+        .into_iter()
+        .map(|(owners, shells)| {
+            let (places, n) = asm.placements(&owners);
+            copies += n;
+            Part { shells, places }
+        })
+        .collect();
+    if copies > 0 {
+        notes.push(format!("{copies} part(s) repeated at the same place; kept once"));
+    }
+    notes.push(format!("assembly: {} part(s) placed {} time(s); parts that touch or overlap are not joined", parts.len(), parts.iter().map(|p| p.places.len()).sum::<usize>()));
+    parts
+}
+
+/// Bounding-box diagonal of the placed parts.
+fn placed_diag(f: &StepFile, parts: &[Part], shells: &[Vec<u64>]) -> f64 {
+    let mut all = NO_EXTENT;
+    for part in parts {
+        let mut ext = NO_EXTENT;
+        for id in assembly::reach(f, part.shells.iter().flat_map(|&k| shells[k].iter().copied()), &mut vec![]) {
+            add_extent(f, id, &mut ext);
+        }
+        let (lo, hi) = ext;
+        if lo.x > hi.x {
+            continue;
+        }
+        for at in &part.places {
+            for k in 0..8 {
+                let pick = |bit: usize, a: f64, b: f64| if k & bit == 0 { a } else { b };
+                grow(&mut all, at.apply(Vec3::new(pick(1, lo.x, hi.x), pick(2, lo.y, hi.y), pick(4, lo.z, hi.z))), 0.0);
+            }
+        }
+    }
+    diagonal(all)
+}
+
+/// The file's shells as lists of faces: faces outside any shell form one
+/// more shell for each part they belong to.
+fn read_shells(f: &StepFile, asm: Option<&assembly::Assembly>) -> Vec<Vec<u64>> {
+    let mut in_shell = std::collections::HashSet::new();
+    let mut shells: Vec<Vec<u64>> = Vec::new();
+    for kind in ["CLOSED_SHELL", "OPEN_SHELL", "CONNECTED_FACE_SET"] {
+        for id in f.ids_of(kind) {
+            let faces = f.part(id, kind).and_then(|a| a.get(1)).map(|v| v.refs()).unwrap_or_default();
+            in_shell.extend(faces.iter().copied());
+            shells.push(faces);
+        }
+    }
+    let mut loose: BTreeMap<Vec<u32>, Vec<u64>> = BTreeMap::new();
+    for id in f.ids_of("ADVANCED_FACE").into_iter().chain(f.ids_of("FACE_SURFACE")).filter(|i| !in_shell.contains(i)) {
+        loose.entry(asm.map(|a| a.owners(id)).unwrap_or_default()).or_default().push(id);
+    }
+    shells.extend(loose.into_values());
+    shells
+}
+
+/// Surfaces of a file without faces.
+fn read_bare_surfaces(f: &StepFile) -> Vec<u64> {
+    let mut ids: Vec<u64> = f.ids_of("GEOMETRIC_SET").into_iter().chain(f.ids_of("GEOMETRIC_CURVE_SET")).flat_map(|g| f.part(g, f.kind(g)).and_then(|a| a.get(1)).map(|v| v.refs()).unwrap_or_default()).collect();
+    if ids.is_empty() {
+        ids = f.ids_of("B_SPLINE_SURFACE_WITH_KNOTS");
+    }
+    ids.retain(|&id| {
+        let kind = f.kind(id);
+        !kind.contains("CURVE") && kind != "CARTESIAN_POINT"
+    });
+    ids
 }
 
 impl Model {
@@ -221,47 +310,26 @@ impl Model {
     }
 
     pub fn from_file(f: &StepFile, opts: &StepOptions) -> Result<Model, String> {
-        let diag = file_diag(f);
+        let structure = assembly::read(f)?;
+        let mut notes = structure.as_ref().map(|a| a.notes.clone()).unwrap_or_default();
+        let asm = structure.as_ref().filter(|a| a.places_parts());
+        let mut shells = read_shells(f, asm);
+        let bare_surfaces = shells.is_empty();
+        if bare_surfaces {
+            // no topology: each surface is a face on its whole domain
+            shells = read_bare_surfaces(f).into_iter().map(|id| vec![id]).collect();
+        }
+        let parts = asm.map(|a| parts_of(a, &shells, &mut notes)).unwrap_or_default();
+        let diag = if parts.is_empty() { file_diag(f) } else { placed_diag(f, &parts, &shells) };
         let tol = Tol {
             chord: if opts.chord_tol > 0.0 { opts.chord_tol } else { opts.rel_chord_tol.max(1e-9) * diag },
             angle: opts.angle_tol_deg.clamp(1.0, 90.0).to_radians(),
             max_edge: if opts.max_edge > 0.0 { opts.max_edge } else { opts.rel_max_edge.max(1e-6) * diag },
         };
-        let m = Model { vertices: vec![], edges: vec![], faces: vec![], notes: vec![], unsupported: BTreeMap::new(), length_scale: f.length_scale, diag, tol, n_shells: 0, bare_surfaces: false };
+        let m = Model { vertices: vec![], edges: vec![], faces: vec![], notes, unsupported: BTreeMap::new(), length_scale: f.length_scale, diag, tol, n_shells: shells.len(), parts, bare_surfaces };
         let mut b = Builder { f, m, vmap: HashMap::new(), emap: HashMap::new(), smap: HashMap::new() };
-        // shells and their faces; faces outside any shell form one more body
-        let mut in_shell = std::collections::HashSet::new();
-        let mut shells: Vec<Vec<u64>> = Vec::new();
-        for kind in ["CLOSED_SHELL", "OPEN_SHELL", "CONNECTED_FACE_SET"] {
-            for id in f.ids_of(kind) {
-                let faces = f.part(id, kind).and_then(|a| a.get(1)).map(|v| v.refs()).unwrap_or_default();
-                in_shell.extend(faces.iter().copied());
-                shells.push(faces);
-            }
-        }
-        let loose: Vec<u64> = f.ids_of("ADVANCED_FACE").into_iter().chain(f.ids_of("FACE_SURFACE")).filter(|i| !in_shell.contains(i)).collect();
-        if !loose.is_empty() {
-            shells.push(loose);
-        }
-        for (k, faces) in shells.iter().enumerate() {
-            for &fid in faces {
-                b.face(fid, k)?;
-            }
-        }
-        b.m.n_shells = shells.len();
-        if shells.is_empty() {
-            // no topology: bare surfaces (each surface is a face on its whole domain)
-            b.m.bare_surfaces = true;
-            let mut ids: Vec<u64> = f.ids_of("GEOMETRIC_SET").into_iter().chain(f.ids_of("GEOMETRIC_CURVE_SET")).flat_map(|g| f.part(g, f.kind(g)).and_then(|a| a.get(1)).map(|v| v.refs()).unwrap_or_default()).collect();
-            if ids.is_empty() {
-                ids = f.ids_of("B_SPLINE_SURFACE_WITH_KNOTS");
-            }
-            let first_bare_vertex = b.m.vertices.len();
-            for (k, sid) in ids.into_iter().enumerate() {
-                let kind = f.kind(sid).to_string();
-                if kind.contains("CURVE") || kind == "CARTESIAN_POINT" {
-                    continue;
-                }
+        if bare_surfaces {
+            for (k, sid) in shells.iter().flatten().copied().enumerate() {
                 match b.surface(sid) {
                     Ok(s) => match b.natural_loop(&s) {
                         Some(l) => b.m.faces.push(Face { step_id: sid, surface_id: sid, surface: s, same_sense: true, bounds: vec![], shell: k, natural: Some(l) }),
@@ -271,7 +339,13 @@ impl Model {
                 }
             }
             b.m.n_shells = b.m.faces.len();
-            b.m.weld_natural(first_bare_vertex);
+            b.m.weld_natural();
+        } else {
+            for (k, faces) in shells.iter().enumerate() {
+                for &fid in faces {
+                    b.face(fid, k)?;
+                }
+            }
         }
         let mut m = b.m;
         if !m.unsupported.is_empty() {
@@ -288,20 +362,30 @@ impl Model {
         Ok(m)
     }
 
-    /// Merge the boundary vertices (from `first` on) of bare surfaces that
-    /// coincide, so patches that share a boundary share its vertices.
-    fn weld_natural(&mut self, first: usize) {
+    /// Merge the boundary vertices of bare surfaces that coincide, so patches
+    /// of one part that share a boundary share its vertices.
+    fn weld_natural(&mut self) {
+        let mut part_of_shell: HashMap<usize, usize> = HashMap::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            part_of_shell.extend(p.shells.iter().map(|&k| (k, i)));
+        }
+        let mut part = vec![0; self.vertices.len()];
+        for f in &self.faces {
+            for &id in f.natural.iter().flat_map(|l| &l.ids) {
+                part[id as usize] = part_of_shell.get(&f.shell).copied().unwrap_or(0);
+            }
+        }
         let tol = 1e-7 * self.diag;
-        let key = |p: Vec3| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64, (p.z / tol).floor() as i64);
-        let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+        let key = |p: Vec3, part: usize| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64, (p.z / tol).floor() as i64, part);
+        let mut grid: HashMap<(i64, i64, i64, usize), Vec<u32>> = HashMap::new();
         let mut map: Vec<u32> = (0..self.vertices.len() as u32).collect();
-        for (i, &p) in self.vertices.iter().enumerate().skip(first) {
-            let k = key(p);
+        for (i, &p) in self.vertices.iter().enumerate() {
+            let k = key(p, part[i]);
             let mut found = None;
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(c) = grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
+                        if let Some(c) = grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz, k.3)) {
                             for &j in c {
                                 if (self.vertices[j as usize] - p).norm() <= tol {
                                     found = Some(j);

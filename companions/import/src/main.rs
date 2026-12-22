@@ -3,7 +3,7 @@
 //!
 //! * `.xfl` / `.fl5` / `.plr` (and `.avl`) -> a Foiley project (`.foiley`);
 //! * `.step` / `.stp` -> an STL body in metres (STEP units are read from
-//!   the file; `--units` scales the result further).
+//!   the file; `--units` replaces them).
 //!
 //! `--wire` writes the JSON that `foiley` reads back instead of a project or
 //! STL (lossless f64).  The report goes to stderr as text, or to stdout as
@@ -26,7 +26,7 @@ struct Cli {
     /// output: .foiley (archives) or .stl (STEP)
     #[arg(long)]
     out: PathBuf,
-    /// extra scale to metres for STEP bodies: auto (the file's own units), m, cm, mm, in, ft or a factor
+    /// length unit of a STEP file: auto (what the file says), m, cm, mm, in, ft or metres per unit
     #[arg(long, default_value = "auto")]
     units: String,
     /// STEP: tessellate to about this many triangles
@@ -40,18 +40,6 @@ struct Cli {
     wire: bool,
 }
 
-fn unit_scale(units: &str) -> Result<Option<f64>, String> {
-    Ok(match units.to_ascii_lowercase().as_str() {
-        "auto" | "" => None,
-        "m" => Some(1.0),
-        "cm" => Some(0.01),
-        "mm" => Some(0.001),
-        "in" => Some(0.0254),
-        "ft" => Some(0.3048),
-        s => Some(s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| format!("bad --units {units}"))?),
-    })
-}
-
 fn write_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut w = std::io::BufWriter::new(f);
@@ -60,16 +48,10 @@ fn write_json<T: serde::Serialize>(path: &Path, v: &T) -> Result<(), String> {
 }
 
 fn step(cli: &Cli) -> Result<serde_json::Value, String> {
-    let text = std::fs::read_to_string(&cli.input).map_err(|e| format!("cannot read {}: {e}", cli.input.display()))?;
-    let (mut tris, mut notes): (Vec<Tri>, Vec<String>) = foiley_import::step::read_step_target_with(&text, cli.target_triangles, &Progress::none())?;
-    if let Some(s) = unit_scale(&cli.units)? {
-        for t in &mut tris {
-            for p in t.iter_mut() {
-                *p = *p * s;
-            }
-        }
-        notes.push(format!("scaled by {s}"));
-    }
+    let bytes = std::fs::read(&cli.input).map_err(|e| format!("cannot read {}: {e}", cli.input.display()))?;
+    // names may be in any 8-bit encoding; the geometry is ASCII
+    let text = String::from_utf8_lossy(&bytes);
+    let (tris, notes): (Vec<Tri>, Vec<String>) = foiley_import::step::read_step_target_with(&text, cli.target_triangles, foiley_app::jobs::parse_unit(&cli.units)?, &Progress::none())?;
     let report = serde_json::json!({ "source": cli.input.file_name().map(|f| f.to_string_lossy().to_string()), "triangles": tris.len(), "notes": notes });
     if cli.wire {
         write_json(&cli.out, &foiley_app::companion::StepWire { triangles: tris, notes })?;

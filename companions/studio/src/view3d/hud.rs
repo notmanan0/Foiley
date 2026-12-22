@@ -286,7 +286,6 @@ pub(crate) fn draw_orientation_gizmo(
 
     let b = cam.basis();
     struct AxisNode {
-        dir: Vec3,
         label: &'static str,
         pos_axis: bool,
         col: Color32,
@@ -347,7 +346,6 @@ pub(crate) fn draw_orientation_gizmo(
             let sy = dir.dot(b.up) as f32;
             let depth = -dir.dot(b.forward); // larger = closer to viewer
             AxisNode {
-                dir,
                 label,
                 pos_axis,
                 col,
@@ -423,7 +421,6 @@ pub(crate) fn draw_orientation_gizmo(
                 );
             }
         }
-        let _ = n.dir;
     }
 
     if let Some(i) = hovered_node {

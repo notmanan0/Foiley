@@ -21,21 +21,19 @@ mod free_wake;
 mod lattice;
 
 pub use crate::evaluator::WakeReport;
-pub use free_wake::{FreeWake, WakeSettings};
-pub use lattice::{leishman_horseshoe, pg_horseshoe, segment, semi_infinite, Ground, Lattice};
+pub use free_wake::{FreeWake, RelaxedWake, WakeSettings};
+pub use lattice::{leishman_horseshoe, pg_horseshoe, segment, semi_infinite, Lattice};
 
 /// Right-hand sides of the six unit solutions (u, v, w, p, q, r about `cog`),
 /// including slender-body interference when `body_segs` is non-empty.
-pub(super) fn unit_rhs(mesh: &Mesh, cog: Vec3, body_segs: &[crate::avl::lattice::BodySegment], beta: f64, ground: Option<f64>) -> DenseMatrix {
-    let n = mesh.panels.len();
-    let mut rhs = DenseMatrix::zeros(n, 6);
-    let z_sym = ground.map(|h| (1.0, -h));
+fn unit_rhs(cog: Vec3, body_segs: &[crate::avl::lattice::BodySegment], lat: &Lattice<'_>) -> DenseMatrix {
+    let mut rhs = DenseMatrix::zeros(lat.mesh.panels.len(), 6);
     let e = [Vec3::X, Vec3::Y, Vec3::Z];
-    for (i, p) in mesh.panels.iter().enumerate() {
+    for (i, p) in lat.mesh.panels.iter().enumerate() {
         let r = p.ctrl - cog;
         for (k, &ek) in e.iter().enumerate() {
-            let vb_t = crate::avl::lattice::slender_body_velocity(body_segs, cog, beta, z_sym, p.ctrl, ek, Vec3::ZERO);
-            let vb_r = crate::avl::lattice::slender_body_velocity(body_segs, cog, beta, z_sym, p.ctrl, Vec3::ZERO, ek);
+            let vb_t = body_velocity(body_segs, lat, cog, p.ctrl, ek, Vec3::ZERO);
+            let vb_r = body_velocity(body_segs, lat, cog, p.ctrl, Vec3::ZERO, ek);
             rhs.set(i, k, -(ek + vb_t).dot(p.normal));
             rhs.set(i, 3 + k, -(r.cross(ek) + vb_r).dot(p.normal));
         }
@@ -43,51 +41,50 @@ pub(super) fn unit_rhs(mesh: &Mesh, cog: Vec3, body_segs: &[crate::avl::lattice:
     rhs
 }
 
-type BindVel = (Vec<f64>, Vec<f64>, Vec<f64>);
-
-/// Cached column-major bound-midpoint induced velocity operator (`n <= 3000`).
-fn build_bind_v(lat: &Lattice<'_>, prog: &Progress) -> Result<Option<BindVel>, PlaneError> {
-    let n = lat.mesh.panels.len();
-    if n == 0 || n > 3000 {
-        return Ok(None);
-    }
-    let mids: Vec<Vec3> = lat.mesh.panels.iter().map(|p| (p.va + p.vb) * 0.5).collect();
-    let wings: Vec<usize> = lat.mesh.panels.iter().map(|p| p.wing).collect();
-    let mut bx = vec![0.0f64; n * n];
-    let mut by = vec![0.0f64; n * n];
-    let mut bz = vec![0.0f64; n * n];
-    bx.par_chunks_mut(n)
-        .zip(by.par_chunks_mut(n))
-        .zip(bz.par_chunks_mut(n))
+/// Velocities at every bound midpoint for each circulation set in `gammas`.
+/// `velocity(j, p, core)` is the influence of element `j`; a panel's own bound
+/// segment, singular at its midpoint, is left out.
+fn bound_velocities<const K: usize>(
+    lat: &Lattice<'_>,
+    gammas: &[&[f64]; K],
+    velocity: impl Fn(usize, Vec3, f64) -> Vec3 + Sync,
+    prog: &Progress,
+) -> Result<[Vec<Vec3>; K], PlaneError> {
+    let panels = &lat.mesh.panels;
+    let at: Vec<[Vec3; K]> = panels
+        .par_iter()
         .enumerate()
-        .for_each(|(j, ((cx, cy), cz))| {
+        .map(|(i, target)| {
+            let mut v = [Vec3::ZERO; K];
             if prog.is_cancelled() {
-                return;
+                return v;
             }
-            let src_wing = wings[j];
-            let rc_same = lat.rc;
-            let rc_cross = lat.source_cross_core(j);
-            for i in 0..n {
-                let rc = if src_wing == wings[i] { rc_same } else { rc_cross };
-                let v = lat.bound_midpoint_velocity(j, mids[i], rc, i == j);
-                cx[i] = v.x;
-                cy[i] = v.y;
-                cz[i] = v.z;
+            let mid = (target.va + target.vb) * 0.5;
+            for j in 0..panels.len() {
+                let mut unit = velocity(j, mid, lat.collocation_core(j, i));
+                if i == j {
+                    unit -= lat.own_bound_velocity(j, mid);
+                }
+                for (vk, g) in v.iter_mut().zip(gammas) {
+                    *vk += unit * g[j];
+                }
             }
-        });
+            v
+        })
+        .collect();
     prog.check()?;
-    Ok(Some((bx, by, bz)))
+    Ok(std::array::from_fn(|k| at.iter().map(|v| v[k]).collect()))
 }
 
-/// Factored VLM system with unit solutions, bound-midpoint induced velocity
-/// operator (for AVL-accurate Kutta-Joukowski moments), and optional slender bodies.
+/// Factored VLM system: the unit solutions, the velocities they induce at the
+/// bound midpoints (for the Kutta-Joukowski moments) and the slender bodies.
 pub struct VlmSystem<'a> {
     pub lat: Lattice<'a>,
     pub cog: Vec3,
     /// unit solutions: u, v, w, p, q, r
     pub unit: [Vec<f64>; 6],
-    /// cached bound-midpoint velocity operator (column-major)
-    bind_v: Option<BindVel>,
+    /// bound-midpoint velocities of the unit solutions, bodies included
+    unit_velocity: [Vec<Vec3>; 6],
     /// optional slender-body fuselage segments
     pub body_segs: Vec<crate::avl::lattice::BodySegment>,
     /// linear-solve diagnostics (empty when off)
@@ -132,13 +129,8 @@ impl<'a> VlmSystem<'a> {
             if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            let src_wing = mesh.panels[j].wing;
-            let rc_same = lat.rc;
-            let rc_cross = lat.source_cross_core(j);
             for (i, v) in col.iter_mut().enumerate() {
-                let pi = &mesh.panels[i];
-                let rc = if src_wing == pi.wing { rc_same } else { rc_cross };
-                *v = lat.element_velocity_with_core(j, pi.ctrl, false, rc).dot(pi.normal);
+                *v = lat.control_velocity(j, i).dot(mesh.panels[i].normal);
             }
             let d = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if d.is_multiple_of(64) {
@@ -154,7 +146,7 @@ impl<'a> VlmSystem<'a> {
         prog.set(0.85);
         prog.check()?;
         let body_segs = crate::avl::lattice::slender_body_segments(fuses);
-        let mut rhs = unit_rhs(mesh, cog, &body_segs, lat.beta, lat.ground);
+        let mut rhs = unit_rhs(cog, &body_segs, &lat);
         let b0 = if diag != Diagnostics::Off { rhs.clone() } else { DenseMatrix::default() };
         lu.solve_many(&mut rhs);
         let report = if diag != Diagnostics::Off {
@@ -176,9 +168,35 @@ impl<'a> VlmSystem<'a> {
             SolveReport::default()
         };
         let unit = std::array::from_fn(|k| rhs.col(k).to_vec());
-        let bind_v = build_bind_v(&lat, prog)?;
+        prog.set(0.9);
+        let sys = Self::from_unit(lat, cog, unit, body_segs, report, |lat, j, p, rc| lat.element_velocity_with_core(j, p, false, rc), prog)?;
         prog.set(1.0);
-        Ok(VlmSystem { lat, cog, unit, bind_v, body_segs, report })
+        Ok(sys)
+    }
+
+    /// Assemble a system from its unit circulations; `velocity` is the
+    /// influence of one element with the wake those circulations belong to.
+    fn from_unit(
+        lat: Lattice<'a>,
+        cog: Vec3,
+        unit: [Vec<f64>; 6],
+        body_segs: Vec<crate::avl::lattice::BodySegment>,
+        report: SolveReport,
+        velocity: impl Fn(&Lattice<'a>, usize, Vec3, f64) -> Vec3 + Sync,
+        prog: &Progress,
+    ) -> Result<Self, PlaneError> {
+        let gammas: [&[f64]; 6] = std::array::from_fn(|k| unit[k].as_slice());
+        let mut unit_velocity = bound_velocities(&lat, &gammas, |j, p, rc| velocity(&lat, j, p, rc), prog)?;
+        if !body_segs.is_empty() {
+            let e = [Vec3::X, Vec3::Y, Vec3::Z];
+            for (k, vel) in unit_velocity.iter_mut().enumerate() {
+                let (vinf, omega) = if k < 3 { (e[k], Vec3::ZERO) } else { (Vec3::ZERO, e[k - 3]) };
+                for (v, p) in vel.iter_mut().zip(&lat.mesh.panels) {
+                    *v += body_velocity(&body_segs, &lat, cog, (p.va + p.vb) * 0.5, vinf, omega);
+                }
+            }
+        }
+        Ok(VlmSystem { lat, cog, unit, unit_velocity, body_segs, report })
     }
 
     /// Circulations for freestream `vinf` (relative air velocity) and body rates `omega`.
@@ -186,46 +204,59 @@ impl<'a> VlmSystem<'a> {
         crate::wake::combine_unit(&self.unit, vinf, omega)
     }
 
-    /// Aerodynamic loads (in N / (rho) i.e. per unit density) for given circulations.
-    pub fn loads(&self, gamma: &[f64], vinf: Vec3, omega: Vec3) -> crate::analysis::RawLoads {
-        let mesh = self.lat.mesh;
-        let n = mesh.panels.len();
-        let bound = self.lat.bound_circulation(gamma);
-        let sg = self.lat.strip_circulation(gamma);
-        let wdir = vinf.normalized();
-        // Bound-midpoint induced velocity via cached column-major GEMV (matches AVL 3.52 moments)
-        let mut vind_x = vec![0.0f64; n];
-        let mut vind_y = vec![0.0f64; n];
-        let mut vind_z = vec![0.0f64; n];
-        if let Some((bx, by, bz)) = &self.bind_v {
-            for (j, &gj) in gamma.iter().enumerate() {
-                if gj == 0.0 {
-                    continue;
-                }
-                let base = j * n;
-                let (cx, cy, cz) = (&bx[base..base + n], &by[base..base + n], &bz[base..base + n]);
-                for i in 0..n {
-                    vind_x[i] += cx[i] * gj;
-                    vind_y[i] += cy[i] * gj;
-                    vind_z[i] += cz[i] * gj;
+    /// Loads per unit density at the state `solve(vinf, omega)` describes.
+    /// O(n), plus the Trefftz-plane sum over strips.
+    pub fn loads_at(&self, vinf: Vec3, omega: Vec3) -> crate::analysis::RawLoads {
+        let c = [vinf.x, vinf.y, vinf.z, omega.x, omega.y, omega.z];
+        let mut induced = vec![Vec3::ZERO; self.lat.mesh.panels.len()];
+        for (unit, ck) in self.unit_velocity.iter().zip(c) {
+            if ck != 0.0 {
+                for (v, u) in induced.iter_mut().zip(unit) {
+                    *v += *u * ck;
                 }
             }
         }
-        let z_sym = self.lat.ground.map(|h| (1.0, -h));
-        let mut panel_force = vec![Vec3::ZERO; n];
+        self.loads_from(&self.solve(vinf, omega), &induced, vinf, omega)
+    }
+
+    /// Loads per unit density of any circulation set.  O(n^2): the velocities
+    /// at the bound midpoints are summed anew.  Use [`Self::loads_at`] for the
+    /// system's own solutions.
+    pub fn loads(&self, gamma: &[f64], vinf: Vec3, omega: Vec3) -> crate::analysis::RawLoads {
+        let Ok([induced]) = self.velocities_of(gamma, vinf, omega, |j, p, rc| self.lat.element_velocity_with_core(j, p, false, rc), &Progress::none()) else {
+            unreachable!("only a cancelled Progress stops the sum")
+        };
+        self.loads_from(gamma, &induced, vinf, omega)
+    }
+
+    /// Bound-midpoint velocities of one circulation set, bodies included.
+    fn velocities_of(&self, gamma: &[f64], vinf: Vec3, omega: Vec3, velocity: impl Fn(usize, Vec3, f64) -> Vec3 + Sync, prog: &Progress) -> Result<[Vec<Vec3>; 1], PlaneError> {
+        let mut induced = bound_velocities(&self.lat, &[gamma], velocity, prog)?;
+        for (v, p) in induced[0].iter_mut().zip(&self.lat.mesh.panels) {
+            *v += body_velocity(&self.body_segs, &self.lat, self.cog, (p.va + p.vb) * 0.5, vinf, omega);
+        }
+        Ok(induced)
+    }
+
+    /// Loads of circulations `gamma` with the velocities `induced` at the
+    /// bound midpoints.  The induced velocity enters the moment only: the
+    /// induced force comes from the Trefftz plane.
+    fn loads_from(&self, gamma: &[f64], induced: &[Vec3], vinf: Vec3, omega: Vec3) -> crate::analysis::RawLoads {
+        let mesh = self.lat.mesh;
+        let bound = self.lat.bound_circulation(gamma);
+        let sg = self.lat.strip_circulation(gamma);
+        let wdir = vinf.normalized();
+        let mut panel_force = vec![Vec3::ZERO; mesh.panels.len()];
         let mut force = Vec3::ZERO;
         let mut moment = Vec3::ZERO;
         for (j, p) in mesh.panels.iter().enumerate() {
-            let mid = (p.va + p.vb) * 0.5;
-            let dl = p.vb - p.va;
-            let vloc = vinf - omega.cross(mid - self.cog);
-            let f = vloc.cross(dl) * bound[j];
+            let arm = (p.va + p.vb) * 0.5 - self.cog;
+            let vortex = (p.vb - p.va) * bound[j];
+            let vloc = vinf - omega.cross(arm);
+            let f = vloc.cross(vortex);
             panel_force[j] = f;
             force += f;
-            let v_body = crate::avl::lattice::slender_body_velocity(&self.body_segs, self.cog, self.lat.beta, z_sym, mid, vinf, omega);
-            let v_mom = vloc + Vec3::new(vind_x[j], vind_y[j], vind_z[j]) + v_body;
-            let f_mom = v_mom.cross(dl) * bound[j];
-            moment += (mid - self.cog).cross(f_mom);
+            moment += arm.cross((vloc + induced[j]).cross(vortex));
         }
         if !self.body_segs.is_empty() {
             let (fb, mb) = crate::avl::lattice::slender_body_loads(&self.body_segs, self.cog, vinf, omega);
@@ -246,6 +277,10 @@ impl<'a> VlmSystem<'a> {
     }
 }
 
+/// Velocity the slender bodies induce at `p`.
+fn body_velocity(segs: &[crate::avl::lattice::BodySegment], lat: &Lattice<'_>, cog: Vec3, p: Vec3, vinf: Vec3, omega: Vec3) -> Vec3 {
+    crate::avl::lattice::slender_body_velocity(segs, cog, lat.beta, lat.ground.map(|h| (1.0, -h)), p, vinf, omega)
+}
 
 /// Half the Trefftz-plane induced velocity (= the velocity the trailing
 /// vortex sheet induces at the lifting line) at point `m`, for strip

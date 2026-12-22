@@ -4,7 +4,7 @@
 //! and the stability derivatives) gets its raw loads from
 //! [`Evaluator::loads`], so the wake model of the definition is honoured
 //! everywhere.  Direct `System::loads` calls in the drivers are forbidden
-//! (`crates/plane/tests/f007.rs::no_direct_sys_loads`).
+//! (`crates/aero3d/tests/f007.rs::no_direct_sys_loads`).
 //!
 //! A relaxed wake depends on the freestream direction and on the body rates
 //! divided by the speed, but not on the speed itself (every velocity in the
@@ -13,7 +13,7 @@
 
 use crate::analysis::{Method, PlanePolarDef, RawLoads, System};
 use crate::mesh::Mesh;
-use crate::vlm::{FreeWake, WakeSettings};
+use crate::vlm::{RelaxedWake, WakeSettings};
 use crate::PlaneError;
 use foiley_core::{Progress, Vec3};
 use serde::{Deserialize, Serialize};
@@ -69,9 +69,7 @@ impl WakeReport {
 /// A relaxed solution at `speed`, valid for any speed with the same omega/speed.
 struct Relaxed {
     speed: f64,
-    gamma: Vec<f64>,
-    wake: FreeWake,
-    report: WakeReport,
+    solution: RelaxedWake,
 }
 
 /// Raw loads of a factored system under a wake model.
@@ -111,9 +109,7 @@ impl<'a> Evaluator<'a> {
         match (&self.sys, self.is_relaxed()) {
             (System::Vlm(s), true) => {
                 let e = self.relaxed(dir, speed, omega, prog)?;
-                let k = speed / e.speed;
-                let g: Vec<f64> = e.gamma.iter().map(|g| g * k).collect();
-                Ok((s.loads(&g, dir * speed, omega), e.report.clone()))
+                Ok((s.relaxed_loads(&e.solution, speed / e.speed, dir * speed, omega), e.solution.report.clone()))
             }
             _ => Ok((self.sys.loads(dir * speed, omega), WakeReport::default())),
         }
@@ -135,7 +131,7 @@ impl<'a> Evaluator<'a> {
         }
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         match cache.get(&key(dir, speed, omega)) {
-            Some(e) => e.wake.lines.iter().map(|l| l.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect()).collect(),
+            Some(e) => e.solution.wake.lines.iter().map(|l| l.iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect()).collect(),
             None => vec![],
         }
     }
@@ -149,7 +145,7 @@ impl<'a> Evaluator<'a> {
         match &self.sys {
             System::Vlm(s) if self.is_relaxed() && !self.relaxed_derivatives => {
                 let e = self.relaxed(dir, speed, Vec3::ZERO, prog)?;
-                Ok(Some(Evaluator::rigid(System::Vlm(s.frozen(&e.wake, prog)?))))
+                Ok(Some(Evaluator::rigid(System::Vlm(s.frozen(&e.solution.wake, prog)?))))
             }
             _ => Ok(None),
         }
@@ -167,8 +163,8 @@ impl<'a> Evaluator<'a> {
             return Err(PlaneError::Input("relaxed wake needs a VLM system".into()));
         };
         let ws = WakeSettings { max_iter, tol, nseg, relax, length: self.length, c_ref: self.c_ref };
-        let (gamma, wake, report) = s.solve_free_wake(dir * speed, omega, &ws, prog)?;
-        let e = Arc::new(Relaxed { speed, gamma, wake, report });
+        let solution = s.solve_free_wake(dir * speed, omega, &ws, prog)?;
+        let e = Arc::new(Relaxed { speed, solution });
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(k, e.clone());
         Ok(e)
     }

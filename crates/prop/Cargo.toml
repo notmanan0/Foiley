@@ -1,6 +1,6 @@
 [package]
 name = "foiley-prop"
-description = "Propeller, rotor, and electric/IC propulsion suite (QMIL, QPROP, XROTOR acoustics) for Foiley"
+description = "Propeller design (QMIL), analysis (QPROP), motor matching and tonal noise for Foiley"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

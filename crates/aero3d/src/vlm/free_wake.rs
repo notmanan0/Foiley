@@ -1,5 +1,5 @@
-use super::{unit_rhs, VlmSystem};
 use super::lattice::{segment, semi_infinite};
+use super::{body_velocity, unit_rhs, VlmSystem};
 use crate::evaluator::WakeReport;
 use crate::PlaneError;
 use foiley_core::linalg::{DenseMatrix, Lu, SolveReport};
@@ -15,6 +15,15 @@ pub struct FreeWake {
     /// direction of the semi-infinite tail of every line (the freestream
     /// direction the wake was relaxed in)
     pub dir: Vec3,
+}
+
+/// Solution of a relaxed-wake solve.
+pub struct RelaxedWake {
+    pub gamma: Vec<f64>,
+    pub wake: FreeWake,
+    pub report: WakeReport,
+    /// velocities at the bound midpoints
+    induced: Vec<Vec3>,
 }
 
 /// Settings of a relaxed-wake solve (`evaluator::WakeModel::Relaxed`).
@@ -36,28 +45,7 @@ pub struct WakeSettings {
 }
 
 impl<'a> VlmSystem<'a> {
-    /// Velocity of element j without its trailing legs.
-    fn element_core(&self, j: usize, p: Vec3, rc: f64) -> Vec3 {
-        let lat = &self.lat;
-        let pj = &lat.mesh.panels[j];
-        let (va, vb) = (pj.va, pj.vb);
-        if !lat.rings {
-            return segment(p, va, vb, rc);
-        }
-        match lat.next[j] {
-            Some(k) => {
-                let (na, nb) = (lat.mesh.panels[k].va, lat.mesh.panels[k].vb);
-                segment(p, va, vb, rc) + segment(p, vb, nb, rc) + segment(p, nb, na, rc) + segment(p, na, va, rc)
-            }
-            None => {
-                let [la, ta, tb, lb] = pj.nodes;
-                let ca = ta + (ta - la) * 0.25;
-                let cb = tb + (tb - lb) * 0.25;
-                segment(p, va, vb, rc) + segment(p, vb, cb, rc) + segment(p, ca, va, rc)
-            }
-        }
-    }
-
+    /// Corners of element `j` where its trailing legs start.
     fn corners(&self, j: usize) -> (Vec3, Vec3) {
         let pj = &self.lat.mesh.panels[j];
         if !self.lat.rings {
@@ -67,19 +55,66 @@ impl<'a> VlmSystem<'a> {
         (ta + (ta - la) * 0.25, tb + (tb - lb) * 0.25)
     }
 
+    /// Velocity of element `j` without its trailing legs, `p` and the result
+    /// in Prandtl-Glauert coordinates.
+    fn element_core(&self, j: usize, p: Vec3, rc: f64) -> Vec3 {
+        let lat = &self.lat;
+        let seg = |a: Vec3, b: Vec3| segment(p, lat.pg_point(a), lat.pg_point(b), rc);
+        let pj = &lat.mesh.panels[j];
+        let (va, vb) = (pj.va, pj.vb);
+        if !lat.rings {
+            return seg(va, vb);
+        }
+        match lat.next[j] {
+            Some(k) => {
+                let (na, nb) = (lat.mesh.panels[k].va, lat.mesh.panels[k].vb);
+                seg(va, vb) + seg(vb, nb) + seg(nb, na) + seg(na, va)
+            }
+            None => {
+                let (ca, cb) = self.corners(j);
+                seg(va, vb) + seg(vb, cb) + seg(ca, va)
+            }
+        }
+    }
+
+    /// Velocity of one wake line of unit circulation, `p` and the result in
+    /// Prandtl-Glauert coordinates.
     fn polyline(&self, line: &[Vec3], dir: Vec3, p: Vec3, rc: f64) -> Vec3 {
+        let lat = &self.lat;
         let mut v = Vec3::ZERO;
         for w in line.windows(2) {
-            v += segment(p, w[0], w[1], rc);
+            v += segment(p, lat.pg_point(w[0]), lat.pg_point(w[1]), rc);
         }
         if let Some(last) = line.last() {
-            v += semi_infinite(p, *last, dir, rc);
+            v += semi_infinite(p, lat.pg_point(*last), lat.pg_point(dir).normalized(), rc);
         }
         v
     }
 
-    fn with_ground(&self, p: Vec3, f: impl Fn(Vec3) -> Vec3) -> Vec3 {
-        self.lat.with_ground_fn(p, f)
+    /// `f` at the Prandtl-Glauert image of `p`, plus the ground image.
+    fn with_images(&self, p: Vec3, f: impl Fn(Vec3) -> Vec3) -> Vec3 {
+        self.lat.with_ground_fn(p, |q| self.lat.pg_velocity(f(self.lat.pg_point(q))))
+    }
+
+    /// Velocity at `p` of the wake legs `fw` gives element `j`.
+    fn legs_velocity(&self, fw: &FreeWake, j: usize, p: Vec3, rc: f64) -> Vec3 {
+        match fw.legs[j] {
+            Some((la, lb)) => self.with_images(p, |q| self.polyline(&fw.lines[lb], fw.dir, q, rc) - self.polyline(&fw.lines[la], fw.dir, q, rc)),
+            None => Vec3::ZERO,
+        }
+    }
+
+    /// Velocity at `p` of element `j` with the wake `fw`.
+    fn wake_element_velocity(&self, fw: &FreeWake, j: usize, p: Vec3, rc: f64) -> Vec3 {
+        self.with_images(p, |q| self.element_core(j, q, rc)) + self.legs_velocity(fw, j, p, rc)
+    }
+
+    /// Loads of a relaxed solution scaled by `scale` (the wake shape does not
+    /// depend on the speed).
+    pub fn relaxed_loads(&self, sol: &RelaxedWake, scale: f64, vinf: Vec3, omega: Vec3) -> crate::analysis::RawLoads {
+        let gamma: Vec<f64> = sol.gamma.iter().map(|g| g * scale).collect();
+        let induced: Vec<Vec3> = sol.induced.iter().map(|v| *v * scale).collect();
+        self.loads_from(&gamma, &induced, vinf, omega)
     }
 
     /// Segment lengths along a wake line (geometric, fine near the trailing edge).
@@ -134,58 +169,43 @@ impl<'a> VlmSystem<'a> {
         let n = mesh.panels.len();
         let mut a = DenseMatrix::zeros(n, n);
         a.fill_columns_par(|j, col| {
-            let src_wing = mesh.panels[j].wing;
-            let rc_same = self.lat.rc;
-            let rc_cross = self.lat.source_cross_core(j);
-            let leg_j = fw.legs[j];
             for (i, v) in col.iter_mut().enumerate() {
                 let p = &mesh.panels[i];
-                let rc = if src_wing == p.wing { rc_same } else { rc_cross };
-                let vel = self.with_ground(p.ctrl, |x| {
-                    let mut w = self.element_core(j, x, rc);
-                    if let Some((la, lb)) = leg_j {
-                        w += self.polyline(&fw.lines[lb], fw.dir, x, rc) - self.polyline(&fw.lines[la], fw.dir, x, rc);
-                    }
-                    w
-                });
-                *v = vel.dot(p.normal);
+                *v = self.wake_element_velocity(fw, j, p.ctrl, self.lat.collocation_core(j, i)).dot(p.normal);
             }
         });
         a
     }
 
     /// Solve with a relaxed wake for one freestream `vinf` and body rates
-    /// `omega` using an exact Sherman-Morrison-Woodbury low-rank update:
-    /// the invariant wing-body matrix `A_0` is factored ONCE, and each wake
-    /// relaxation iteration updates ONLY the `N_te` trailing-wake columns
-    /// via a tiny `N_te x N_te` capacitance solve (exact to ~1e-14, 5-25x faster).
-    pub fn solve_free_wake(&self, vinf: Vec3, omega: Vec3, ws: &WakeSettings, prog: &Progress) -> Result<(Vec<f64>, FreeWake, WakeReport), PlaneError> {
+    /// `omega`.  Only the trailing elements' columns change while the wake
+    /// moves, so the matrix without wake legs is factored once and each
+    /// iteration is a Sherman-Morrison-Woodbury update of those columns.
+    pub fn solve_free_wake(&self, vinf: Vec3, omega: Vec3, ws: &WakeSettings, prog: &Progress) -> Result<RelaxedWake, PlaneError> {
         let mesh = self.lat.mesh;
         let n = mesh.panels.len();
         let dir = vinf.normalized();
         let seg_len = Self::wake_segments(ws.length, ws.nseg);
         let mut fw = self.rigid_wake(dir, ws.length, ws.nseg);
-        let rhs0: Vec<f64> = mesh.panels.iter().map(|p| -(vinf - omega.cross(p.ctrl - self.cog)).dot(p.normal)).collect();
+        // onset flow: freestream, rotation and slender bodies
+        let onset = |p: Vec3| vinf - omega.cross(p - self.cog) + body_velocity(&self.body_segs, &self.lat, self.cog, p, vinf, omega);
+        let rhs0: Vec<f64> = mesh.panels.iter().map(|p| -onset(p.ctrl).dot(p.normal)).collect();
         let c_ref = ws.c_ref.max(1e-12);
         let relax = ws.relax;
 
-        // Identify the trailing-edge columns whose wake legs move during relaxation
         let te_cols: Vec<usize> = (0..n).filter(|&j| fw.legs[j].is_some()).collect();
         let m_te = te_cols.len();
 
-        // Build and factor the invariant wing-body base matrix A_0 ONCE
+        // the matrix without wake legs
         let mut a0 = DenseMatrix::zeros(n, n);
         a0.fill_columns_par(|j, col| {
             if prog.is_cancelled() {
                 return;
             }
-            let src_wing = mesh.panels[j].wing;
-            let rc_same = self.lat.rc;
-            let rc_cross = self.lat.source_cross_core(j);
             for (i, v) in col.iter_mut().enumerate() {
                 let p = &mesh.panels[i];
-                let rc = if src_wing == p.wing { rc_same } else { rc_cross };
-                *v = self.with_ground(p.ctrl, |x| self.element_core(j, x, rc)).dot(p.normal);
+                let rc = self.lat.collocation_core(j, i);
+                *v = self.with_images(p.ctrl, |q| self.element_core(j, q, rc)).dot(p.normal);
             }
         });
         let lu0 = Lu::factor_with(a0, prog)?;
@@ -200,30 +220,21 @@ impl<'a> VlmSystem<'a> {
             let g = if m_te == 0 {
                 g0.clone()
             } else {
-                // Build ONLY the N x N_te wake-leg delta columns W
+                // columns of the wake legs
                 let mut z = DenseMatrix::zeros(n, m_te);
                 z.data.par_chunks_mut(n).enumerate().for_each(|(c_idx, col)| {
                     if prog.is_cancelled() {
                         return;
                     }
                     let j = te_cols[c_idx];
-                    let src_wing = mesh.panels[j].wing;
-                    let rc_same = self.lat.rc;
-                    let rc_cross = self.lat.source_cross_core(j);
-                    let (la, lb) = fw.legs[j].unwrap();
                     for (i, v) in col.iter_mut().enumerate() {
                         let p = &mesh.panels[i];
-                        let rc = if src_wing == p.wing { rc_same } else { rc_cross };
-                        let vel = self.with_ground(p.ctrl, |x| {
-                            self.polyline(&fw.lines[lb], fw.dir, x, rc) - self.polyline(&fw.lines[la], fw.dir, x, rc)
-                        });
-                        *v = vel.dot(p.normal);
+                        *v = self.legs_velocity(&fw, j, p.ctrl, self.lat.collocation_core(j, i)).dot(p.normal);
                     }
                 });
                 prog.check()?;
-                // Solve A_0 Z = W against the cached base LU
                 lu0.solve_many(&mut z);
-                // Capacitance matrix C = I + E^T Z (size N_te x N_te)
+                // capacitance matrix I + E^T Z
                 let mut cap = DenseMatrix::zeros(m_te, m_te);
                 for cj in 0..m_te {
                     let zcol = z.col(cj);
@@ -246,7 +257,7 @@ impl<'a> VlmSystem<'a> {
                     }
                     g
                 } else {
-                    // Fallback to full solve if capacitance is singular
+                    // singular capacitance matrix: factor the full one
                     let lu = Lu::factor_with(self.wake_matrix(&fw), prog)?;
                     let mut g = rhs0.clone();
                     lu.solve(&mut g);
@@ -276,7 +287,7 @@ impl<'a> VlmSystem<'a> {
                 }
             }
             let induced = |x: Vec3| -> Vec3 {
-                self.with_ground(x, |y| {
+                self.with_images(x, |y| {
                     let mut v = Vec3::ZERO;
                     for (j, &gj) in gamma[..n].iter().enumerate() {
                         if gj != 0.0 {
@@ -299,7 +310,7 @@ impl<'a> VlmSystem<'a> {
                         if prog.is_cancelled() {
                             return out;
                         }
-                        let v = vinf - omega.cross(l[k] - self.cog) + induced(l[k]);
+                        let v = onset(l[k]) + induced(l[k]);
                         let step = *out.last().unwrap() + v.normalized() * *d;
                         out.push(l[k + 1] * (1.0 - relax) + step * relax);
                     }
@@ -315,7 +326,8 @@ impl<'a> VlmSystem<'a> {
         if !rep.circulation.is_finite() {
             rep.circulation = f64::MAX;
         }
-        Ok((gamma, fw, rep))
+        let [induced] = self.velocities_of(&gamma, vinf, omega, |j, p, rc| self.wake_element_velocity(&fw, j, p, rc), prog)?;
+        Ok(RelaxedWake { gamma, induced, wake: fw, report: rep })
     }
 
     /// A system whose wake is frozen in the shape `fw`: the matrix with
@@ -323,17 +335,51 @@ impl<'a> VlmSystem<'a> {
     /// perturbations about a relaxed reference state superpose.
     pub fn frozen(&self, fw: &FreeWake, prog: &Progress) -> Result<VlmSystem<'a>, PlaneError> {
         let lu = Lu::factor_with(self.wake_matrix(fw), prog)?;
-        let mut rhs = unit_rhs(self.lat.mesh, self.cog, &self.body_segs, self.lat.beta, self.lat.ground);
+        let mut rhs = unit_rhs(self.cog, &self.body_segs, &self.lat);
         lu.solve_many(&mut rhs);
         let unit = std::array::from_fn(|k| rhs.col(k).to_vec());
-        Ok(VlmSystem {
-            lat: self.lat.clone(),
-            cog: self.cog,
+        Self::from_unit(
+            self.lat.clone(),
+            self.cog,
             unit,
-            bind_v: self.bind_v.clone(),
-            body_segs: self.body_segs.clone(),
-            report: SolveReport::default(),
-        })
+            self.body_segs.clone(),
+            SolveReport::default(),
+            |_, j, p, rc| self.wake_element_velocity(fw, j, p, rc),
+            prog,
+        )
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{build, MeshOptions};
+    use foiley_core::linalg::Diagnostics;
+
+    /// Unrelaxed wake lines along x are the rigid wake, so the solution, the
+    /// loads and the frozen system must equal the rigid ones, with bodies,
+    /// compressibility and ground included.
+    #[test]
+    fn straight_wake_lines_reproduce_the_rigid_wake() {
+        let mut plane = crate::geom::Plane::default_plane("flat", "flat");
+        plane.fuses.push(crate::geom::Fuse::default_pod());
+        let mesh = build(&plane, &crate::FoilDb::new(), &MeshOptions { allow_missing_foils: true, ..Default::default() }).unwrap();
+        let none = Progress::none();
+        for ground in [None, Some(0.5)] {
+            let sys = VlmSystem::build_full(&mesh, true, Vec3::X * 0.1, ground, 0.5, &plane.fuses, &none, Diagnostics::Off).unwrap();
+            let omega = Vec3::new(0.1, 0.2, -0.1);
+            let ws = WakeSettings { max_iter: 0, tol: 1e-6, nseg: 20, relax: 0.5, length: 5.0, c_ref: 0.2 };
+            let sol = sys.solve_free_wake(Vec3::X, omega, &ws, &none).unwrap();
+            let frozen = sys.frozen(&sol.wake, &none).unwrap();
+            let rigid = sys.loads_at(Vec3::X, omega);
+            for (what, raw) in [
+                ("relaxed", sys.relaxed_loads(&sol, 1.0, Vec3::X, omega)),
+                ("frozen", frozen.loads_at(Vec3::X, omega)),
+                ("summed anew", sys.loads(&sys.solve(Vec3::X, omega), Vec3::X, omega)),
+            ] {
+                assert!((raw.force - rigid.force).norm() < 1e-9 * rigid.force.norm(), "{what} force, ground {ground:?}");
+                assert!((raw.moment - rigid.moment).norm() < 1e-9 * rigid.moment.norm(), "{what} moment, ground {ground:?}");
+            }
+        }
+    }
+}

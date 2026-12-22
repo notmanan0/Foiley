@@ -101,14 +101,19 @@ pub struct StepWire {
 }
 
 /// Tessellate a STEP file with `foiley-import` (cancellable through `p`).
-pub fn step_triangles(path: &Path, target: usize, p: &Progress) -> Result<(Vec<[Vec3; 3]>, Vec<String>), String> {
-    let w: StepWire = run_import(path, &["--target-triangles".into(), target.max(1).to_string()], p)?;
+/// `unit` (metres per file unit) replaces the unit the file declares.
+pub fn step_triangles(path: &Path, target: usize, unit: Option<f64>, p: &Progress) -> Result<(Vec<[Vec3; 3]>, Vec<String>), String> {
+    let mut args = vec!["--target-triangles".into(), target.max(1).to_string()];
+    if let Some(u) = unit {
+        args.extend(["--units".into(), u.to_string()]);
+    }
+    let w: StepWire = run_import(path, &args, p)?;
     Ok((w.triangles, w.notes))
 }
 
 /// [`step_triangles`] for STEP text held in memory.
-pub fn step_triangles_from_bytes(bytes: &[u8], target: usize, p: &Progress) -> Result<(Vec<[Vec3; 3]>, Vec<String>), String> {
+pub fn step_triangles_from_bytes(bytes: &[u8], target: usize, unit: Option<f64>, p: &Progress) -> Result<(Vec<[Vec3; 3]>, Vec<String>), String> {
     let tmp = TempFile(temp_path("body.step"));
     std::fs::write(&tmp.0, bytes).map_err(|e| format!("{}: {e}", tmp.0.display()))?;
-    step_triangles(&tmp.0, target, p)
+    step_triangles(&tmp.0, target, unit, p)
 }

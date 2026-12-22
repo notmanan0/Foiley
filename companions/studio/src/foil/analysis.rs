@@ -204,6 +204,7 @@ impl App {
             ui.checkbox(&mut self.fui.show_failed, "mark unconverged points");
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut del = None;
+                let mut export = None;
                 let mut vis_idx = 0;
                 for (i, p) in self.project.foil_polars.iter().enumerate() {
                     let key = labels[i].key.clone();
@@ -231,13 +232,13 @@ impl App {
                         ui.menu_button("...", |ui| {
                             if ui.button("Export CSV").clicked() {
                                 if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.csv", p.export_stem())).save_file()) {
-                                    let _ = std::fs::write(path, p.to_csv());
+                                    export = Some((path, p.to_csv()));
                                 }
                                 ui.close();
                             }
                             if ui.button("Export XFoil text").clicked() {
                                 if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.txt", p.export_stem())).save_file()) {
-                                    let _ = std::fs::write(path, p.to_xfoil_text());
+                                    export = Some((path, p.to_xfoil_text()));
                                 }
                                 ui.close();
                             }
@@ -247,6 +248,9 @@ impl App {
                             }
                         });
                     });
+                }
+                if let Some((path, text)) = export {
+                    self.export(&path, text);
                 }
                 if let Some(i) = del {
                     self.snapshot_foil_polars();
