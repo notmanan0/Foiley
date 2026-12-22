@@ -43,7 +43,7 @@ companions/studio/target/release/foiley-studio   # GUI
 `foiley studio` runs `foiley-studio` from the same directory as `foiley`
 (else from `PATH`), so copy it next to `foiley` to launch Studio through the
 CLI. `foiley` itself links no windowing or GL code (a piped `QUIT` takes
-about 7 ms; see `docs/refactor-v2.md`).
+about 7 ms).
 
 How a start is routed (`crates/cli/src/launch.rs`):
 
@@ -93,8 +93,7 @@ cargo snap project.foiley --module 3d --script capture.snap --out target/snap/ex
 uses the CPU painter. Egui rasterizes the result with wgpu and records the
 adapter in the manifest. Windows can use WARP, and Linux can use a Mesa
 software adapter when one is available. The published archives omit snap
-to keep their download size down. The [viewport checks](docs/snap-review/README.md)
-include scripts for recording the review cases.
+to keep their download size down.
 
 ## Layout
 
