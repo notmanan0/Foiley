@@ -27,7 +27,7 @@ fn save_does_not_delete_tmp_input_or_pareto_or_leave_device_junk() {
     let dest = dir.join("study.foiley");
     let out_dat = dir.join("best.dat");
 
-    // 1. --project study.foiley.tmp --save study.foiley must preserve the input file!
+    // 1. --project study.foiley.tmp --save study.foiley preserves the input file
     let r = foiley()
         .args([
             "foil",
@@ -57,7 +57,7 @@ fn save_does_not_delete_tmp_input_or_pareto_or_leave_device_junk() {
     assert_eq!(std::fs::read_to_string(&in_tmp).unwrap(), proj_json);
     assert!(dest.exists() && out_dat.exists());
 
-    // 2. --pareto study2.foiley.tmp --save study2.foiley must keep the CSV intact!
+    // 2. --pareto study2.foiley.tmp --save study2.foiley keeps the CSV intact
     let dest2 = dir.join("study2.foiley");
     let pareto_tmp = dir.join("study2.foiley.tmp");
     let out_dat2 = dir.join("best2.dat");

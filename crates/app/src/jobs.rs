@@ -330,10 +330,7 @@ impl JobManager {
                             JobStatus::Done
                         }
                     }
-                    Ok(Err(e)) if j.progress.is_cancelled() => {
-                        let _ = e;
-                        JobStatus::Cancelled
-                    }
+                    Ok(Err(_)) if j.progress.is_cancelled() => JobStatus::Cancelled,
                     Ok(Err(e)) => JobStatus::Failed(e),
                     Err(p) => {
                         let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into());

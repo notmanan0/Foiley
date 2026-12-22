@@ -81,16 +81,14 @@ impl App {
                     }
                     if ui.button("AVL mass file (.mass)").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.mass", plane_now.name)).save_file()) {
-                            let _ = std::fs::write(&path, foiley_aero3d::export::avl_mass(&plane_now, &db));
+                            self.export(&path, foiley_aero3d::export::avl_mass(&plane_now, &db));
                         }
                         ui.close();
                     }
                     if ui.button("Panel mesh (.stl)").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.stl", plane_now.name)).save_file()) {
                             match foiley_aero3d::export::stl_mesh(&plane_now, &db, self.pui.view_thick) {
-                                Ok(b) => {
-                                    let _ = std::fs::write(&path, b);
-                                }
+                                Ok(b) => self.export(&path, b),
                                 Err(e) => self.notify(e.to_string(), true),
                             }
                         }
@@ -98,7 +96,7 @@ impl App {
                     }
                     if ui.button("xflr5 plane XML").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.xml", plane_now.name)).save_file()) {
-                            let _ = std::fs::write(&path, foiley_aero3d::xml::write_plane(&plane_now));
+                            self.export(&path, foiley_aero3d::xml::write_plane(&plane_now));
                         }
                         ui.close();
                     }
@@ -384,7 +382,6 @@ pub(crate) fn fuse_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize) -> 
             num_u(ui, "structural mass", &mut f.mass, 0.01, 0.0..=1e6, " kg", "distributed over the skin");
         });
         ui.label(RichText::new("NURBS frames (right half, points from top to bottom)").strong());
-        let np = n.frames.first().map(|fr| fr.points.len()).unwrap_or(0);
         let mut del = None;
         for (i, fr) in n.frames.iter_mut().enumerate() {
             egui::CollapsingHeader::new(format!("frame {} at x = {:.3}", i + 1, fr.x)).id_salt(format!("nf{i}")).show(ui, |ui| {
@@ -421,7 +418,6 @@ pub(crate) fn fuse_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize) -> 
                 n.frames.push(fr);
             }
         }
-        let _ = np;
         return cad_request;
     }
     egui::Grid::new("fuse").num_columns(2).show(ui, |ui| {

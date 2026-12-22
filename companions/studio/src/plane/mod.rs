@@ -199,8 +199,8 @@ pub const VARS3: [&str; 21] = ["alpha (deg)", "beta (deg)", "V (m/s)", "control"
 const DEFAULT_3D_PLOTS: [(usize, usize); 4] = [(0, 4), (5, 4), (0, 9), (0, 13)];
 const TRIMMED_GLIDE_PLOTS: [(usize, usize); 4] = [(2, 14), (2, 12), (2, 20), (2, 0)];
 
-/// Value of plot variable `i`; NaN when the point does not have it (LLT
-/// lateral coefficients), and such points are left out of the plots.
+/// Value of plot variable `i`; NaN when the point does not have it
+/// (a lateral coefficient, the elevator deflection), and such points are left out of the plots.
 fn var3(o: &PlaneOpp, i: usize) -> f64 {
     match i {
         0 => o.alpha,
@@ -815,7 +815,7 @@ mod view3d_analysis_regressions {
         assert!(verify_analysis_mesh_match(&edited, &polar, opp, &edited_mesh, mesh_hash(&edited_mesh), None).is_err());
 
         // Same-count foil replacement (changing camber keeps identical plane struct & panel counts)
-        // is still rejected via mesh_hash!
+        // is still rejected via mesh_hash
         let mut sym = Foil::naca("0012").unwrap();
         sym.name = plane.wings[0].sections[0].foil_left.clone();
         let mut project2 = Project::new("foil_swap");

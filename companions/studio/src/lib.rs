@@ -23,7 +23,7 @@ use foiley_foil2d::analysis::PointDetail;
 use foiley_aero3d::provenance::RenamedLabels;
 use foiley_aero3d::{FoilDb, Plane, PlanePolar, PlanePolarDef};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,7 +41,7 @@ impl Module {
         (Module::FoilDesign, "Foil design", "Create and modify airfoils: NACA, flaps, thickness, camber, LE radius, TE gap, paneling, interpolation"),
         (Module::FoilAnalysis, "2D analysis", "XFoil viscous/inviscid analysis: polars (types 1-4, 6), single points with Cp and boundary layer, batch polar meshes"),
         (Module::PlaneDesign, "Plane design", "Wings, sections, fuselage, masses; geometry, reference dimensions and inertia"),
-        (Module::PlaneAnalysis, "3D analysis", "LLT, VLM and 3D panel analyses (polar types 1-8), span distributions, Cp"),
+        (Module::PlaneAnalysis, "3D analysis", "VLM and 3D panel analyses (polar types 1-9), span distributions, Cp"),
         (Module::Stability, "Stability", "Trimmed stability: derivatives, modes, root locus, time responses"),
     ];
 }
@@ -384,6 +384,14 @@ impl App {
         let m: String = msg.into();
         self.log.push(LogLine { level: if error { LogLevel::Error } else { LogLevel::Info }, text: m.clone(), job: String::new() });
         self.toast = Some((m, Instant::now(), error));
+    }
+
+    /// Write an exported file and report the outcome.
+    fn export(&mut self, path: &Path, bytes: impl AsRef<[u8]>) {
+        match std::fs::write(path, bytes) {
+            Ok(()) => self.notify(format!("wrote {}", path.display()), false),
+            Err(e) => self.notify(format!("{}: {e}", path.display()), true),
+        }
     }
 }
 

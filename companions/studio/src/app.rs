@@ -324,7 +324,7 @@ impl eframe::App for App {
                 });
                 ui.menu_button("Help", |ui| {
                     ui.label("Foiley Studio");
-                    widgets::hint(ui, "2D: XFoil 6.97 engine (Rust port).\n3D: LLT, VLM1/VLM2, constant source/doublet panels.\nAll analyses run in the background: watch the Jobs panel.\nHover any field for an explanation.");
+                    widgets::hint(ui, "2D: XFoil 6.99 engine (Rust port).\n3D: VLM1, VLM2 and linear-doublet panels (PanelP1).\nAll analyses run in the background: watch the Jobs panel.\nHover any field for an explanation.");
                 });
                 ui.separator();
                 for (m, name, help) in Module::ALL {

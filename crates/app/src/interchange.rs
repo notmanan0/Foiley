@@ -9,8 +9,6 @@ pub use foiley_aero3d::export::{ConversionReport, ReportEntry};
 use foiley_aero3d::Plane;
 use std::path::Path;
 
-
-
 /// The objects read from a legacy file (also the wire format between
 /// `foiley-import --wire` and [`import_into`]).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -94,6 +92,12 @@ pub fn import_into(proj: &mut crate::Project, path: &Path) -> Result<ConversionR
 pub fn merge_into(proj: &mut crate::Project, imp: LegacyImport, path: &Path) -> ConversionReport {
     let mut rep = imp.report;
     rep.source = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    // a polar describes the foil it came with, not a project foil that
+    // happens to have the same name
+    let mut polars = imp.polars;
+    for q in polars.iter_mut().filter(|q| q.foil_hash.is_none()) {
+        q.foil_hash = imp.foils.iter().find(|f| f.name == q.foil).map(|f| f.geom_hash());
+    }
     for f in imp.foils {
         if proj.foil(&f.name).is_none() {
             proj.foils.push(f);
@@ -101,13 +105,13 @@ pub fn merge_into(proj: &mut crate::Project, imp: LegacyImport, path: &Path) -> 
             rep.approx(format!("foil '{}'", f.name), "the project already has a foil of that name; the project's one is kept");
         }
     }
-    for q in imp.polars {
+    for q in polars {
         proj.add_foil_polar(q);
     }
     let mut renamed: Vec<(String, String)> = Vec::new();
     for mut pl in imp.planes {
         if proj.planes.iter().any(|p| p.name == pl.name) {
-            let new = format!("{} (imported)", pl.name);
+            let new = proj.unique_plane_name(&format!("{} (imported)", pl.name));
             rep.approx(format!("plane '{}'", pl.name), format!("the project already has a plane of that name; imported as '{new}'"));
             renamed.push((pl.name.clone(), new.clone()));
             pl.name = new;

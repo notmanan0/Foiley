@@ -61,7 +61,7 @@ pub enum Cmd {
     /// 3D wing / plane analyses
     #[command(subcommand)]
     Plane(PlaneCmd),
-    /// Propeller / rotor design (QMIL), motor-prop analysis (QPROP) & acoustics (XROTOR)
+    /// Propeller design (QMIL), motor-propeller analysis (QPROP) and tonal noise
     Prop {
         /// number of blades
         #[arg(long, default_value_t = 2)]
@@ -91,7 +91,7 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Persistent zero-startup JSON-Lines RPC daemon (reads JSON requests on stdin, writes JSON responses on stdout)
+    /// Answer JSON requests on stdin, one per line, with JSON lines on stdout
     Serve,
     /// Run a JSON job script (see `foiley run --help`)
     Run {

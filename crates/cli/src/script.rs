@@ -230,7 +230,9 @@ pub fn run_script(mgr: &mut JobManager, ui: &mut Ui, path: &Path) -> Result<(), 
                     Some(n) => proj.planes.iter().find(|p| &p.name == n).cloned().ok_or_else(|| format!("no plane '{n}'"))?,
                     None => proj.planes.first().cloned().ok_or("no plane loaded")?,
                 };
-                let _ = proj.ensure_plane_foils(&pl, &[base]);
+                for foil in proj.ensure_plane_foils(&pl, &[base]) {
+                    eprintln!("  added foil {foil}");
+                }
                 let mut def = def;
                 if def.name.is_empty() {
                     def.name = def.auto_name();
