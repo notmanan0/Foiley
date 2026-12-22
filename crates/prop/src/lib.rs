@@ -1,10 +1,14 @@
-//! `foiley-prop`: Complete Mark Drela QMIL + QPROP + XROTOR propulsion & rotor suite,
-//! plus 3D propwash/slipstream field generation for coupled blown-wing VLM/AVL analysis.
+//! Propellers: minimum-induced-loss design and blade-element / vortex analysis
+//! after Drela's QMIL and QPROP ("QPROP Formulation", MIT, 2006), a brushless
+//! motor model, and a Gutin estimate of the tonal noise.
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
-/// Section polar model for a blade station (analytic QPROP polar or 2D XFoil lookup).
+/// Speed of sound the design uses, m/s.
+const A_SOUND: f64 = 340.3;
+
+/// Section polar of a blade station (QPROP's analytic form).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct BladeSectionPolar {
     pub cl0: f64,
@@ -37,24 +41,34 @@ impl Default for BladeSectionPolar {
 }
 
 impl BladeSectionPolar {
-    /// Evaluate `(cl, cd, dcl_dalpha)` with smooth post-stall clamping matching QPROP.
-    pub fn eval(&self, alpha_rad: f64, re: f64, mach: f64) -> (f64, f64, f64) {
-        let beta = (1.0 - mach.clamp(0.0, 0.85).powi(2)).sqrt();
+    fn prandtl_glauert(mach: f64) -> f64 {
+        (1.0 - mach.clamp(0.0, 0.85).powi(2)).sqrt()
+    }
+
+    /// `(cl, cd)`: linear lift with a soft limit outside `cl_min..cl_max`,
+    /// parabolic drag scaled with Re plus a stall rise.
+    pub fn eval(&self, alpha_rad: f64, re: f64, mach: f64) -> (f64, f64) {
+        let beta = Self::prandtl_glauert(mach);
         let cl_lin = (self.cl0 + self.cla * alpha_rad) / beta;
-        let (cl, dcl_da, stall_cd) = if cl_lin > self.cl_max {
+        let (cl, stall_cd) = if cl_lin > self.cl_max {
             let excess = cl_lin - self.cl_max;
-            (self.cl_max + 0.1 * excess.tanh(), 0.1 * self.cla / beta, 0.5 * excess * excess)
+            (self.cl_max + 0.1 * excess.tanh(), 0.5 * excess * excess)
         } else if cl_lin < self.cl_min {
             let excess = self.cl_min - cl_lin;
-            (self.cl_min - 0.1 * excess.tanh(), 0.1 * self.cla / beta, 0.5 * excess * excess)
+            (self.cl_min - 0.1 * excess.tanh(), 0.5 * excess * excess)
         } else {
-            (cl_lin, self.cla / beta, 0.0)
+            (cl_lin, 0.0)
         };
         let dcl = cl - self.cl_cd0;
         let cd2 = if dcl >= 0.0 { self.cd2u } else { self.cd2l };
         let re_fac = (re.max(1e3) / self.re_ref.max(1e3)).powf(self.re_exp);
         let cd = (self.cd0 + cd2 * dcl * dcl) * re_fac + stall_cd;
-        (cl, cd, dcl_da)
+        (cl, cd)
+    }
+
+    /// Angle of attack (rad) of the linear lift curve at `cl`.
+    fn alpha_at(&self, cl: f64, mach: f64) -> f64 {
+        (cl * Self::prandtl_glauert(mach) - self.cl0) / self.cla.max(1.0)
     }
 }
 
@@ -77,7 +91,7 @@ pub struct RotorGeometry {
     pub stations: Vec<BladeStation>,
 }
 
-/// QPROP electric brushless motor + battery/ESC model.
+/// Brushless motor with its battery and speed controller (QPROP's model).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MotorModel {
     /// Motor velocity constant (RPM / Volt)
@@ -99,7 +113,7 @@ impl Default for MotorModel {
 }
 
 impl MotorModel {
-    /// Motor torque `(Q_prop, I_amp, P_elec)` at propeller angular speed `omega` (rad/s) and `throttle in [0, 1]`.
+    /// `(Q_prop, I_amp, P_elec)` at propeller angular speed `omega` (rad/s) and `throttle in [0, 1]`.
     pub fn eval(&self, omega_prop: f64, throttle: f64) -> (f64, f64, f64) {
         let kv_rad = self.kv_rpm_per_v * (2.0 * PI / 60.0);
         let kq = 1.0 / kv_rad.max(1e-6);
@@ -113,7 +127,7 @@ impl MotorModel {
     }
 }
 
-/// QMIL design specification for a Minimum-Induced-Loss propeller/rotor.
+/// Design point of a minimum-induced-loss propeller; give one of the targets.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QmilSpec {
     pub name: String,
@@ -131,80 +145,110 @@ pub struct QmilSpec {
     pub polar: BladeSectionPolar,
 }
 
-/// Design an optimum Minimum-Induced-Loss (MIL) propeller blade using Mark Drela's QMIL
-/// Betz-Prandtl-Goldstein formulation (iterates displacement velocity ratio `zeta = v'/V`
-/// until target thrust or shaft power is achieved).
-pub fn qmil_design(spec: &QmilSpec) -> Result<RotorGeometry, String> {
-    let b = spec.blades.max(1) as f64;
-    let r_tip = spec.radius.max(1e-4);
-    let r_hub = spec.hub_radius.clamp(0.05 * r_tip, 0.6 * r_tip);
-    let omega = spec.rpm.max(1.0) * (2.0 * PI / 60.0);
-    let v_inf = spec.velocity.max(0.1);
-    let lambda = v_inf / (omega * r_tip);
-    let n = spec.n_stations.clamp(8, 80);
+/// Flow at one blade radius, from the angle `phi` of the local velocity W to
+/// the rotor plane.  The induced velocity is normal to W.
+struct Section {
+    w: f64,
+    va: f64,
+    vt: f64,
+    /// circulation per blade that the helical wake allows at this angle
+    gamma: f64,
+}
 
-    let build_for_zeta = |zeta: f64| -> (Vec<BladeStation>, f64, f64) {
-        let mut stations = Vec::with_capacity(n);
-        let mut thrust = 0.0;
-        let mut power = 0.0;
-        let dr = (r_tip - r_hub) / n as f64;
-        for i in 0..n {
-            let r = r_hub + (i as f64 + 0.5) * dr;
-            let xi = r / r_tip;
-            let x = omega * r / v_inf; // local speed ratio
-            let phi_t = (lambda * (1.0 + 0.5 * zeta)).atan();
-            // Prandtl tip + hub loss factor F(r)
-            let f_tip = 0.5 * b * (1.0 - xi) / phi_t.sin().max(1e-4);
-            let f_hub = 0.5 * b * (xi - r_hub / r_tip) / phi_t.sin().max(1e-4);
-            let f_loss = ((2.0 / PI) * (-f_tip.min(50.0)).exp().acos()).max(1e-3)
-                * ((2.0 / PI) * (-f_hub.min(50.0)).exp().acos()).max(1e-3);
-            let g_func = f_loss * x * x / (1.0 + x * x);
-            let gamma = (2.0 * PI * v_inf * v_inf / (b * omega)) * zeta * g_func;
-            let phi = ((1.0 + 0.5 * zeta) / x).atan();
-            let wa = v_inf * (1.0 + 0.5 * zeta * (phi.cos().powi(2)));
-            let wt = omega * r - 0.5 * v_inf * zeta * phi.sin() * phi.cos();
-            let w_loc = wa.hypot(wt);
-            let cl = spec.design_cl.clamp(0.15, 1.2);
-            let chord = (2.0 * gamma / (w_loc * cl)).clamp(0.005 * r_tip, 0.45 * r_tip);
-            let alpha_des = (cl - spec.polar.cl0) / spec.polar.cla.max(1.0);
-            let beta_deg = (phi + alpha_des) * 180.0 / PI;
-            let re = w_loc * chord / spec.nu.max(1e-9);
-            let (_, cd, _) = spec.polar.eval(alpha_des, re, w_loc / 340.0);
-            let q = 0.5 * spec.rho * w_loc * w_loc * chord * dr;
-            let dl = q * cl;
-            let dd = q * cd;
-            thrust += b * (dl * phi.cos() - dd * phi.sin());
-            power += b * omega * r * (dl * phi.sin() + dd * phi.cos());
-            stations.push(BladeStation { r, chord, beta_deg, polar: spec.polar });
-        }
+impl Section {
+    /// `blades` blades of tip radius `r_tip` at radius `r`, onset velocities
+    /// `ua` (axial) and `ut` (tangential).
+    fn at(phi: f64, blades: f64, r: f64, r_tip: f64, ua: f64, ut: f64) -> Section {
+        let (sin, cos) = phi.sin_cos();
+        let w = ua * sin + ut * cos;
+        let (va, vt) = (w * sin - ua, ut - w * cos);
+        // Prandtl tip factor with the wake's advance ratio lambda_w = (r/R) tan(phi)
+        let lambda_w = (r / r_tip * phi.tan()).max(1e-9);
+        let f = 0.5 * blades * (1.0 - r / r_tip) / lambda_w;
+        let tip = 2.0 / PI * (-f).exp().acos();
+        let helix = (1.0 + (4.0 * lambda_w * r_tip / (PI * blades * r)).powi(2)).sqrt();
+        Section { w, va, vt, gamma: vt * 4.0 * PI * r / blades * tip * helix }
+    }
+}
+
+/// Radial step of each station: up to halfway to its neighbours, the hub or the tip.
+fn station_widths(radii: &[f64], hub: f64, tip: f64) -> Vec<f64> {
+    let n = radii.len();
+    (0..n)
+        .map(|i| {
+            let inner = if i == 0 { hub } else { 0.5 * (radii[i - 1] + radii[i]) };
+            let outer = if i + 1 == n { tip } else { 0.5 * (radii[i] + radii[i + 1]) };
+            (outer - inner).max(1e-6)
+        })
+        .collect()
+}
+
+/// Minimum-induced-loss blade at a design lift coefficient: the induced
+/// efficiency tan(phi0) / tan(phi) is the same at every radius, and its value
+/// follows from the thrust or power target.  Errors if no loading reaches the
+/// target.
+pub fn qmil_design(spec: &QmilSpec) -> Result<RotorGeometry, String> {
+    let (target, by_thrust) = match (spec.thrust_target, spec.power_target) {
+        (Some(t), _) => (t, true),
+        (None, Some(p)) => (p, false),
+        (None, None) => return Err("propeller design needs a thrust or a power target".into()),
+    };
+    if !(target > 0.0 && spec.radius > 0.0 && spec.rpm > 0.0 && spec.velocity > 0.0) {
+        return Err("propeller design needs a positive target, radius, rpm and airspeed".into());
+    }
+    let blades = spec.blades.max(1) as f64;
+    let r_tip = spec.radius;
+    let r_hub = spec.hub_radius.clamp(0.05 * r_tip, 0.6 * r_tip);
+    let omega = spec.rpm * (2.0 * PI / 60.0);
+    let n = spec.n_stations.clamp(8, 80);
+    let dr = (r_tip - r_hub) / n as f64;
+    let design_cl = spec.design_cl.clamp(0.15, 1.2);
+
+    // blade, thrust and shaft power at induced efficiency 1 / (1 + loading)
+    let blade = |loading: f64| -> (Vec<BladeStation>, f64, f64) {
+        let (mut thrust, mut power) = (0.0, 0.0);
+        let stations = (0..n)
+            .map(|i| {
+                let r = r_hub + (i as f64 + 0.5) * dr;
+                let (ua, ut) = (spec.velocity, omega * r);
+                let phi = ((1.0 + loading) * ua / ut).atan();
+                let s = Section::at(phi, blades, r, r_tip, ua, ut);
+                let chord = (2.0 * s.gamma / (s.w * design_cl)).clamp(0.005 * r_tip, 0.45 * r_tip);
+                // the design value unless the chord met a limit
+                let cl = 2.0 * s.gamma / (s.w * chord);
+                let mach = s.w / A_SOUND;
+                let alpha = spec.polar.alpha_at(cl, mach);
+                let (cl, cd) = spec.polar.eval(alpha, s.w * chord / spec.nu.max(1e-9), mach);
+                let q = 0.5 * spec.rho * s.w * s.w * chord * blades * dr;
+                let (sin, cos) = phi.sin_cos();
+                thrust += q * (cl * cos - cd * sin);
+                power += q * (cl * sin + cd * cos) * ut;
+                BladeStation { r, chord, beta_deg: (phi + alpha).to_degrees(), polar: spec.polar }
+            })
+            .collect();
         (stations, thrust, power)
     };
-
-    // Bisect/secant `zeta` to match thrust_target or power_target
-    let (mut lo, mut hi) = (0.005f64, 3.0f64);
-    for _ in 0..40 {
+    let excess = |loading: f64| {
+        let (_, thrust, power) = blade(loading);
+        (if by_thrust { thrust } else { power }) - target
+    };
+    // first crossing on a geometric scan, then bisection
+    let scan: Vec<f64> = (0..90).map(|k| 1e-4 * 1.25f64.powi(k)).collect();
+    let Some(k) = scan.iter().position(|&s| excess(s) >= 0.0) else {
+        let best = scan.iter().map(|&s| excess(s) + target).fold(f64::MIN, f64::max);
+        let (what, unit) = if by_thrust { ("thrust", "N") } else { ("power", "W") };
+        return Err(format!("no blade of radius {r_tip} m at {} rpm and {} m/s reaches a {what} of {target} {unit} (at most {best:.3} {unit})", spec.rpm, spec.velocity));
+    };
+    let (mut lo, mut hi) = (if k == 0 { 0.0 } else { scan[k - 1] }, scan[k]);
+    for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        let (_, t, p) = build_for_zeta(mid);
-        let err = if let Some(t_req) = spec.thrust_target {
-            t - t_req
-        } else if let Some(p_req) = spec.power_target {
-            p - p_req
-        } else {
-            break;
-        };
-        if err.abs() < 1e-6 {
-            lo = mid;
-            hi = mid;
-            break;
-        }
-        if err < 0.0 {
+        if excess(mid) < 0.0 {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let (stations, _, _) = build_for_zeta(0.5 * (lo + hi));
-    Ok(RotorGeometry { name: spec.name.clone(), blades: spec.blades, radius: r_tip, hub_radius: r_hub, stations })
+    Ok(RotorGeometry { name: spec.name.clone(), blades: spec.blades, radius: r_tip, hub_radius: r_hub, stations: blade(hi).0 })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -241,76 +285,52 @@ pub struct QpropResult {
     pub stations: Vec<BladeStationResult>,
 }
 
-/// Solve QPROP blade-element / vortex theory at prescribed `(velocity, rpm)` (no motor).
+/// Angle of the local velocity where the blade's circulation equals the
+/// wake's.  Between no induction and an axial flow for a loaded blade; below
+/// the no-induction angle for one that extracts power.
+fn inflow_angle(imbalance: impl Fn(f64) -> f64, phi0: f64) -> f64 {
+    let (mut lo, mut hi) = if imbalance(phi0) >= 0.0 { (phi0, 0.5 * PI - 1e-6) } else { (0.5 * phi0, phi0) };
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if imbalance(mid) >= 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Blade-element / vortex solution at a given airspeed and rpm (no motor).
 pub fn qprop_at_rpm(rotor: &RotorGeometry, velocity: f64, rpm: f64, rho: f64, nu: f64, a_sound: f64) -> QpropResult {
     let b = rotor.blades.max(1) as f64;
     let omega = rpm.max(1.0) * (2.0 * PI / 60.0);
     let r_tip = rotor.radius.max(1e-4);
-    let n = rotor.stations.len();
+    let ua = velocity.max(0.0);
+    let radii: Vec<f64> = rotor.stations.iter().map(|s| s.r).collect();
     let mut thrust = 0.0;
     let mut torque = 0.0;
-    let mut st_out = Vec::with_capacity(n);
+    let mut st_out = Vec::with_capacity(radii.len());
 
-    for (i, st) in rotor.stations.iter().enumerate() {
-        let r_prev = if i == 0 { rotor.hub_radius } else { 0.5 * (rotor.stations[i - 1].r + st.r) };
-        let r_next = if i + 1 == n { r_tip } else { 0.5 * (st.r + rotor.stations[i + 1].r) };
-        let dr = (r_next - r_prev).max(1e-6);
-        let beta = st.beta_deg * PI / 180.0;
-        let ua = velocity;
+    for (st, dr) in rotor.stations.iter().zip(station_widths(&radii, rotor.hub_radius, r_tip)) {
+        let beta = st.beta_deg.to_radians();
         let ut = omega * st.r;
-
-        // Solve blade-element vortex-theory induction angle `psi` via 1D Newton iteration
-        let mut psi = (ua.max(0.1)).atan2(ut).clamp(1e-4, 0.5 * PI - 1e-4);
-        let (mut cl, mut cd, mut va, mut vt, mut re, mut mach) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for _ in 0..25 {
-            let (sp, cp) = psi.sin_cos();
-            let wa = 0.5 * (ua + (ua * ua + 4.0 * 0.0).sqrt()); // baseline
-            let _ = wa;
-            // Helical wake velocity geometry: W = U_a / sin(psi) projection
-            let w_tot = (ua * sp + ut * cp).max(1e-4);
-            va = w_tot * sp - ua;
-            vt = ut - w_tot * cp;
-            let alpha = beta - psi;
-            re = w_tot * st.chord / nu.max(1e-9);
-            mach = w_tot / a_sound.max(100.0);
-            let (cl_v, cd_v, dcl_da) = st.polar.eval(alpha, re, mach);
-            cl = cl_v;
-            cd = cd_v;
-            let f_tip = 0.5 * b * (1.0 - st.r / r_tip) / sp.max(1e-3);
-            let f_loss = ((2.0 / PI) * (-f_tip.min(50.0)).exp().acos()).max(1e-3);
-            // Circulation from BEM vs Vortex wake:
-            // Gamma_blade = 0.5 * W * c * cl ; Gamma_wake = (4 pi r / B) * f_loss * vt * (1 / sin(psi) -> helical)
-            let gamma_blade = 0.5 * w_tot * st.chord * cl;
-            let gamma_wake = (4.0 * PI * st.r / b) * f_loss * vt * (1.0 + (4.0 * lambda_loc(ua, ut, psi)).powi(2)).sqrt().min(2.0);
-            let res = gamma_blade - gamma_wake;
-            if res.abs() < 1e-8 * (gamma_blade.abs() + 1e-4) {
-                break;
-            }
-            // Numerical derivative wrt psi for robust convergence across static/windmilling
-            let eps = 1e-5;
-            let psi2 = (psi + eps).min(0.5 * PI - 1e-4);
-            let (sp2, cp2) = psi2.sin_cos();
-            let w2 = (ua * sp2 + ut * cp2).max(1e-4);
-            let vt2 = ut - w2 * cp2;
-            let (cl2, _, _) = st.polar.eval(beta - psi2, w2 * st.chord / nu.max(1e-9), w2 / a_sound.max(100.0));
-            let f2 = ((2.0 / PI) * (-(0.5 * b * (1.0 - st.r / r_tip) / sp2.max(1e-3)).min(50.0)).exp().acos()).max(1e-3);
-            let res2 = 0.5 * w2 * st.chord * cl2 - (4.0 * PI * st.r / b) * f2 * vt2 * (1.0 + (4.0 * lambda_loc(ua, ut, psi2)).powi(2)).sqrt().min(2.0);
-            let dr_dpsi = (res2 - res) / (psi2 - psi).max(1e-9);
-            let _ = dcl_da;
-            if dr_dpsi.abs() > 1e-12 {
-                let step = (-res / dr_dpsi).clamp(-0.15, 0.15);
-                psi = (psi + step).clamp(1e-4, 0.5 * PI - 1e-4);
-            } else {
-                break;
-            }
-        }
-        let (sp, cp) = psi.sin_cos();
-        let w_tot = (ua * sp + ut * cp).max(1e-4);
-        let q_loc = 0.5 * rho * w_tot * w_tot * st.chord;
-        let dl_dr = q_loc * cl;
-        let dd_dr = q_loc * cd;
-        let dt_dr = b * (dl_dr * cp - dd_dr * sp);
-        let dq_dr = b * st.r * (dl_dr * sp + dd_dr * cp);
+        let state = |phi: f64| {
+            let s = Section::at(phi, b, st.r, r_tip, ua, ut);
+            let (re, mach) = (s.w * st.chord / nu.max(1e-9), s.w / a_sound.max(100.0));
+            let (cl, cd) = st.polar.eval(beta - phi, re, mach);
+            (s, re, mach, cl, cd)
+        };
+        let imbalance = |phi: f64| {
+            let (s, _, _, cl, _) = state(phi);
+            0.5 * s.w * st.chord * cl - s.gamma
+        };
+        let phi = inflow_angle(imbalance, ua.atan2(ut));
+        let (s, re, mach, cl, cd) = state(phi);
+        let (sin, cos) = phi.sin_cos();
+        let q_loc = 0.5 * rho * s.w * s.w * st.chord;
+        let dt_dr = b * q_loc * (cl * cos - cd * sin);
+        let dq_dr = b * q_loc * (cl * sin + cd * cos) * st.r;
         thrust += dt_dr * dr;
         torque += dq_dr * dr;
         st_out.push(BladeStationResult {
@@ -321,8 +341,8 @@ pub fn qprop_at_rpm(rotor: &RotorGeometry, velocity: f64, rpm: f64, rho: f64, nu
             cd,
             re,
             mach,
-            va: va.max(0.0),
-            vt,
+            va: s.va,
+            vt: s.vt,
             d_thrust_dr: dt_dr,
             d_torque_dr: dq_dr,
         });
@@ -353,14 +373,8 @@ pub fn qprop_at_rpm(rotor: &RotorGeometry, velocity: f64, rpm: f64, rho: f64, nu
     }
 }
 
-#[inline]
-fn lambda_loc(ua: f64, ut: f64, psi: f64) -> f64 {
-    let _ = (ua, ut);
-    0.25 * psi.tan().clamp(0.0, 4.0)
-}
-
-/// Coupled QPROP propeller + electric motor operating point solver at `(velocity, throttle)`.
-/// Finds equilibrium RPM where `Q_prop(RPM) == Q_motor(RPM, throttle)`.
+/// Propeller and motor together: the rpm where their torques balance at a
+/// given airspeed and throttle.
 pub fn qprop_coupled(rotor: &RotorGeometry, motor: &MotorModel, velocity: f64, throttle: f64, rho: f64, nu: f64, a_sound: f64) -> QpropResult {
     let rpm_max = (motor.kv_rpm_per_v * motor.voltage * throttle.clamp(0.05, 1.0) / motor.gear_ratio).max(100.0);
     let (mut lo, mut hi) = (10.0f64, rpm_max);
@@ -391,60 +405,103 @@ pub fn qprop_coupled(rotor: &RotorGeometry, motor: &MotorModel, velocity: f64, t
     res
 }
 
-/// XROTOR Gutin tonal acoustic noise estimate (SPL in dB re 20 uPa) at observer
-/// distance `dist_m` and angle `theta_deg` from the thrust axis (90 deg = prop plane).
+/// Gutin's estimate of the blade-passing tone: SPL in dB re 20 uPa at
+/// `dist_m`, `theta_deg` from the thrust axis (90 = in the propeller plane).
 pub fn xrotor_tonal_spl_db(rotor: &RotorGeometry, res: &QpropResult, dist_m: f64, theta_deg: f64, a_sound: f64) -> f64 {
-    let b = rotor.blades.max(1) as f64;
+    let blades = rotor.blades.max(1);
+    let a = a_sound.max(100.0);
     let omega = res.rpm * (2.0 * PI / 60.0);
+    // the loads act at an effective radius
     let r_eff = 0.75 * rotor.radius;
-    let m_tip = (omega * r_eff / a_sound.max(100.0)).clamp(0.01, 0.95);
-    let theta = theta_deg * PI / 180.0;
-    // Fundamental BPF = B * omega / (2 pi)
-    let k_wave = b * omega / a_sound.max(100.0);
-    let arg = (b * m_tip * theta.sin()).abs().max(1e-6);
-    // Leading-order Bessel J_B(arg) approximation for subsonic rotors
-    let j_b = (0.5 * arg).powf(b) / gamma_int(rotor.blades.max(1));
-    let p_rms = (k_wave / (2.0 * 2.0f64.sqrt() * PI * dist_m.max(0.5)))
-        * (res.thrust * theta.cos() - res.torque / (r_eff * m_tip.max(0.05))).abs()
-        * j_b.abs();
-    let p_ref = 20e-6;
+    let mach = (omega * r_eff / a).max(1e-6);
+    let (sin, cos) = theta_deg.to_radians().sin_cos();
+    let wave_number = blades as f64 * omega / a;
+    let p_rms = wave_number / (2.0 * 2f64.sqrt() * PI * dist_m.max(0.5))
+        * (res.thrust * cos - res.torque / (r_eff * mach)).abs()
+        * bessel_j(blades, blades as f64 * mach * sin.abs()).abs();
     if p_rms > 1e-12 {
-        20.0 * (p_rms / p_ref).log10()
+        20.0 * (p_rms / 20e-6).log10()
     } else {
         0.0
     }
 }
 
-fn gamma_int(n: usize) -> f64 {
-    (1..=n).fold(1.0, |a, k| a * k as f64)
+/// Bessel function J_n(x) by its power series (x up to about 10).
+fn bessel_j(n: usize, x: f64) -> f64 {
+    let h = 0.5 * x;
+    let mut term = (1..=n).fold(1.0, |t, k| t * h / k as f64);
+    let mut sum = term;
+    for k in 1..60 {
+        term *= -h * h / (k * (n + k)) as f64;
+        sum += term;
+    }
+    sum
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn qmil_qprop_xrotor_and_propwash_end_to_end() {
-        let spec = QmilSpec {
-            name: "10x6 UAV".into(),
-            blades: 2,
+    fn spec(blades: usize, velocity: f64, thrust: f64) -> QmilSpec {
+        QmilSpec {
+            name: "10 in".into(),
+            blades,
             radius: 0.127,
             hub_radius: 0.018,
-            velocity: 16.0,
+            velocity,
             rpm: 9000.0,
-            thrust_target: Some(6.0),
+            thrust_target: Some(thrust),
             power_target: None,
             design_cl: 0.55,
             rho: 1.225,
             nu: 1.5e-5,
             n_stations: 20,
             polar: BladeSectionPolar::default(),
-        };
-        let rotor = qmil_design(&spec).expect("qmil design");
-        assert_eq!(rotor.stations.len(), 20);
-        // Pitch should decrease monotonically from hub to tip
-        assert!(rotor.stations.first().unwrap().beta_deg > rotor.stations.last().unwrap().beta_deg);
+        }
+    }
 
+    /// Design and analysis share one vortex model: analysing a design at its
+    /// design point returns the target thrust at the design lift coefficient.
+    #[test]
+    fn analysis_reproduces_the_design_point() {
+        for (blades, v, thrust) in [(2, 16.0, 6.0), (3, 16.0, 6.0), (2, 30.0, 4.0)] {
+            let rotor = qmil_design(&spec(blades, v, thrust)).unwrap();
+            let res = qprop_at_rpm(&rotor, v, 9000.0, 1.225, 1.5e-5, A_SOUND);
+            assert!((res.thrust / thrust - 1.0).abs() < 1e-6, "{blades} blades at {v} m/s: {} N for {thrust} N", res.thrust);
+            for s in res.stations.iter().filter(|s| s.chord > 0.0051 * rotor.radius) {
+                assert!((s.cl - 0.55).abs() < 1e-6, "cl {} at r {}", s.cl, s.r);
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_target_is_an_error() {
+        let e = qmil_design(&spec(2, 16.0, 500.0)).unwrap_err();
+        assert!(e.contains("at most"), "{e}");
+    }
+
+    /// Far above its design advance ratio a propeller brakes and drives the shaft.
+    #[test]
+    fn windmilling_gives_negative_thrust_and_torque() {
+        let rotor = qmil_design(&spec(2, 16.0, 6.0)).unwrap();
+        let res = qprop_at_rpm(&rotor, 25.0, 6500.0, 1.225, 1.5e-5, A_SOUND);
+        assert!(res.thrust < 0.0 && res.torque < 0.0, "T {} Q {}", res.thrust, res.torque);
+    }
+
+    #[test]
+    fn bessel_series() {
+        // Abramowitz & Stegun, table 9.1
+        for (n, x, j) in [(2, 1.0, 0.1149034849), (2, 5.0, 0.0465651163), (3, 2.0, 0.1289432495)] {
+            assert!((bessel_j(n, x) - j).abs() < 1e-9, "J{n}({x}) = {}", bessel_j(n, x));
+        }
+    }
+
+    #[test]
+    fn design_motor_and_noise_end_to_end() {
+        let spec = spec(2, 16.0, 6.0);
+        let rotor = qmil_design(&spec).expect("qmil design");
+        // Pitch should decrease monotonically from hub to tip
+        assert!(rotor.stations.windows(2).all(|w| w[0].beta_deg > w[1].beta_deg));
         // Coupled electric motor + prop operating point
         let motor = MotorModel { kv_rpm_per_v: 1100.0, r_ohm: 0.06, i0_amp: 0.7, voltage: 11.1, gear_ratio: 1.0 };
         let res = qprop_coupled(&rotor, &motor, 16.0, 0.85, 1.225, 1.5e-5, 340.3);
