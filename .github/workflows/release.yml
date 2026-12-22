@@ -57,15 +57,29 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # Fetched first: concurrent cargo processes would only queue for the registry lock.
+      - name: Fetch dependencies
+        run: |
+          for m in . companions/studio companions/import; do cargo fetch --locked --manifest-path $m/Cargo.toml; done
+
+      # The three workspaces build side by side: a fat-LTO link with one codegen
+      # unit keeps a single core busy for most of each build.
       - name: Build
         run: |
-          cargo build --profile dist --locked -p foiley-cli
-          cargo build --profile dist --locked --manifest-path companions/studio/Cargo.toml
-          cargo build --profile dist --locked --manifest-path companions/import/Cargo.toml
+          build() { cargo build --profile dist --locked "${@:2}" > "$1.log" 2>&1; }
+          build cli -p foiley-cli & cli=$!
+          build studio --manifest-path companions/studio/Cargo.toml & studio=$!
+          build import --manifest-path companions/import/Cargo.toml & import=$!
+          failed=0
+          for b in cli studio import; do
+            wait "${!b}" || { failed=1; echo "::error::the $b build failed"; }
+            echo "::group::$b"; cat "$b.log"; echo "::endgroup::"
+          done
+          exit $failed
 
       - name: Smoke test
         run: |
@@ -92,7 +106,7 @@ jobs:
             tar -C staging -czf "dist/$name.tar.gz" "$name"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: foiley-${{ matrix.target }}
           path: dist/*
@@ -106,9 +120,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
