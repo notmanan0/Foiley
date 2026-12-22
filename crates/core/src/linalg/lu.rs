@@ -1,4 +1,4 @@
-use super::{par, DenseMatrix, LinalgError};
+use super::{par_factor, par_factor_tiled, par_solve, DenseMatrix, LinalgError};
 use crate::progress::Progress;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::lu::partial_pivoting::{factor, solve};
@@ -66,7 +66,7 @@ fn transpositions(target: &[usize]) -> Vec<(usize, usize)> {
 /// (`perm[i]` = original row now at position i).
 fn blocked_lu(a: &mut DenseMatrix, nb: usize, tile_flops: f64, prog: &Progress) -> Result<Vec<usize>, LinalgError> {
     let n = a.rows;
-    let p = par();
+    let p = par_factor_tiled(n);
     let mut perm: Vec<usize> = (0..n).collect();
     let (mut pf, mut pb) = (vec![0usize; n], vec![0usize; n]);
     let mut mem = MemBuffer::new(factor::lu_in_place_scratch::<usize, f64>(n, nb.min(n), p, Default::default()));
@@ -168,7 +168,7 @@ impl Lu {
             if prog.is_cancelled() {
                 return Err(LinalgError::Cancelled);
             }
-            let p = par();
+            let p = par_factor(n);
             let mut mem = MemBuffer::new(factor::lu_in_place_scratch::<usize, f64>(n, n, p, Default::default()));
             let stack = MemStack::new(&mut mem);
             factor::lu_in_place(a.as_mut(), &mut fwd, &mut bwd, p, stack, Default::default());
@@ -222,7 +222,7 @@ impl Lu {
     pub fn solve_transpose(&self, b: &mut [f64]) {
         let n = self.lu.rows;
         let rhs = MatMut::from_column_major_slice_mut(b, n, 1);
-        let p = par();
+        let p = par_solve(n, 1);
         let mut mem = MemBuffer::new(solve::solve_transpose_in_place_scratch::<usize, f64>(n, 1, p));
         let stack = MemStack::new(&mut mem);
         let lu = self.lu.as_ref();
@@ -283,7 +283,7 @@ impl Lu {
 
     fn solve_mat(&self, rhs: MatMut<'_, f64>) {
         let n = self.lu.rows;
-        let p = par();
+        let p = par_solve(n, rhs.ncols());
         let mut mem = MemBuffer::new(solve::solve_in_place_scratch::<usize, f64>(n, rhs.ncols(), p));
         let stack = MemStack::new(&mut mem);
         let lu = self.lu.as_ref();
@@ -291,12 +291,9 @@ impl Lu {
     }
 }
 
-/// Mixed-precision LU factorization (`f32` faer LU + `f64` iterative refinement).
-///
-/// Cuts factorization time and memory bandwidth roughly in half for large
-/// well-conditioned potential-flow matrices while converging to full `f64`
-/// machine precision (`~1e-14`) in 1-3 refinement steps. Automatically falls
-/// back to exact `f64` LU if refinement does not reach `tol`.
+/// `f32` LU of an `f64` matrix, for iterative refinement: half the memory
+/// traffic of an `f64` factorisation, and still an `f64`-accurate solution when
+/// the matrix is well conditioned.
 pub struct MixedLu {
     n: usize,
     lu32: Vec<f32>,
@@ -305,8 +302,7 @@ pub struct MixedLu {
 }
 
 impl MixedLu {
-    /// Factor a downcast `f32` copy of `a` (preserving `a` in `f64` for exact
-    /// residual evaluation during iterative refinement).
+    /// Factor an `f32` copy of `a`; the caller keeps `a` for the residuals.
     pub fn factor_f32(a: &DenseMatrix) -> Result<Self, LinalgError> {
         assert_eq!(a.rows, a.cols);
         let n = a.rows;
@@ -316,7 +312,7 @@ impl MixedLu {
         }
         let mut fwd = vec![0usize; n];
         let mut bwd = vec![0usize; n];
-        let p = par();
+        let p = par_factor(n);
         let mut mem = MemBuffer::new(factor::lu_in_place_scratch::<usize, f32>(n, n, p, Default::default()));
         let mat = MatMut::from_column_major_slice_mut(&mut lu32, n, n);
         factor::lu_in_place(mat, &mut fwd, &mut bwd, p, MemStack::new(&mut mem), Default::default());
@@ -331,7 +327,7 @@ impl MixedLu {
 
     fn solve_f32_cols(&self, rhs: &mut [f32], nrhs: usize) {
         let n = self.n;
-        let p = par();
+        let p = par_solve(n, nrhs);
         let mut mem = MemBuffer::new(solve::solve_in_place_scratch::<usize, f32>(n, nrhs, p));
         let lu = MatRef::from_column_major_slice(&self.lu32, n, n);
         let perm = unsafe { faer::perm::PermRef::new_unchecked(&self.fwd, &self.bwd, n) };
@@ -339,69 +335,42 @@ impl MixedLu {
         solve::solve_in_place(lu, lu, perm, rhs_m, p, MemStack::new(&mut mem));
     }
 
-    /// Solve `A X = B` in full `f64` using `f32` LU + up to `max_ref` exact `f64`
-    /// iterative-refinement steps. Returns `Ok(max_rel_residual)` or `Err(())`
-    /// if the matrix is too ill-conditioned (caller falls back to exact `f64` LU).
+    /// Solve `A X = B` by iterative refinement: `f64` residuals, `f32`
+    /// corrections, at most `max_ref` of them.  Returns the largest relative
+    /// residual (max norm, per column), at most `10 tol`; `rhs` is overwritten
+    /// only on success.
     pub fn solve_many_refined(&self, a: &DenseMatrix, rhs: &mut DenseMatrix, tol: f64, max_ref: usize) -> Result<f64, LinalgError> {
         let n = self.n;
         let nrhs = rhs.cols;
         if n == 0 || nrhs == 0 {
             return Ok(0.0);
         }
-        // Initial f32 guess
-        let mut x32: Vec<f32> = rhs.data.iter().map(|&v| v as f32).collect();
-        self.solve_f32_cols(&mut x32, nrhs);
+        let max_abs = |c: &[f64]| c.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let b_norm: Vec<f64> = (0..nrhs).map(|k| max_abs(rhs.col(k)).max(1e-300)).collect();
+        let p = par_solve(n, nrhs);
         let mut x = DenseMatrix::zeros(n, nrhs);
-        for (dst, &src) in x.data.iter_mut().zip(&x32) {
-            *dst = src as f64;
-        }
-        let b_norm: Vec<f64> = (0..nrhs)
-            .map(|k| rhs.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs())).max(1e-300))
-            .collect();
-        let mut res = DenseMatrix::zeros(n, nrhs);
-        let p = par();
-        let mut worst = f64::INFINITY;
-        for _step in 0..max_ref {
-            // Exact f64 residual: res = rhs - A * x
+        let mut res = rhs.clone();
+        let mut d32 = vec![0.0f32; n * nrhs];
+        for step in 0..=max_ref {
+            for (d, &r) in d32.iter_mut().zip(&res.data) {
+                *d = r as f32;
+            }
+            self.solve_f32_cols(&mut d32, nrhs);
+            for (xi, &d) in x.data.iter_mut().zip(&d32) {
+                *xi += d as f64;
+            }
             res.data.copy_from_slice(&rhs.data);
             faer::linalg::matmul::matmul(res.as_mut(), Accum::Add, a.as_ref(), x.as_ref(), -1.0, p);
-            let mut max_rel = 0.0f64;
-            for (k, &bn) in b_norm.iter().enumerate() {
-                let rn = res.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-                max_rel = max_rel.max(rn / bn);
-            }
-            worst = max_rel;
-            if !max_rel.is_finite() {
+            let rel = b_norm.iter().enumerate().fold(0.0f64, |m, (k, bn)| m.max(max_abs(res.col(k)) / bn));
+            // `max` drops NaN, so look at the entries themselves
+            if !res.data.iter().all(|v| v.is_finite()) {
                 return Err(LinalgError::NonFinite);
             }
-            if max_rel <= tol {
+            if rel <= tol || (step == max_ref && rel <= 10.0 * tol) {
                 rhs.data.copy_from_slice(&x.data);
-                return Ok(max_rel);
-            }
-            // Solve L32 U32 dx = res (in f32) and accumulate in f64
-            for (dst, &src) in x32.iter_mut().zip(&res.data) {
-                *dst = src as f32;
-            }
-            self.solve_f32_cols(&mut x32, nrhs);
-            for (xi, &dxi) in x.data.iter_mut().zip(&x32) {
-                *xi += dxi as f64;
+                return Ok(rel);
             }
         }
-        // Final exact f64 residual check
-        res.data.copy_from_slice(&rhs.data);
-        faer::linalg::matmul::matmul(res.as_mut(), Accum::Add, a.as_ref(), x.as_ref(), -1.0, p);
-        let mut max_rel = 0.0f64;
-        for (k, &bn) in b_norm.iter().enumerate() {
-            let rn = res.col(k).iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
-            max_rel = max_rel.max(rn / bn);
-        }
-        if max_rel <= tol * 10.0 && max_rel.is_finite() {
-            rhs.data.copy_from_slice(&x.data);
-            Ok(max_rel)
-        } else {
-            let _ = worst;
-            Err(LinalgError::NoConvergence)
-        }
+        Err(LinalgError::NoConvergence)
     }
 }
-
