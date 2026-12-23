@@ -4,18 +4,21 @@
 [![Release](https://img.shields.io/github/v/release/notmanan0/Foiley?include_prereleases&sort=semver)](https://github.com/notmanan0/Foiley/releases)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
-Airfoil, wing and plane design and analysis in Rust. It covers the
-xflr5 / flow5 workflow:
+**Design a wing or plane and see how it'll fly, without the app freezing on you.**
 
-* **2D:** XFoil 6.99, ported line by line (wake, separate top/bottom Ncrit, integrated CDp, file formats). Six committed MIT 6.99 polars run in CI and match at printed precision; the optional 51-case raw-array audit against the double-precision Fortran reports the remaining convergence and rounding differences. See [the upgrade and validation notes](docs/xfoil-6.99.md).
+Foiley predicts the lift, drag, trim and stability of airfoils, wings and
+whole aircraft. It covers the xflr5 / flow5 workflow, imports their projects,
+and is written in Rust.
+
+* **2D:** a port of XFoil 6.99 (wake, separate top/bottom Ncrit, integrated CDp, file formats). Six committed MIT 6.99 polars run in CI and match at printed precision; the optional 51-case raw-array audit against the double-precision Fortran reports the remaining convergence and rounding differences. See [the upgrade and validation notes](docs/xfoil-6.99.md).
 * **3D:** VLM1/VLM2 (with near-field yaw moments, compressibility and optional slender-body fuselage), Galerkin linear-doublet `PanelP1`, and integrated AVL 3.52.
 * **Flight dynamics:** stability analysis.
 
 One binary, `foiley`, has two front ends:
 
-* **Foiley Studio** (`foiley studio`): a desktop GUI that never blocks.
-  Every analysis, mesh, save and load runs in the background, with live
-  progress, stage text, point counts, ETA and a Cancel button.
+* **Foiley Studio** (`foiley studio`): a desktop GUI. Analyses,
+  meshing, saves and loads run in the background, with progress, an ETA and
+  a Cancel button.
 * **The command line** (`foiley <command>`): for scripts and servers. It
   shows progress bars or JSON progress events, writes tables, CSV or JSON,
   and runs JSON job scripts. It also stays a drop-in XFoil: pipe an XFoil
@@ -42,8 +45,7 @@ companions/studio/target/release/foiley-studio   # GUI
 
 `foiley studio` runs `foiley-studio` from the same directory as `foiley`
 (else from `PATH`), so copy it next to `foiley` to launch Studio through the
-CLI. `foiley` itself links no windowing or GL code (a piped `QUIT` takes
-about 7 ms).
+CLI. `foiley` itself links no windowing or GL code.
 
 How a start is routed (`crates/cli/src/launch.rs`):
 
@@ -108,18 +110,17 @@ to keep their download size down.
 | `companions/studio` | `foiley-studio`: Foiley Studio (egui) and `snap`, a workspace of its own run by `foiley studio` |
 | `companions/import` | `foiley-import`: xflr5 `.xfl`, flow5 `.fl5` and `.plr` archives to Foiley projects, STEP B-rep bodies to triangles; `foiley` runs it for those files (next to `foiley`, on `PATH`, or `$FOILEY_IMPORT`) |
 
-## Why it does not freeze (and other design decisions)
+## Design differences from xflr5 / flow5
 
-The xflr5 / flow5 sources show why those programs freeze or crash. The
-problems found and how Foiley avoids them:
+Problems found in the xflr5 / flow5 sources, and what Foiley does instead:
 
 | flow5 / xflr5 | Foiley |
 |---|---|
-| Streamlines, meshing, CAD import and project saving run on the GUI thread, and the GUI thread waits on worker futures, so Windows marks the window "Not Responding". | The UI thread never computes. Jobs run on a dedicated pool that leaves one core free for the interface. Meshing, saving and loading are background jobs too. |
+| Streamlines, meshing, CAD import and project saving run on the GUI thread, and the GUI thread waits on worker futures, so Windows marks the window "Not Responding". | Jobs run on a dedicated pool that leaves one core free for the interface. Meshing, saving and loading are background jobs too. |
 | Some task paths exit without posting their final message, and the dialog then waits forever. | Every job ends in exactly one terminal state (Done, Failed or Cancelled), even if the solver panics. Panics are caught per job (the build uses `panic = "unwind"`). |
-| Cancel flags are global, non-atomic statics, so starting one task un-cancels the others. | Each job has its own atomic cancel handle. Cancellation is checked between points and matrix blocks, and above 2,000 unknowns the LU factorization is blocked and checks between column tiles, so it takes effect within milliseconds: 17 ms p95 over 10 cancels of a 14,100-unknown factorization (i7-14650HX). |
+| Cancel flags are global, non-atomic statics, so starting one task un-cancels the others. | Each job has its own atomic cancel handle. Cancellation is checked between points and matrix blocks, and above 2,000 unknowns the LU factorization is blocked and checks between column tiles. Measured cancel latency: 17 ms p95 over 10 cancels of a 14,100-unknown factorization (i7-14650HX). |
 | Workers write into polars the GUI is drawing, and deleting a foil during a run can crash. | A job owns immutable copies of its inputs. Results stream through a mutex-protected buffer and are merged on the UI thread, and finished points appear live in the plots. |
-| Unconverged XFoil points are skipped, with no retry. | Recovery strategy: re-initialise the boundary layer with more iterations, then march in sub-steps from the last converged point or from easier neighbouring points. Points that still fail are listed and marked in the plots, never silently lost. Sweeps march outwards from zero lift so each point warm-starts on the attached-flow branch. |
+| Unconverged XFoil points are skipped, with no retry. | Recovery strategy: re-initialise the boundary layer with more iterations, then march in sub-steps from the last converged point or from easier neighbouring points. Points that still fail are listed and marked in the plots. Sweeps march outwards from zero lift so each point warm-starts on the attached-flow branch. |
 | Analysis settings are process-global. | Every setting is stored with the polar, so results are reproducible from the project file alone. |
 | Lednicer .dat files are misread, and the clockwise check is a no-op. | Selig and Lednicer are both parsed, the orientation is detected from the data, and errors are reported clearly. |
 | Project save is not atomic. | Saves write to a temp file and rename it. There is an autosave every 3 minutes when modified, and undo/redo covers 40 steps. |
@@ -335,7 +336,7 @@ length and keeps its scale.
 * Fixed-lift polars satisfy Re = Re√CL/√CL.
 * Recovery: a NACA 2412 point at Re 4.5e5 fails from a cold start in XFoil
   and is recovered.
-* Cancellation and invalid inputs return errors and never hang.
+* Cancellation and invalid inputs return errors instead of hanging.
 * Inverse design: a mixed inverse changes only the targeted segment.
 * Optimiser: NACA 0012 Cl/Cd improves (53 → 73 in a short run).
 
