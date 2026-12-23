@@ -259,7 +259,7 @@ fn gamlin(qm: &mut [f64], ld: usize, n: usize, xf: &XFoil, iq1: usize, iq2: usiz
 }
 
 /// MIXED: mixed-inverse calculation using QSPEC(.,kqsp).
-pub fn mixed(xf: &mut XFoil, q: &mut QdesState, kqsp: usize, niterq: i64) {
+pub fn mixed(xf: &mut XFoil, q: &mut QdesState, kqsp: usize, niterq: i64) -> bool {
     let bwt = 0.1;
     let n = xf.n;
     let iq1 = q.iq1;
@@ -454,10 +454,11 @@ pub fn mixed(xf: &mut XFoil, q: &mut QdesState, kqsp: usize, niterq: i64) {
             crate::outln!();
             crate::outln!(" New current airfoil generated");
             crate::outln!(" Old buffer  airfoil unchanged");
-            return;
+            return true;
         }
     }
     crate::outln!(" Not quite converged.  Can EXEC again if necessary.");
+    false
 }
 
 /// Re-spline the current airfoil after an in-place node change (EXEC/REST).
@@ -570,8 +571,8 @@ pub fn restore(xf: &mut XFoil) {
 
 /// EXEC: mixed-inverse solution for Qspec(1) on the marked segment, at
 /// most `niterq` Newton iterations.  The current airfoil is saved in the
-/// buffer first.
-pub fn exec(xf: &mut XFoil, q: &mut QdesState, niterq: i64) -> Result<(), &'static str> {
+/// buffer first.  Returns whether the iteration converged.
+pub fn exec(xf: &mut XFoil, q: &mut QdesState, niterq: i64) -> Result<bool, &'static str> {
     if !q.liqset {
         return Err("Must mark off target segment first");
     }
@@ -593,7 +594,7 @@ pub fn exec(xf: &mut XFoil, q: &mut QdesState, niterq: i64) -> Result<(), &'stat
     xf.lgsame = true;
 
     q.niterq = niterq;
-    mixed(xf, q, kqsp, niterq);
+    let converged = mixed(xf, q, kqsp, niterq);
     xf.adeg = xf.alfa / DTOR;
 
     respline_current(xf);
@@ -622,7 +623,7 @@ pub fn exec(xf: &mut XFoil, q: &mut QdesState, niterq: i64) -> Result<(), &'stat
     xf.lvconv = false;
     xf.lscini = false;
     xf.lgsame = false;
-    Ok(())
+    Ok(converged)
 }
 
 /// CLCALC on Qspec(.,kqsp) and print Q / Qspec CL, CM (format 1200 of QDES).

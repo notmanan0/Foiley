@@ -24,49 +24,47 @@ pub struct RawLoads {
     pub cp: Vec<f64>,
     pub mu: Vec<f64>,
     /// total force from the near field (integrated pressures, or
-    /// Kutta-Joukowski on the bound vortices for VLM), per unit density
+    /// Kutta-Joukowski on the bound vortices in the freestream for VLM), per
+    /// unit density
     pub pressure_force: Vec3,
+    /// near-field force with the induced velocities, so including induced
+    /// drag, per unit density (`pressure_force` for the panel method)
+    pub near_force: Vec3,
     /// total force from Kutta-Joukowski on the shed (wake) circulation, per unit density
     pub wake_force: Vec3,
 }
 
 impl RawLoads {
-    pub fn from_parts(mesh: &Mesh, panel_force: Vec<Vec3>, force: Vec3, moment: Vec3, sg: Vec<f64>, tre: Vec<Vec3>, vinf: Vec3) -> RawLoads {
-        Self::from_parts_with_ground(mesh, panel_force, force, moment, sg, tre, vinf, None)
-    }
-
+    /// `carry`: (start, end, circulation, half-Trefftz velocity) of the
+    /// fuselage carry-throughs.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_parts_with_ground(mesh: &Mesh, panel_force: Vec<Vec3>, force: Vec3, moment: Vec3, sg: Vec<f64>, tre: Vec<Vec3>, vinf: Vec3, ground: Option<f64>) -> RawLoads {
+    pub fn from_parts(mesh: &Mesh, panel_force: Vec<Vec3>, force: Vec3, moment: Vec3, sg: Vec<f64>, tre: Vec<Vec3>, vinf: Vec3, carry: &[(Vec3, Vec3, f64, Vec3)]) -> RawLoads {
         let mut strip_force = vec![Vec3::ZERO; mesh.strips.len()];
         for (p, f) in mesh.panels.iter().zip(&panel_force) {
             if let Some(s) = p.strip {
                 strip_force[s] += *f;
             }
         }
-        let wdir = vinf.normalized();
-        let carry = crate::vlm::carry_segments(mesh, &sg);
-        let ind = trefftz_force(mesh, &sg, &tre, wdir, &carry, |m| {
-            crate::vlm::trefftz_velocity_with_carry(mesh, &sg, &carry, m, wdir, ground)
-        });
+        let ind = trefftz_force(mesh, &sg, &tre, vinf.normalized(), carry);
         let v2 = vinf.norm2().max(1e-30);
         let cp = mesh.panels.iter().zip(&panel_force).map(|(p, f)| -f.dot(p.normal) / (0.5 * v2 * p.area.max(1e-30))).collect();
         let pressure_force = panel_force.iter().fold(Vec3::ZERO, |a, f| a + *f);
         let wake_force = mesh.strips.iter().zip(&sg).fold(Vec3::ZERO, |a, (s, g)| a + vinf.cross(s.te_b - s.te_a) * *g);
-        RawLoads { panel_force, force, moment, strip_gamma: sg, strip_wi: tre, strip_force, induced_force: ind, cp, mu: vec![], pressure_force, wake_force }
+        RawLoads { panel_force, force, moment, strip_gamma: sg, strip_wi: tre, strip_force, induced_force: ind, cp, mu: vec![], pressure_force, near_force: pressure_force, wake_force }
     }
 }
 
 /// Induced-drag force from the half-Trefftz velocities `tre` at the strips and
-/// `carry_w` at the centre of each fuselage carry-through segment (a, b, gamma).
-pub(crate) fn trefftz_force(mesh: &Mesh, sg: &[f64], tre: &[Vec3], wdir: Vec3, carry: &[(Vec3, Vec3, f64)], carry_w: impl Fn(Vec3) -> Vec3) -> Vec3 {
+/// the fuselage carry-throughs (start, end, circulation, velocity).
+pub(crate) fn trefftz_force(mesh: &Mesh, sg: &[f64], tre: &[Vec3], wdir: Vec3, carry: &[(Vec3, Vec3, f64, Vec3)]) -> Vec3 {
     let mut ind = Vec3::ZERO;
     for (s, (g, w)) in mesh.strips.iter().zip(sg.iter().zip(tre)) {
         let f = w.cross(s.te_b - s.te_a) * *g;
         ind += wdir * f.dot(wdir);
     }
     // circulation carried across fuselages
-    for &(a, b, g) in carry {
-        let f = carry_w((a + b) * 0.5).cross(b - a) * g;
+    for &(a, b, g, w) in carry {
+        let f = w.cross(b - a) * g;
         ind += wdir * f.dot(wdir);
     }
     ind
@@ -124,9 +122,11 @@ pub struct PlaneOpp {
     /// side-force coefficient; None when the method has no lateral model
     pub cy: Option<f64>,
     pub cm: f64,
-    /// rolling moment coefficient; None when the method has no lateral model
+    /// rolling moment coefficient about the wind axis that points aft (the sign
+    /// of xflr5, opposite to `clb`); None when the method has no lateral model
     pub cr: Option<f64>,
-    /// yawing moment coefficient; None when the method has no lateral model
+    /// yawing moment coefficient about the axis that points up (the sign of
+    /// xflr5, opposite to `cnb`); None when the method has no lateral model
     pub cn: Option<f64>,
     pub lift: f64,
     pub drag: f64,
@@ -229,6 +229,11 @@ impl PlanePolar {
         if self.manifest.is_some() {
             self.renamed.follow_plane_edit(before, after);
         }
+    }
+
+    /// A file name (without extension) for exports of this polar.
+    pub fn export_stem(&self) -> String {
+        foiley_core::safe_file_name(&format!("{}_{}", self.plane, self.name))
     }
 
     /// Move the polar to its plane's new name.
@@ -350,7 +355,12 @@ impl PlanePolar {
                 let y1 = w.sections.last().map(|s| s.y).unwrap_or(y0 + w.planform_span());
                 let lo = y0.min(y1);
                 let hi = y0.max(y1).max(lo + 1e-9);
-                (lo, hi)
+                // strips of a left half have negative span positions
+                if w.left_half {
+                    (-lo, -hi)
+                } else {
+                    (lo, hi)
+                }
             }
         } else {
             let lo = strip_positions.iter().copied().fold(f64::INFINITY, f64::min);
@@ -377,7 +387,7 @@ impl PlanePolar {
                 let span_frac = if two_sided {
                     (s.span_pos.abs() / max_pos.max(1e-9)).clamp(0.0, 1.0)
                 } else {
-                    ((s.span_pos - min_pos) / (max_pos - min_pos).max(1e-9)).clamp(0.0, 1.0)
+                    ((s.span_pos - min_pos) / (max_pos - min_pos)).clamp(0.0, 1.0)
                 };
                 WingStation {
                     wing,

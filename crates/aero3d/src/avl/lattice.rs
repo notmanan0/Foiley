@@ -51,28 +51,65 @@ pub fn avl_spacing(n: usize, bspace: f64) -> Vec<f64> {
     }
 }
 
-/// Strip boundaries of every segment between defining sections, each on
-/// `[0, 1]`.  A surface-level `Nspan` / `Sspace` spreads the strips over the
+/// Panels along the chord as AVL's `CSPACER` puts them: leading edge, bound
+/// vortex, control point and trailing edge of each, on `[0, 1]`.  All four are
+/// stations of one distribution, so with cosine spacing the vortex is not at
+/// the quarter of its own panel.
+fn chord_stations(n: usize, cspace: f64, claf: f64) -> Vec<[f64; 4]> {
+    let c = cspace.abs().min(3.0);
+    let [uniform, cosine, sine] = if c < 1.0 {
+        [1.0 - c, c, 0.0]
+    } else if c < 2.0 {
+        [0.0, 2.0 - c, c - 1.0]
+    } else {
+        [c - 2.0, 0.0, 3.0 - c]
+    };
+    let m = 4.0 * n as f64;
+    let (d1, d2) = (PI / (m + 2.0), 0.5 * PI / (m + 1.0));
+    // `k`: quarter panels from the leading edge
+    let at = |k: f64| {
+        let dense = if cspace > 0.0 { 1.0 - ((k + 1.0) * d2).cos() } else { (k * d2).sin() };
+        uniform * k / m + cosine * 0.5 * (1.0 - ((k + 1.0) * d1).cos()) + sine * dense
+    };
+    let edge = |i: usize| if i == 0 { 0.0 } else if i == n { 1.0 } else { at(4.0 * i as f64) };
+    (0..n)
+        .map(|i| {
+            let k = 4.0 * i as f64;
+            [edge(i), at(k + 1.0), at(k + 1.0 + 2.0 * claf), edge(i + 1)]
+        })
+        .collect()
+}
+
+/// `[side a, middle, side b]` of every strip between two stations of `x`,
+/// which has the middles between the boundaries, stretched to `[0, 1]`.
+fn strips_between(x: &[f64]) -> Vec<[f64; 3]> {
+    let (a, b) = (x[0], x[x.len() - 1]);
+    x.windows(3).step_by(2).map(|w| [0, 1, 2].map(|k| (w[k] - a) / (b - a))).collect()
+}
+
+/// Strips of every segment between defining sections: both sides and the
+/// station of the control points, each on `[0, 1]`.  As in AVL the control
+/// points are stations of the same distribution as the sides; half way between
+/// the sides they would give too much lift at the tips.  A surface-level `Nspan` / `Sspace` spreads the strips over the
 /// whole surface and the nearest boundaries move onto the sections; otherwise
 /// each section's own values fill its segment.
-fn strip_spacing(surf: &AvlSurface, seg_spans: &[f64]) -> Vec<Vec<f64>> {
+fn strip_spacing(surf: &AvlSurface, seg_spans: &[f64]) -> Vec<Vec<[f64; 3]>> {
     let nseg = seg_spans.len();
     let Some(n) = surf.nspan else {
-        return surf.sections[..nseg].iter().map(|s| avl_spacing(s.nspan.unwrap_or(8), s.sspace.unwrap_or(1.0))).collect();
+        return surf.sections[..nseg].iter().map(|s| strips_between(&avl_spacing(2 * s.nspan.unwrap_or(8).max(1), s.sspace.unwrap_or(1.0)))).collect();
     };
     let n = n.max(nseg);
     let total: f64 = seg_spans.iter().sum();
-    let nodes: Vec<f64> = avl_spacing(n, surf.sspace.unwrap_or(1.0)).into_iter().map(|t| t * total).collect();
+    let nodes: Vec<f64> = avl_spacing(2 * n, surf.sspace.unwrap_or(1.0)).into_iter().map(|t| t * total).collect();
     let (mut first, mut start) = (0, 0.0);
     (0..nseg)
         .map(|i| {
             let end = start + seg_spans[i];
             // leave at least one strip to this segment and to each one after it
-            let last = (first + 1..=n - (nseg - 1 - i)).min_by(|&a, &b| (nodes[a] - end).abs().total_cmp(&(nodes[b] - end).abs())).unwrap();
+            let last = (first + 1..=n - (nseg - 1 - i)).min_by(|&a, &b| (nodes[2 * a] - end).abs().total_cmp(&(nodes[2 * b] - end).abs())).unwrap();
             let last = if i + 1 == nseg { n } else { last };
             // stretch the chosen nodes so that both ends meet the sections
-            let (a, b) = (nodes[first], nodes[last]);
-            let seg = nodes[first..=last].iter().map(|x| (x - a) / (b - a)).collect();
+            let seg = strips_between(&nodes[2 * first..=2 * last]);
             (first, start) = (last, end);
             seg
         })
@@ -88,7 +125,7 @@ pub struct Vortex {
     /// Bound vortex endpoints (1/4-chord of panel)
     pub va: Vec3,
     pub vb: Vec3,
-    /// Bound vortex midpoint
+    /// Bound vortex at the station of the control point
     pub vmid: Vec3,
     /// Collocation (control) point: `CLaf` / 2 panel chords behind the bound vortex
     pub ctrl: Vec3,
@@ -101,7 +138,7 @@ pub struct Vortex {
     pub dx: f64,
     pub width: f64,
     pub area: f64,
-    /// Cross-component Leishman core radius (`2 * transverse width`)
+    /// Core radius seen from other components (AVL's default: two strip widths)
     pub core_cross: f64,
     pub no_wake: bool,
     pub no_albe: bool,
@@ -121,8 +158,9 @@ pub struct VortexControl {
     pub hinge_pt: Vec3,
     /// Unit hinge axis vector
     pub hinge_axis: Vec3,
-    /// Sign multiplier (+1 or -1 for sgn_dup)
-    pub sign: f64,
+    /// Degrees the panel turns per degree of the control variable: gain x
+    /// sign of the duplicate x share of the panel behind the hinge
+    pub share: f64,
 }
 
 /// One spanwise strip of vortices.
@@ -136,7 +174,9 @@ pub struct AvlStrip {
     pub le_b: Vec3,
     pub te_a: Vec3,
     pub te_b: Vec3,
+    /// quarter chord and trailing edge at the station of the control points
     pub c4: Vec3,
+    pub te: Vec3,
     pub chord: f64,
     pub width: f64,
     pub area: f64,
@@ -202,7 +242,6 @@ impl AvlLattice {
         let mut vortices = Vec::new();
         let mut strips = Vec::new();
         let mut surface_names = Vec::new();
-        let mut comp_next = ac.surfaces.iter().map(|s| s.component).max().unwrap_or(1) + 1;
 
         for surf in &ac.surfaces {
             if surf.sections.len() < 2 {
@@ -217,16 +256,8 @@ impl AvlLattice {
                 let surf_idx = surface_names.len();
                 let sname = if is_dup { format!("{} (Ydup)", surf.name) } else { surf.name.clone() };
                 surface_names.push(sname);
-                let comp = if is_dup {
-                    // Duplicate shares component if it touches the symmetry plane, else separate
-                    let touches = surf.sections.iter().any(|sec| {
-                        let y_t = apply_transforms_pt(Vec3::new(sec.xle, sec.yle, sec.zle), &surf.transforms).y;
-                        (y_t - copy_y.unwrap()).abs() < 1e-4
-                    });
-                    if touches { surf.component } else { let c = comp_next; comp_next += 1; c }
-                } else {
-                    surf.component
-                };
+                // as in AVL, a mirrored copy belongs to the same component
+                let comp = surf.component;
 
                 // Pre-extract section camber evaluators and transformed geometry
                 let sec_geom: Vec<SectionData> = surf
@@ -234,9 +265,6 @@ impl AvlLattice {
                     .iter()
                     .map(|sec| SectionData::from_avl(sec, &surf.transforms, copy_y, &ac.foil_files))
                     .collect();
-
-                // Chordwise spacing
-                let xc = avl_spacing(surf.nchord, surf.cspace);
 
                 // Spanwise intervals between defining sections
                 let nsec = sec_geom.len();
@@ -253,19 +281,22 @@ impl AvlLattice {
                     let s1 = &surf.sections[i + 1];
                     let g0 = &sec_geom[i];
                     let g1 = &sec_geom[i + 1];
-                    for w in seg_nodes[i].windows(2) {
-                        let (t0, t1) = (w[0], w[1]);
-                        let tm = 0.5 * (t0 + t1);
+                    for &[t0, tm, t1] in &seg_nodes[i] {
                         // For duplicated copy, reverse strip orientation so normals stay outward (+z)
                         let (ta, tb) = if is_dup { (t1, t0) } else { (t0, t1) };
                         let le_a = g0.le.lerp(g1.le, ta);
                         let le_b = g0.le.lerp(g1.le, tb);
                         let te_a = g0.te.lerp(g1.te, ta);
                         let te_b = g0.te.lerp(g1.te, tb);
+                        let (le, te) = (g0.le.lerp(g1.le, tm), g0.te.lerp(g1.te, tm));
                         let chord = g0.chord + tm * (g1.chord - g0.chord);
-                        let ainc = g0.ainc_rad + tm * (g1.ainc_rad - g0.ainc_rad);
-                        let claf = s0.claf + tm * (s1.claf - s0.claf);
-                        let cp_frac = 0.25 + 0.5 * claf;
+                        // The surface between the sections is a straight loft: section
+                        // properties mix in proportion to the chord each side brings, and
+                        // the incidence follows from the chord's two projections
+                        let w1 = if chord > 1e-12 { tm * g1.chord / chord } else { tm };
+                        let mix = |a: f64, b: f64| a + w1 * (b - a);
+                        let ainc = mix(g0.ainc_rad.sin(), g1.ainc_rad.sin()).atan2(mix(g0.ainc_rad.cos(), g1.ainc_rad.cos()));
+                        let claf = mix(s0.claf, s1.claf);
                         let c_vec = ((te_a + te_b) * 0.5 - (le_a + le_b) * 0.5).normalized();
                         let s_vec = le_b - le_a;
                         let width = s_vec.norm();
@@ -284,7 +315,7 @@ impl AvlLattice {
                             if let Some(c1) = s1.controls.iter().find(|c| c.name.eq_ignore_ascii_case(&c0.name)) {
                                 let ci = find_ctrl(&c0.name);
                                 let gain = c0.gain + tm * (c1.gain - c0.gain);
-                                let xh = c0.x_hinge + tm * (c1.x_hinge - c0.x_hinge);
+                                let xh = mix(c0.x_hinge, c1.x_hinge);
                                 let sgn = if is_dup { c0.sgn_dup } else { 1.0 };
                                 let hv = if c0.hinge_vec.norm2() > 1e-12 {
                                     let mut v = c0.hinge_vec.lerp(c1.hinge_vec, tm);
@@ -322,11 +353,9 @@ impl AvlLattice {
                             }
                         }
 
-                        for jc in 0..surf.nchord {
-                            let (x0, x1) = (xc[jc], xc[jc + 1]);
+                        let span = s_vec.y.hypot(s_vec.z);
+                        for [x0, xv, xcp, x1] in chord_stations(surf.nchord, surf.cspace, claf) {
                             let dx_frac = x1 - x0;
-                            let xv = x0 + 0.25 * dx_frac;
-                            let xcp = x0 + cp_frac * dx_frac;
 
                             let n0 = le_a.lerp(te_a, x0);
                             let n1 = le_a.lerp(te_a, x1);
@@ -334,20 +363,20 @@ impl AvlLattice {
                             let n3 = le_b.lerp(te_b, x0);
                             let va = le_a.lerp(te_a, xv);
                             let vb = le_b.lerp(te_b, xv);
-                            let vmid = (va + vb) * 0.5;
-                            let ctrl = le_a.lerp(te_a, xcp).lerp(le_b.lerp(te_b, xcp), 0.5);
+                            let vmid = le.lerp(te, xv);
+                            let ctrl = le.lerp(te, xcp);
 
                             // Airfoil camber slope dz/dx at xcp
-                            let dzdx = g0.camber_slope(xcp) + tm * (g1.camber_slope(xcp) - g0.camber_slope(xcp));
+                            let dzdx = mix(g0.camber_slope(xcp), g1.camber_slope(xcp));
                             // Incidence and camber turn the normal, not the geometry: the
                             // camber line's tangent in the streamwise plane x the bound vortex
                             let (sin, cos) = (ainc - dzdx.atan()).sin_cos();
                             let span_axis = (vb - va).normalized();
                             let normal = (Vec3::X * cos - section_up * sin).cross(span_axis).normalized();
 
-                            let area = 0.5 * ((n1 - n0).cross(n2 - n0).norm() + (n2 - n0).cross(n3 - n0).norm());
+                            let area = dx_frac * chord * span;
                             let dvb = vb - va;
-                            let core_cross = 2.0 * dvb.y.hypot(dvb.z);
+                            let core_cross = (ac.core[0] * chord).max(ac.core[1] * dvb.y.hypot(dvb.z));
 
                             // Compute control derivatives for this vortex panel
                             let mut ctrl_derivs = Vec::new();
@@ -372,15 +401,15 @@ impl AvlLattice {
                                 if frac > 1e-6 {
                                     // Positive TE-down deflection rotates normal forward (+chord) about +h_axis
                                     let deg_to_rad = PI / 180.0;
-                                    let rate = gain * sgn * deg_to_rad * frac;
-                                    let d_norm = h_axis.cross(normal) * rate;
-                                    let hinge_pt = le_a.lerp(te_a, xh_abs).lerp(le_b.lerp(te_b, xh_abs), 0.5);
+                                    let share = gain * sgn * frac;
+                                    let d_norm = h_axis.cross(normal) * (share * deg_to_rad);
+                                    let hinge_pt = le.lerp(te, xh_abs);
                                     ctrl_derivs.push(VortexControl {
                                         ctrl_idx: ci,
                                         d_normal_per_deg: d_norm,
                                         hinge_pt,
                                         hinge_axis: h_axis,
-                                        sign: sgn,
+                                        share,
                                     });
                                 }
                             }
@@ -416,7 +445,7 @@ impl AvlLattice {
                         }
                         let v_end = vortices.len();
                         let strip_area: f64 = vortices[v_start..v_end].iter().map(|v| v.area).sum();
-                        let c4 = le_a.lerp(te_a, 0.25).lerp(le_b.lerp(te_b, 0.25), 0.5);
+                        let c4 = le.lerp(te, 0.25);
                         let cdcl = match (s0.cdcl.or(surf.cdcl), s1.cdcl.or(surf.cdcl)) {
                             (Some(a), Some(b)) => Some(a.lerp(&b, tm)),
                             (a, b) => a.or(b),
@@ -431,6 +460,7 @@ impl AvlLattice {
                             te_a,
                             te_b,
                             c4,
+                            te,
                             chord,
                             width,
                             area: strip_area,
@@ -452,13 +482,18 @@ impl AvlLattice {
             if body.profile.len() < 2 {
                 continue;
             }
-            let copies: Vec<Option<f64>> = match body.y_duplicate {
-                Some(yd) => vec![None, Some(yd)],
-                None => vec![None],
-            };
-            for copy_y in copies {
+            let mut copies: Vec<(Option<f64>, &str)> = vec![(None, "")];
+            if let Some(yd) = body.y_duplicate {
+                copies.push((Some(yd), " (Ydup)"));
+            }
+            // the other half of a symmetric half model has its own copy of a
+            // body beside the plane of symmetry
+            if ac.iysym == SymFlag::Symmetric && apply_transforms_pt(Vec3::ZERO, &body.transforms).y.abs() > 1e-9 {
+                copies.push((Some(0.0), " (image)"));
+            }
+            for (copy_y, suffix) in copies {
                 let bi = body_names.len();
-                body_names.push(if copy_y.is_some() { format!("{} (Ydup)", body.name) } else { body.name.clone() });
+                body_names.push(format!("{}{suffix}", body.name));
                 let x_min = body.profile.first().unwrap().0;
                 let x_max = body.profile.last().unwrap().0;
                 let x_span = (x_max - x_min).max(1e-9);
@@ -466,13 +501,14 @@ impl AvlLattice {
                 let prof_x: Vec<f64> = body.profile.iter().map(|p| p.0).collect();
                 let prof_r: Vec<f64> = body.profile.iter().map(|p| p.1).collect();
                 let rad_at = |x: f64| lerp_table(&prof_x, &prof_r, x);
+                let height_at = |x: f64| if body.camber.len() == prof_x.len() { lerp_table(&prof_x, &body.camber, x) } else { 0.0 };
                 for k in 0..body.nbody {
                     let x1_raw = x_min + ts[k] * x_span;
                     let x2_raw = x_min + ts[k + 1] * x_span;
                     let r1_raw = rad_at(x1_raw);
                     let r2_raw = rad_at(x2_raw);
-                    let mut p1 = apply_transforms_pt(Vec3::new(x1_raw, 0.0, 0.0), &body.transforms);
-                    let mut p2 = apply_transforms_pt(Vec3::new(x2_raw, 0.0, 0.0), &body.transforms);
+                    let mut p1 = apply_transforms_pt(Vec3::new(x1_raw, 0.0, height_at(x1_raw)), &body.transforms);
+                    let mut p2 = apply_transforms_pt(Vec3::new(x2_raw, 0.0, height_at(x2_raw)), &body.transforms);
                     let sy = body.transforms.iter().fold(1.0, |acc, t| match t {
                         SurfaceTransform::Scale(s) => acc * (s.y.abs() * s.z.abs()).sqrt(),
                         _ => acc,
@@ -530,16 +566,17 @@ impl AvlLattice {
 
     /// Velocity induced at `p` by horseshoe vortex `j` (with unit circulation),
     /// including Prandtl-Glauert Mach compressibility (`beta_pg`), Leishman R^4
-    /// core regularization, `NOWAKE`, and `IYsym` / `IZsym` / `Zsym` image reflections.
+    /// core regularization and `IYsym` / `IZsym` / `Zsym` image reflections.  The
+    /// legs of a `NOWAKE` strip cancel behind it, where its circulations add up to zero.
     #[inline]
     pub fn horseshoe_velocity(&self, j: usize, p: Vec3, core: f64) -> Vec3 {
         let vj = &self.vortices[j];
-        let mut v = pg_horseshoe(p, vj.va, vj.vb, core, self.beta_pg, !vj.no_wake);
+        let mut v = pg_horseshoe(p, vj.va, vj.vb, core, self.beta_pg, true);
         // Y symmetry image (y -> -y)
         if self.iysym != SymFlag::None {
             let sy = self.iysym.sign();
             let pm = Vec3::new(p.x, -p.y, p.z);
-            let vm = pg_horseshoe(pm, vj.va, vj.vb, core, self.beta_pg, !vj.no_wake);
+            let vm = pg_horseshoe(pm, vj.va, vj.vb, core, self.beta_pg, true);
             // Reflecting a vortex across y=0 reverses circulation sense for symmetric flow (+1)
             // when mirrored velocity has y-component flipped: v_img = sy * (vm.x, -vm.y, vm.z)
             v += Vec3::new(sy * vm.x, -sy * vm.y, sy * vm.z);
@@ -548,12 +585,12 @@ impl AvlLattice {
         if self.izsym != SymFlag::None {
             let sz = self.izsym.sign();
             let pz = Vec3::new(p.x, p.y, 2.0 * self.zsym - p.z);
-            let vz = pg_horseshoe(pz, vj.va, vj.vb, core, self.beta_pg, !vj.no_wake);
+            let vz = pg_horseshoe(pz, vj.va, vj.vb, core, self.beta_pg, true);
             v += Vec3::new(sz * vz.x, sz * vz.y, -sz * vz.z);
             if self.iysym != SymFlag::None {
                 let s = self.iysym.sign() * sz;
                 let pyz = Vec3::new(p.x, -p.y, 2.0 * self.zsym - p.z);
-                let vyz = pg_horseshoe(pyz, vj.va, vj.vb, core, self.beta_pg, !vj.no_wake);
+                let vyz = pg_horseshoe(pyz, vj.va, vj.vb, core, self.beta_pg, true);
                 v += Vec3::new(s * vyz.x, -s * vyz.y, -s * vyz.z);
             }
         }
@@ -610,22 +647,29 @@ impl SectionData {
         Self { le, te, chord, ainc_rad, camber_pts }
     }
 
-    /// Camber line slope `dz/dx` at chord fraction `x in [0, 1]`.
+    /// Camber line slope `dz/dx` at chord fraction `x in [0, 1]`: that of the
+    /// parabola through three points at each point, linear in between.  The
+    /// slopes of the straight pieces themselves would jump at every point.
     fn camber_slope(&self, x: f64) -> f64 {
-        let pts = &self.camber_pts;
-        if pts.len() < 2 {
+        let p = &self.camber_pts;
+        let n = p.len();
+        if n < 2 {
             return 0.0;
         }
-        let x = x.clamp(pts.first().unwrap().0, pts.last().unwrap().0);
-        for w in pts.windows(2) {
-            if x <= w[1].0 + 1e-12 {
-                let dx = w[1].0 - w[0].0;
-                if dx.abs() > 1e-12 {
-                    return (w[1].1 - w[0].1) / dx;
-                }
-            }
+        let piece = |i: usize| (p[i + 1].1 - p[i].1) / (p[i + 1].0 - p[i].0);
+        if n == 2 {
+            return piece(0);
         }
-        0.0
+        let slope = |i: usize| {
+            let k = i.clamp(1, n - 2);
+            let (a, b) = (p[k].0 - p[k - 1].0, p[k + 1].0 - p[k].0);
+            let bend = (piece(k) - piece(k - 1)) / (a + b);
+            piece(k - 1) + bend * (2.0 * p[i].0 - p[k - 1].0 - p[k].0)
+        };
+        let x = x.clamp(p[0].0, p[n - 1].0);
+        let i = p.partition_point(|q| q.0 <= x).clamp(1, n - 1) - 1;
+        let t = (x - p[i].0) / (p[i + 1].0 - p[i].0);
+        slope(i) + t * (slope(i + 1) - slope(i))
     }
 }
 
@@ -659,23 +703,24 @@ fn camber_from_foil_coords(xs: &[f64], zs: &[f64], x1: f64, x2: f64) -> Vec<(f64
     if xs.len() < 4 {
         return Vec::new();
     }
-    let (le_i, &min_x) = xs.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap();
-    let max_x = xs.iter().copied().fold(min_x, f64::max);
-    let span = (max_x - min_x).max(1e-12);
-    let split = |range: Vec<usize>| -> (Vec<f64>, Vec<f64>) {
-        let mut pts: Vec<(f64, f64)> = range.into_iter().map(|i| ((xs[i] - min_x) / span, zs[i] / span)).collect();
-        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        pts.into_iter().unzip()
-    };
-    let (ux, uz) = split((0..=le_i).rev().collect());
-    let (lx, lz) = split((le_i..xs.len()).collect());
+    let min_x = xs.iter().copied().fold(f64::MAX, f64::min);
+    let span = xs.iter().copied().fold(f64::MIN, f64::max) - min_x;
+    if span < 1e-12 {
+        return Vec::new();
+    }
+    let unit = Foil { name: String::new(), x: xs.iter().map(|x| (x - min_x) / span).collect(), y: zs.iter().map(|z| z / span).collect(), hinge: None, note: String::new(), recipe: None };
+    // half way between the splined surfaces, as in AVL
+    let (at, camber, _) = unit.camber_thickness(80);
     let lo = x1.clamp(0.0, 0.99);
     let hi = x2.clamp(lo + 1e-4, 1.0);
-    (0..=40)
+    // a part of an aerofoil fills the chord with its slopes unchanged
+    if hi - lo > 0.999 {
+        return at.into_iter().zip(camber).collect();
+    }
+    (0..=80)
         .map(|k| {
-            let t = k as f64 / 40.0;
-            let x = lo + t * (hi - lo);
-            (t, 0.5 * (lerp_table(&ux, &uz, x) + lerp_table(&lx, &lz, x)))
+            let t = 0.5 * (1.0 - (PI * k as f64 / 80.0).cos());
+            (t, unit.camber_at(lo + t * (hi - lo)) / (hi - lo))
         })
         .collect()
 }

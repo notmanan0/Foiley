@@ -19,7 +19,7 @@ pub use dynamics::{build_dynamics, simulate_12state, AvlDynamics, AvlMode};
 pub use lattice::{avl_spacing, AvlLattice};
 pub use model::*;
 pub use oper::{compute_derivatives, solve_run_case, AvlDerivatives, ControlDeriv};
-pub use parse::{parse_avl, parse_bfile, parse_mass, parse_run};
+pub use parse::{parse_avl, parse_bfile, parse_mass, parse_run, parse_run_from};
 pub use solver::{AvlSolution, AvlState, AvlSystem};
 
 #[cfg(test)]
@@ -161,7 +161,7 @@ rudder 1.0 0.65 0.0 0.0 0.0 1.0
         assert_eq!(derivs.design_derivs.len(), 1);
 
         // 12-state flight dynamics & RK4 simulation
-        let dyn_sys = build_dynamics(&sys, &case, case.inertia.unwrap(), &sol, &derivs).expect("dynamics");
+        let dyn_sys = build_dynamics(&sys, &case, case.inertia.unwrap(), &st).expect("dynamics");
         assert_eq!(dyn_sys.modes.len(), 8);
         let hist = simulate_12state(&dyn_sys, [0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 2.0, 0.02, |_, u| u.fill(0.0));
         assert!(hist.len() > 50);
@@ -192,7 +192,7 @@ rudder 1.0 0.65 0.0 0.0 0.0 1.0
         sess.set_aircraft(ac);
         sess.mass = Some(MassModel { items: vec![MassItem { name: "glider".into(), mass: 2.5, xyz: Vec3::new(0.15, 0.0, 0.0), ixx: 0.35, iyy: 0.25, izz: 0.55, ixy: 0.0, ixz: 0.0, iyz: 0.0 }], ..Default::default() });
         sess.apply_mass_to_cases();
-        let script = "OPER\nA C 0.5\nD2 PM 0.0\nX\nST\nHM\nVM\n\nMODE\nN\n\nQUIT\n";
+        let script = "OPER\nA C 0.5\nD2 PM 0.0\nX\nST\nHM\nVM\n\nOPER\nM\nV 15\n\n\nMODE\nN\n\nQUIT\n";
         let mut buf = Vec::new();
         sess.run_stream(script.as_bytes(), &mut buf).expect("script");
         let out = String::from_utf8(buf).unwrap();
@@ -213,6 +213,7 @@ rudder 1.0 0.65 0.0 0.0 0.0 1.0
             transforms: Vec::new(),
             bfile: String::new(),
             profile: vec![(-0.4, 0.0), (0.0, 0.08), (0.8, 0.08), (1.8, 0.03), (2.1, 0.0)],
+            camber: Vec::new(),
         });
         let lat = AvlLattice::build(&ac, None).unwrap();
         assert_eq!(lat.body_segs.len(), 12);

@@ -364,6 +364,9 @@ impl XFoil {
                 conv = true;
                 break;
             }
+            if self.cancel.is_cancelled() {
+                break;
+            }
             if let Some(stall) = self.stall {
                 history.push(self.rmsbl);
                 if stall.hopeless(&history) {

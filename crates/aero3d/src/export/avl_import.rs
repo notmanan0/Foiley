@@ -2,12 +2,17 @@ use super::{num, spacing_from_avl, ConversionReport};
 use crate::analysis::ControlTarget;
 use crate::geom::{Plane, Wing, WingKind, WingSection};
 use foiley_core::{Vec3, DEG};
+use foiley_foil2d::gen::plate::Plate;
 use foiley_foil2d::Foil;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
 // AVL import
 // ---------------------------------------------------------------------------
+
+/// The foil of sections that have none.
+const FLAT_PLATE: &str = "flat plate";
+const PLATE_THICKNESS: f64 = 0.02;
 
 /// An imported AVL geometry.
 #[derive(Clone, Debug)]
@@ -52,6 +57,9 @@ pub fn import_avl(text: &str, foils: &[Foil]) -> Result<AvlImport, String> {
     use crate::avl::model::{SectionFoil, SurfaceTransform, SymFlag};
     let mut rep = ConversionReport::new("AVL geometry");
     let ac = crate::avl::parse::parse_avl(text, None)?;
+    for w in &ac.warnings {
+        rep.skip("line of the file", w.clone());
+    }
     if ac.mach != 0.0 {
         rep.skip(format!("Mach {}", ac.mach), "the Mach number belongs to the analysis definition");
     }
@@ -105,12 +113,18 @@ pub fn import_avl(text: &str, foils: &[Foil]) -> Result<AvlImport, String> {
                 rep.skip("DESI", "AVL section polar / design data; Foiley uses the 2D polars of the section foils");
             }
             for c in &sec.controls {
+                if c.x_hinge < 0.0 {
+                    rep.skip(format!("CONTROL '{}' on '{}'", c.name, surf.name), "a leading-edge device; Foiley's flaps are at the trailing edge");
+                }
                 if c.hinge_vec.norm2() > 0.0 {
                     rep.approx(format!("CONTROL '{}' hinge vector", c.name), "Foiley hinges run along the surface's hinge line");
                 }
             }
             let (foil, naca) = match &sec.foil {
-                SectionFoil::Flat => (String::new(), false),
+                SectionFoil::Flat => {
+                    rep.approx(format!("sections of '{}' without an aerofoil", surf.name), format!("AVL takes them as flat plates: the {:.0} % thick foil '{FLAT_PLATE}' stands in for them", 100.0 * PLATE_THICKNESS));
+                    (FLAT_PLATE.into(), false)
+                }
                 SectionFoil::Naca { code, x1, x2 } => {
                     if *x1 != 0.0 || (*x2 - 1.0).abs() > 1e-12 {
                         rep.approx("NACA X1 X2 range", "the whole foil is used");
@@ -137,7 +151,7 @@ pub fn import_avl(text: &str, foils: &[Foil]) -> Result<AvlImport, String> {
                     (format!("{} airfoil", surf.name), false)
                 }
             };
-            secs.push(ASec { le, chord, ainc, nspan: sec.nspan, sspace: sec.sspace, foil, naca, ctrls: sec.controls.clone() });
+            secs.push(ASec { le, chord, ainc, nspan: sec.nspan, sspace: sec.sspace, foil, naca, ctrls: sec.controls.iter().filter(|c| c.x_hinge >= 0.0).cloned().collect() });
         }
         surfs.push(ASurf {
             title: surf.name.clone(),
@@ -198,6 +212,9 @@ pub fn import_avl(text: &str, foils: &[Foil]) -> Result<AvlImport, String> {
             for k in order {
                 if let Some(c) = secs[k].ctrls.iter().find(|c| secs[k + 1].ctrls.iter().any(|d| d.name == c.name)) {
                     let gain = if *dup { c.gain * c.sgn_dup } else { c.gain };
+                    if gain != 1.0 {
+                        rep.approx(format!("CONTROL '{}' gain {}", c.name, num(gain)), "gains are not part of the plane: enter them as control gains of the analysis definition");
+                    }
                     mixing.push((c.name.clone(), ControlTarget::Flap { wing: iw, index }, gain));
                     rep.map(format!("CONTROL '{}' -> {} flap {} ({} side, gain {})", c.name, wing.name, index + 1, if *left { "left" } else { "right" }, num(gain)));
                     index += 1;
@@ -233,6 +250,17 @@ pub fn import_avl(text: &str, foils: &[Foil]) -> Result<AvlImport, String> {
         }
         out_foils.push(f);
     }
+    let plate;
+    let foils = if afile_hinge.contains_key(FLAT_PLATE) && !foils.iter().any(|f| f.name == FLAT_PLATE) {
+        let mut f = Plate { thickness: PLATE_THICKNESS, camber: 0.0, ..Default::default() }.generate(FLAT_PLATE).map_err(|e| e.to_string())?;
+        let uses = &afile_hinge[FLAT_PLATE];
+        f.hinge = uses.iter().flatten().next().map(|&h| (h, 0.5));
+        out_foils.push(f);
+        plate = [foils, &out_foils[out_foils.len() - 1..]].concat();
+        &plate[..]
+    } else {
+        foils
+    };
     // AFILE foils carrying a control need a hinge at its x/c
     let mut names: Vec<&String> = afile_hinge.keys().collect();
     names.sort();

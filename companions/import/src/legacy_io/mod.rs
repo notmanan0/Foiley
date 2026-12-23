@@ -53,6 +53,7 @@ use foiley_foil2d::{Foil, FoilPoint, FoilPolar};
 use foiley_aero3d::analysis::{ExtraDrag, Method, PlanePolar, PlanePolarDef, PolarKind, RefDims};
 pub use foiley_aero3d::export::{ConversionReport, ReportEntry};
 use foiley_aero3d::geom::{FuseFrame, Inertia, NurbsBody, NurbsFrame};
+use foiley_aero3d::xml::{xflr5_fin, XflrFin};
 use foiley_aero3d::{Fuse, Plane, PointMass, Wing, WingKind, WingSection};
 
 // ---------------------------------------------------------------------------
@@ -62,6 +63,8 @@ use foiley_aero3d::{Fuse, Plane, PointMass, Wing, WingKind, WingSection};
 struct RawFoil {
     name: String,
     desc: String,
+    /// deflection of the leading-edge flap, deg
+    le_angle: f64,
     te_flap: bool,
     te_angle: f64,
     /// hinge x/c, y/t as fractions
@@ -107,6 +110,9 @@ fn push_foil(imp: &mut LegacyImport, f: RawFoil) {
     }
     if f.te_flap && f.te_angle.abs() > 1e-6 {
         imp.warnings.push(format!("foil '{name}': the trailing-edge flap deflection of {:.2} deg is not applied (base geometry imported, hinge kept)", f.te_angle));
+    }
+    if f.le_angle.abs() > 1e-6 {
+        imp.warnings.push(format!("foil '{name}': the leading-edge flap deflection of {:.2} deg is not applied (base geometry imported)", f.le_angle));
     }
     // a later foil with the same name replaces the former one (as in xflr5)
     imp.foils.retain(|g| g.name != foil.name);
@@ -289,6 +295,10 @@ struct RawWPolar {
     method: Option<Method>,
     kind: Option<PolarKind>,
     kind_code: i32,
+    /// xflr5's and flow5's lifting-line method
+    lifting_line: bool,
+    /// the reference area includes that of the second wing
+    second_wing_area: bool,
     thin: bool,
     tilted: bool,
     neumann: bool,
@@ -334,8 +344,8 @@ struct RawWPolar {
 }
 
 /// Map a stored plane polar onto a Foiley definition, reporting what does
-/// not map.  `wings` is the number of wings of the imported plane.
-fn map_wpolar(p: RawWPolar, wings: usize, rep: &mut ConversionReport) -> PlanePolar {
+/// not map.  `plane` is the imported plane.
+fn map_wpolar(p: RawWPolar, plane: &Plane, rep: &mut ConversionReport) -> PlanePolar {
     let id = format!("plane polar '{}' / '{}'", p.plane, p.name);
     let src = p.source;
     let mut d = PlanePolarDef { name: p.name.trim().to_string(), ..Default::default() };
@@ -346,6 +356,9 @@ fn map_wpolar(p: RawWPolar, wings: usize, rep: &mut ConversionReport) -> PlanePo
     match p.method {
         Some(m) => d.method = m,
         None => rep.approx(format!("{id}: analysis method"), format!("unknown {src} method; imported as VLM2")),
+    }
+    if p.lifting_line {
+        rep.approx(format!("{id}: lifting-line method"), "Foiley has no lifting-line method; imported as VLM2");
     }
     if p.thin && d.method == Method::PanelP1 {
         rep.approx(format!("{id}: thin-surface panels"), "Foiley's panel methods model thick wing surfaces");
@@ -371,6 +384,14 @@ fn map_wpolar(p: RawWPolar, wings: usize, rep: &mut ConversionReport) -> PlanePo
         3 => RefDims::Custom { area: p.ref_area, span: p.ref_span, chord: p.ref_chord },
         _ => RefDims::Planform,
     };
+    if p.second_wing_area && p.refdim != 3 && plane.wings.iter().any(|w| w.kind == WingKind::Other) {
+        if p.ref_area > 0.0 && p.ref_span > 0.0 && p.ref_chord > 0.0 {
+            d.reference = RefDims::Custom { area: p.ref_area, span: p.ref_span, chord: p.ref_chord };
+            rep.approx(format!("{id}: reference area that includes the second wing"), format!("the stored area of {} m2 is used as a fixed reference; it does not follow later changes of the wings", p.ref_area));
+        } else {
+            rep.skip(format!("{id}: reference area that includes the second wing"), "the file has no reference dimensions; the main wing's area is used");
+        }
+    }
     if !p.auto_inertia {
         d.inertia = Some(Inertia { mass: p.mass, cog: p.cog, ixx: p.ixx, iyy: p.iyy, izz: p.izz, ixz: p.ixz, ..Default::default() });
     }
@@ -391,7 +412,7 @@ fn map_wpolar(p: RawWPolar, wings: usize, rep: &mut ConversionReport) -> PlanePo
     for (iw, vals) in p.flaps.iter().enumerate() {
         for (k, v) in vals.iter().enumerate() {
             if *v != 0.0 {
-                if iw < wings {
+                if iw < plane.wings.len() {
                     d.flaps.push(((iw, k), *v));
                 } else {
                     rep.skip(format!("{id}: flap angle {v} deg on wing {}", iw + 1), "the plane has no such wing");
@@ -446,10 +467,10 @@ fn map_wpolar(p: RawWPolar, wings: usize, rep: &mut ConversionReport) -> PlanePo
 /// Attach a polar definition to its plane, or report it skipped.
 fn push_wpolar(imp: &mut LegacyImport, p: RawWPolar) {
     let plane = p.plane.trim().to_string();
-    match imp.planes.iter().find(|pl| pl.name == plane).map(|pl| pl.wings.len()) {
-        Some(nw) => {
+    match imp.planes.iter().find(|pl| pl.name == plane) {
+        Some(owner) => {
             let mut rep = std::mem::take(&mut imp.report);
-            let pp = map_wpolar(p, nw, &mut rep);
+            let pp = map_wpolar(p, owner, &mut rep);
             imp.report = rep;
             imp.plane_polars.retain(|q| !(q.plane == pp.plane && q.name == pp.name));
             imp.plane_polars.push(pp);
@@ -772,7 +793,13 @@ mod tests {
         assert!((e.position.x - 0.9).abs() < 1e-12 && (e.ry + 1.0).abs() < 1e-12);
         let (fl, fr) = (&pl.wings[2], &pl.wings[3]);
         assert_eq!(fl.kind, WingKind::Fin);
-        assert!((fl.rx - 90.0).abs() < 1e-12 && !fl.two_sided && fl.close_inner);
+        // the left half turned up, and its mirror image
+        assert!((fl.rx + 90.0).abs() < 1e-12 && !fl.two_sided && fl.left_half && fl.close_inner);
+        assert!((fr.rx - 90.0).abs() < 1e-12 && !fr.two_sided && !fr.left_half && fr.rz == -fl.rz);
+        for (a, b) in fl.frames(true).iter().zip(fr.frames(false)) {
+            let (a, b) = (a.te(), b.te());
+            assert!((a.x - b.x).abs() < 1e-12 && (a.y + b.y).abs() < 1e-12 && (a.z - b.z).abs() < 1e-12 && a.z >= fl.position.z);
+        }
         assert!((fl.position.y + 0.15).abs() < 1e-12 && (fr.position.y - 0.15).abs() < 1e-12);
         assert_eq!(pl.fuses.len(), 1);
         let f = &pl.fuses[0];
@@ -1011,7 +1038,7 @@ mod tests {
         assert_eq!(m.point_masses.len(), 1);
         assert_eq!((m.sections[0].nx, m.sections[0].ny, m.sections[0].xdist, m.sections[0].ydist), (13, 11, Spacing::Tanh, Spacing::Sine));
         assert_eq!(f.kind, WingKind::Fin);
-        assert!(!f.two_sided && f.close_inner && (f.rx - 90.0).abs() < 1e-12);
+        assert!(!f.two_sided && f.left_half && f.close_inner && (f.rx + 90.0).abs() < 1e-12);
         assert_eq!(pl.fuses.len(), 1);
         let fu = &pl.fuses[0];
         assert!((fu.position.x + 0.25).abs() < 1e-12 && (fu.mass - 0.25).abs() < 1e-12);

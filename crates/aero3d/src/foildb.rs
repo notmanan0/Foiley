@@ -422,7 +422,8 @@ impl FoilDb {
         let geometric = |x: f64, y: f64| if x > 0.0 && y > 0.0 { x * (y / x).powf(t) } else { x + t * (y - x) };
         p.cd = geometric(pa.cd, pb.cd);
         p.cdf = geometric(pa.cdf, pb.cdf);
-        p.cdp = p.cd - p.cdf;
+        // not `cd - cdf`: XFoil 6.99 polars hold an integrated CDp
+        p.cdp = geometric(pa.cdp, pb.cdp);
         Some((p, Envelope::from_flags(false, oa || ob)))
     }
 }

@@ -46,19 +46,24 @@ impl BladeSectionPolar {
     }
 
     /// `(cl, cd)`: linear lift with a soft limit outside `cl_min..cl_max`,
-    /// parabolic drag scaled with Re plus a stall rise.
+    /// parabolic drag scaled with Re plus a stall rise.  Far beyond stall both
+    /// turn into those of a flat plate, `sin 2 alpha` and `2 sin^2 alpha`.
     pub fn eval(&self, alpha_rad: f64, re: f64, mach: f64) -> (f64, f64) {
         let beta = Self::prandtl_glauert(mach);
         let cl_lin = (self.cl0 + self.cla * alpha_rad) / beta;
-        let (cl, stall_cd) = if cl_lin > self.cl_max {
+        // lift beyond the linear range, and the lift there before the flat plate
+        let (excess, cl) = if cl_lin > self.cl_max {
             let excess = cl_lin - self.cl_max;
-            (self.cl_max + 0.1 * excess.tanh(), 0.5 * excess * excess)
+            (excess, self.cl_max + 0.1 * excess.tanh())
         } else if cl_lin < self.cl_min {
             let excess = self.cl_min - cl_lin;
-            (self.cl_min - 0.1 * excess.tanh(), 0.5 * excess * excess)
+            (excess, self.cl_min - 0.1 * excess.tanh())
         } else {
-            (cl_lin, 0.0)
+            (0.0, cl_lin)
         };
+        let separated = excess * excess / (1.0 + excess * excess);
+        let stall_cd = (0.5 * excess * excess).min(2.0 * alpha_rad.sin().powi(2));
+        let cl = cl + separated * ((2.0 * alpha_rad).sin() - cl);
         let dcl = cl - self.cl_cd0;
         let cd2 = if dcl >= 0.0 { self.cd2u } else { self.cd2l };
         let re_fac = (re.max(1e3) / self.re_ref.max(1e3)).powf(self.re_exp);
@@ -114,13 +119,15 @@ impl Default for MotorModel {
 
 impl MotorModel {
     /// `(Q_prop, I_amp, P_elec)` at propeller angular speed `omega` (rad/s) and `throttle in [0, 1]`.
+    /// Driven faster than its voltage turns it, the motor brakes and returns
+    /// current: `I_amp` and `P_elec` are negative.
     pub fn eval(&self, omega_prop: f64, throttle: f64) -> (f64, f64, f64) {
         let kv_rad = self.kv_rpm_per_v * (2.0 * PI / 60.0);
         let kq = 1.0 / kv_rad.max(1e-6);
         let omega_m = omega_prop * self.gear_ratio;
         let v_eff = self.voltage * throttle.clamp(0.0, 1.0);
         let emf = omega_m / kv_rad.max(1e-6);
-        let i_amp = ((v_eff - emf) / self.r_ohm.max(1e-6)).max(0.0);
+        let i_amp = (v_eff - emf) / self.r_ohm.max(1e-6);
         let q_prop = kq * (i_amp - self.i0_amp) * self.gear_ratio;
         let p_elec = v_eff * i_amp;
         (q_prop, i_amp, p_elec)
@@ -193,10 +200,13 @@ pub fn qmil_design(spec: &QmilSpec) -> Result<RotorGeometry, String> {
         (None, Some(p)) => (p, false),
         (None, None) => return Err("propeller design needs a thrust or a power target".into()),
     };
+    if spec.blades == 0 {
+        return Err("a propeller needs at least one blade".into());
+    }
     if !(target > 0.0 && spec.radius > 0.0 && spec.rpm > 0.0 && spec.velocity > 0.0) {
         return Err("propeller design needs a positive target, radius, rpm and airspeed".into());
     }
-    let blades = spec.blades.max(1) as f64;
+    let blades = spec.blades as f64;
     let r_tip = spec.radius;
     let r_hub = spec.hub_radius.clamp(0.05 * r_tip, 0.6 * r_tip);
     let omega = spec.rpm * (2.0 * PI / 60.0);
@@ -374,15 +384,26 @@ pub fn qprop_at_rpm(rotor: &RotorGeometry, velocity: f64, rpm: f64, rho: f64, nu
 }
 
 /// Propeller and motor together: the rpm where their torques balance at a
-/// given airspeed and throttle.
+/// given airspeed and throttle.  A windmilling propeller turns the motor faster
+/// than its no-load speed; one that cannot overcome the motor's friction stands
+/// (10 rpm, the lowest speed considered).
 pub fn qprop_coupled(rotor: &RotorGeometry, motor: &MotorModel, velocity: f64, throttle: f64, rho: f64, nu: f64, a_sound: f64) -> QpropResult {
     let rpm_max = (motor.kv_rpm_per_v * motor.voltage * throttle.clamp(0.05, 1.0) / motor.gear_ratio).max(100.0);
+    let torques = |rpm: f64| {
+        let q_prop = qprop_at_rpm(rotor, velocity, rpm, rho, nu, a_sound).torque;
+        (motor.eval(rpm * (2.0 * PI / 60.0), throttle).0, q_prop)
+    };
     let (mut lo, mut hi) = (10.0f64, rpm_max);
-    for _ in 0..35 {
+    for _ in 0..20 {
+        let (q_mot, q_prop) = torques(hi);
+        if q_mot <= q_prop {
+            break;
+        }
+        (lo, hi) = (hi, 1.5 * hi);
+    }
+    for _ in 0..40 {
         let mid = 0.5 * (lo + hi);
-        let omega = mid * (2.0 * PI / 60.0);
-        let q_prop = qprop_at_rpm(rotor, velocity, mid, rho, nu, a_sound).torque;
-        let (q_mot, _, _) = motor.eval(omega, throttle);
+        let (q_mot, q_prop) = torques(mid);
         if (q_mot - q_prop).abs() < 1e-6 * (q_prop.abs() + 1e-4) {
             lo = mid;
             hi = mid;
@@ -478,6 +499,39 @@ mod tests {
     fn unreachable_target_is_an_error() {
         let e = qmil_design(&spec(2, 16.0, 500.0)).unwrap_err();
         assert!(e.contains("at most"), "{e}");
+    }
+
+    #[test]
+    fn a_propeller_without_blades_is_an_error() {
+        assert!(qmil_design(&spec(0, 16.0, 6.0)).unwrap_err().contains("blade"));
+    }
+
+    /// Deep in stall a section is a flat plate, and the change to it is smooth.
+    #[test]
+    fn stalled_sections_behave_like_a_flat_plate() {
+        let polar = BladeSectionPolar::default();
+        let at = |deg: f64| polar.eval(deg.to_radians(), 1e5, 0.0);
+        let (cl, cd) = at(90.0);
+        assert!(cl.abs() < 0.05 && (1.9..2.2).contains(&cd), "cl {cl} cd {cd}");
+        for deg in -90..90 {
+            let (a, b) = (at(deg as f64), at(deg as f64 + 0.01));
+            assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{deg} deg: {a:?} {b:?}");
+        }
+    }
+
+    /// The motor and the propeller turn with the same torque at any throttle,
+    /// also when the airstream drives them.
+    #[test]
+    fn motor_and_propeller_torques_balance() {
+        let rotor = qmil_design(&spec(2, 16.0, 6.0)).unwrap();
+        let motor = MotorModel { kv_rpm_per_v: 1100.0, ..Default::default() };
+        for throttle in [0.3, 0.5, 0.85] {
+            let res = qprop_coupled(&rotor, &motor, 16.0, throttle, 1.225, 1.5e-5, A_SOUND);
+            let (q, i, _) = motor.eval(res.rpm * (2.0 * PI / 60.0), throttle);
+            assert!((q - res.torque).abs() < 1e-4, "throttle {throttle}: motor {q} propeller {} at {} rpm", res.torque, res.rpm);
+            assert_eq!(i, res.current_amp);
+            assert!(throttle > 0.3 || i < 0.0, "a windmilling propeller drives the motor: {i} A");
+        }
     }
 
     /// Far above its design advance ratio a propeller brakes and drives the shaft.

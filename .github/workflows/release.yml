@@ -83,9 +83,14 @@ jobs:
 
       - name: Smoke test
         run: |
-          exe=target/dist/foiley
-          if [ "$RUNNER_OS" = Windows ]; then exe=$exe.exe; fi
+          x=""; if [ "$RUNNER_OS" = Windows ]; then x=.exe; fi
+          exe=target/dist/foiley$x
           "$exe" --version
+          # these two come from workspaces of their own: same version, and they start
+          for c in studio import; do
+            v=$("companions/$c/target/dist/foiley-$c$x" --version)
+            if [ "${v##* }" != "$("$exe" --version | cut -d' ' -f2)" ]; then echo "::error::foiley-$c is '$v'"; exit 1; fi
+          done
           "$exe" -q foil polar "NACA 2412" --alpha 0:4:2
           if [[ "$GITHUB_REF" == refs/tags/v* ]] && [ "$("$exe" --version)" != "foiley ${GITHUB_REF_NAME#v}" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the workspace version ($("$exe" --version))"
@@ -151,7 +156,7 @@ jobs:
 
           * **Windows:** unzip, then double-click \`foiley.exe\` for Foiley Studio, or run \`foiley --help\` in a terminal.
           * **Linux / macOS:** \`tar xf\` the archive, then \`./foiley studio\` or \`./foiley --help\`. The Linux binary runs on servers with no display or GUI libraries installed.
-          * **macOS:** the binary is not signed; run \`xattr -d com.apple.quarantine foiley\` once.
+          * **macOS:** the programs are not signed; run \`xattr -d com.apple.quarantine foiley foiley-studio foiley-import\` once.
           EOF
           } > release-notes.md
           cat release-notes.md

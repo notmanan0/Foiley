@@ -72,6 +72,39 @@ fn quiet_engine() -> XFoil {
     xf
 }
 
+/// The leading numbers of a coordinate line, separated by blanks, tabs,
+/// commas or semicolons.  In "1,000000 0,001260" the commas are decimal.
+fn dat_numbers(l: &str) -> Vec<f64> {
+    let blank = |c: char| c.is_whitespace() || c == ';';
+    let tokens: Vec<&str> = l.split(blank).filter(|t| !t.is_empty()).collect();
+    let decimal_comma = |t: &&str| {
+        let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        t.split_once(',').is_some_and(|(a, b)| digits(a.trim_start_matches(['-', '+'])) && digits(b))
+    };
+    if tokens.len() >= 2 && tokens.iter().take(2).all(decimal_comma) {
+        return tokens.iter().map_while(|t| t.replace(',', ".").parse().ok()).collect();
+    }
+    l.split(|c: char| blank(c) || c == ',').filter(|t| !t.is_empty()).map_while(|t| t.parse().ok()).collect()
+}
+
+/// Where the second surface starts in a list of two surfaces that both run
+/// from the leading to the trailing edge: x rises, falls back over nearly
+/// the whole chord in one step, and rises again.
+fn two_surfaces(pts: &[(f64, f64)]) -> Option<usize> {
+    let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
+    let c = hi - lo;
+    let k = (1..pts.len()).find(|&i| pts[i - 1].0 - pts[i].0 > 0.9 * c)?;
+    let rises = |s: &[(f64, f64)]| s.len() > 2 && s[0].0 - lo < 0.05 * c && s.windows(2).all(|w| w[1].0 > w[0].0 - 0.01 * c);
+    (rises(&pts[..k]) && rises(&pts[k..])).then_some(k)
+}
+
+fn finite(v: &[f64]) -> Result<(), FoilError> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(FoilError::Geometry("the values must be finite numbers".into()));
+    }
+    Ok(())
+}
+
 struct SurfaceSpline {
     x: Vec<f64>,
     y: Vec<f64>,
@@ -102,12 +135,29 @@ impl SurfaceSpline {
         let xmin = x[ile];
         let xmax = x[1].max(x[n]);
         let xi = xmin + xc.clamp(0.0, 1.0) * (xmax - xmin);
-        let mut su = s[1] + (s[ile] - s[1]) * (1.0 - xc);
-        let mut sl = s[ile] + (s[n] - s[ile]) * xc;
-        sinvrt(&mut su, xi, x, xp, s, n);
-        sinvrt(&mut sl, xi, x, xp, s, n);
-        let su = su.clamp(s[1], s[ile]);
-        let sl = sl.clamp(s[ile], s[n]);
+        // XFoil's Newton inversion where it stays on its surface; near the
+        // leading edge it can jump to the other one, so check and bisect
+        let invert = |guess: f64, te: f64| {
+            let (lo, hi) = (te.min(s[ile]), te.max(s[ile]));
+            let mut si = guess;
+            sinvrt(&mut si, xi, x, xp, s, n);
+            if (lo..=hi).contains(&si) && (seval(si, x, xp, s, n) - xi).abs() <= 1e-7 * (xmax - xmin) {
+                return si;
+            }
+            // x falls from the trailing edge (a) to the leading edge (b)
+            let (mut a, mut b) = (te, s[ile]);
+            for _ in 0..60 {
+                let m = 0.5 * (a + b);
+                if seval(m, x, xp, s, n) >= xi {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            0.5 * (a + b)
+        };
+        let su = invert(s[1] + (s[ile] - s[1]) * (1.0 - xc), s[1]);
+        let sl = invert(s[ile] + (s[n] - s[ile]) * xc, s[n]);
         (seval(su, y, yp, s, n), seval(sl, y, yp, s, n))
     }
 }
@@ -178,12 +228,13 @@ impl Foil {
         let mut pts: Vec<(f64, f64)> = Vec::new();
         // numbers on the first two numeric lines
         let mut widths = [0usize; 2];
-        for line in text.lines() {
+        let mut rows: Vec<Vec<f64>> = Vec::new();
+        for line in text.trim_start_matches('\u{feff}').lines() {
             let l = line.trim();
-            if l.is_empty() || l.starts_with('#') {
+            if l.is_empty() || l.starts_with(['#', '!', '%']) {
                 continue;
             }
-            let nums: Vec<f64> = l.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|t| !t.is_empty()).map_while(|t| t.parse::<f64>().ok()).collect();
+            let nums = dat_numbers(l);
             if nums.len() >= 2 {
                 // MSES separates the elements of a section by "999. 999."
                 if nums[0] == 999.0 && nums[1] == 999.0 {
@@ -193,6 +244,7 @@ impl Foil {
                     *w = nums.len();
                 }
                 pts.push((nums[0], nums[1]));
+                rows.push(nums);
             } else if pts.is_empty() && name.is_empty() {
                 // to_dat quotes a title that would read as numbers, or one
                 // that is itself quoted; anything else is kept as written
@@ -209,23 +261,26 @@ impl Foil {
         // (inlet, outlet, bottom, top)
         if widths[0] >= 4 && widths[1] < 4 {
             pts.remove(0);
+            rows.remove(0);
+        }
+        // a leading column that only counts the points
+        if rows.len() > 2 && rows.iter().enumerate().all(|(i, r)| r.len() >= 3 && r[0] == rows[0][0] + i as f64 && r[0].fract() == 0.0) {
+            pts = rows.iter().map(|r| (r[1], r[2])).collect();
         }
         // Lednicer format: first numeric line holds the point counts (> 1).
-        if let Some(&(a, b)) = pts.first() {
-            if a > 1.5 && b > 1.5 && a.fract() == 0.0 && b.fract() == 0.0 {
-                let (nu, nl) = (a as usize, b as usize);
-                let body = &pts[1..];
-                if nu.checked_add(nl).is_some_and(|total| body.len() >= total) {
-                    let upper = &body[..nu];
-                    let lower = &body[nu..nu + nl];
-                    let mut out: Vec<(f64, f64)> = upper.iter().rev().cloned().collect();
-                    let skip = if lower.first().map(|p| (p.0 - upper[0].0).abs() < 1e-9 && (p.1 - upper[0].1).abs() < 1e-9).unwrap_or(false) { 1 } else { 0 };
-                    out.extend(lower[skip..].iter().cloned());
-                    pts = out;
-                } else {
-                    pts.remove(0);
-                }
-            }
+        // Both surfaces then run from the leading to the trailing edge.
+        let join = |upper: &[(f64, f64)], lower: &[(f64, f64)]| {
+            let mut out: Vec<(f64, f64)> = upper.iter().rev().cloned().collect();
+            let same = lower.first().is_some_and(|p| (p.0 - upper[0].0).abs() < 1e-9 && (p.1 - upper[0].1).abs() < 1e-9);
+            out.extend(lower[usize::from(same)..].iter().cloned());
+            out
+        };
+        let counts = pts.first().filter(|(a, b)| *a > 1.5 && *b > 1.5 && a.fract() == 0.0 && b.fract() == 0.0).map(|&(a, b)| (a as usize, b as usize));
+        if let Some((nu, _)) = counts.filter(|(nu, nl)| nu.checked_add(*nl) == Some(pts.len() - 1)) {
+            pts = join(&pts[1..nu + 1], &pts[nu + 1..]);
+        } else if let Some(k) = two_surfaces(&pts) {
+            // the same layout without the counts
+            pts = join(&pts[..k], &pts[k..]);
         }
         // drop consecutive duplicates
         pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
@@ -242,6 +297,9 @@ impl Foil {
             y.reverse();
         }
         let mut f = Foil::new(name.trim().to_string(), x, y)?;
+        // surfaces that touch or cross at the trailing edge are common in
+        // published files; anywhere else the points are not a contour
+        crate::gen::check_contour_until(&f, "these coordinates are not an airfoil contour", 0.9)?;
         f.note = "loaded from file".into();
         if let Some(mut u) = f.to_unit_chord() {
             u.note = format!("loaded from file (scaled from chord {:.6})", f.x_range().1 - f.x_range().0);
@@ -259,23 +317,58 @@ impl Foil {
     ///
     /// The solver and the geometry operations take the chord to be 1, so
     /// coordinates in percent, millimetres or metres would otherwise give
-    /// coefficients multiplied by the chord.  A deflected flap shortens the x
-    /// range of a unit foil but not its contour; such a foil keeps its scale.
+    /// coefficients multiplied by the chord.  A deflected flap shortens the
+    /// chord of a unit foil but not its contour; such a foil keeps its scale.
     fn to_unit_chord(&self) -> Option<Foil> {
         let (x0, x1) = self.x_range();
         let ile = self.le_index();
         let half_contour = 0.5 * (1..self.n()).map(|i| (self.x[i] - self.x[i - 1]).hypot(self.y[i] - self.y[i - 1])).sum::<f64>();
-        let scaled = x1 - x0 > 1.03 || half_contour < 0.97;
+        let other_unit = x1 - x0 > 1.03 || half_contour < 0.97;
+        let c = self.chord_length();
+        // 0.3%: rounding of the end points, and flap angles too small to see
+        let scaled = other_unit || ((c - 1.0).abs() > 0.003 && !self.is_flapped());
         let moved = x0.abs() > 0.01 || self.y[ile].abs() > 0.01;
         if !scaled && !moved {
             return None;
         }
-        let chord = if scaled { x1 - x0 } else { 1.0 };
+        let chord = if !scaled {
+            1.0
+        } else if self.is_flapped() {
+            x1 - x0
+        } else {
+            c
+        };
         let (xl, yl) = (x0, self.y[ile]);
         let mut f = self.clone();
         f.x.iter_mut().for_each(|x| *x = (*x - xl) / chord);
         f.y.iter_mut().for_each(|y| *y = (*y - yl) / chord);
         Some(f)
+    }
+
+    /// Distance from the middle of the trailing edge to the point farthest
+    /// from it.
+    fn chord_length(&self) -> f64 {
+        let n = self.n();
+        let (xt, yt) = (0.5 * (self.x[0] + self.x[n - 1]), 0.5 * (self.y[0] + self.y[n - 1]));
+        self.x.iter().zip(&self.y).map(|(x, y)| (x - xt).hypot(y - yt)).fold(0.0, f64::max)
+    }
+
+    /// Whether the mean line has a kink of more than about 5 degrees behind
+    /// the nose, as at the hinge of a deflected flap.
+    fn is_flapped(&self) -> bool {
+        const M: usize = 50;
+        let _q = crate::quiet_scope();
+        let spline = SurfaceSpline::new(self);
+        let (x0, x1) = self.x_range();
+        let c: Vec<f64> = (0..=M)
+            .map(|i| {
+                let (u, l) = spline.surface_y(i as f64 / M as f64);
+                0.5 * (u + l) / (x1 - x0)
+            })
+            .collect();
+        let angle = |i: usize, j: usize| ((c[j] - c[i]) * M as f64 / (j - i) as f64).atan();
+        // slopes over 4% of chord on both sides of a 4% gap
+        (M / 8..M - 4).any(|i| (angle(i + 1, i + 3) - angle(i - 3, i - 1)).abs() > 0.09)
     }
 
     pub fn load(path: &std::path::Path) -> Result<Foil, FoilError> {
@@ -372,16 +465,27 @@ impl Foil {
         let gap = ((self.x[0] - self.x[n - 1]).powi(2) + (self.y[0] - self.y[n - 1]).powi(2)).sqrt();
         let ch = if g.chord > 0.0 { g.chord } else { 1.0 };
         let xle = seval(g.sle, &x, &xp, &s, n);
+        let (mut thickness, mut x_thickness) = (g.thick / ch, (g.xthick - xle) / ch);
+        let (mut camber, mut x_camber) = (g.cambr / ch, (g.xcambr - xle) / ch);
+        // XFoil's opposite-point search can leave the contour (steep blunt
+        // trailing edges, large flaps); the surfaces at equal x tell
+        let (xs, cl, tl) = self.normalized().camber_thickness(120);
+        let peak = |v: &[f64]| (0..v.len()).fold(0, |k, i| if v[i].abs() > v[k].abs() { i } else { k });
+        let (it, ic) = (peak(&tl), peak(&cl));
+        let off = |a: f64, b: f64| (a - b).abs() > 0.1 * b.abs() + 0.005;
+        if off(thickness, tl[it]) || off(camber, cl[ic]) {
+            (thickness, x_thickness, camber, x_camber) = (tl[it], xs[it], cl[ic], xs[ic]);
+        }
         FoilProps {
             points: n,
             chord: g.chord,
-            thickness: g.thick / ch,
-            x_thickness: (g.xthick - xle) / ch,
-            camber: g.cambr / ch,
-            x_camber: (g.xcambr - xle) / ch,
+            thickness,
+            x_thickness,
+            camber,
+            x_camber,
             le_radius: g.radle / ch,
             te_gap: gap / ch,
-            te_angle: g.angte,
+            te_angle: g.angte.to_degrees(),
             area: g.area / (ch * ch),
         }
     }
@@ -472,6 +576,14 @@ impl Foil {
     /// Linear blend between two foils (`t` = 0 gives `a`, 1 gives `b`),
     /// done on camber and thickness so the result stays well formed.
     pub fn interpolate(a: &Foil, b: &Foil, t: f64, name: &str) -> Result<Foil, FoilError> {
+        if !(0.0..=1.0).contains(&t) {
+            return Err(FoilError::Geometry(format!("the blend fraction must be between 0 and 1, not {t}")));
+        }
+        if t == 0.0 || t == 1.0 {
+            let mut f = if t == 0.0 { a } else { b }.normalized();
+            f.name = name.to_string();
+            return Ok(f);
+        }
         let m = 100;
         let (xs, ca, ta) = a.normalized().camber_thickness(m);
         let (_, cb, tb) = b.normalized().camber_thickness(m);
@@ -491,6 +603,7 @@ impl Foil {
         }
         let mut f = Foil::new(name, x, y)?;
         f.note = format!("{:.0}% {} / {:.0}% {}", (1.0 - t) * 100.0, a.name, t * 100.0, b.name);
+        crate::gen::check_contour(&f, "blend")?;
         Ok(f)
     }
 
@@ -514,14 +627,19 @@ impl Foil {
         f.recipe = None;
         f.x = xf.xb[1..=nb].to_vec();
         f.y = xf.yb[1..=nb].to_vec();
-        f.note = note;
         f.validate()?;
+        // a contour that already crossed is not this operation's doing
+        if crate::gen::check_contour(foil, "").is_ok() {
+            crate::gen::check_contour(&f, &note)?;
+        }
+        f.note = note;
         Ok(f)
     }
 
     /// Deflect a trailing-edge flap: hinge at `x_hinge` (x/c) and relative
     /// height `y_rel` (0 = lower surface, 1 = upper), `deg` positive down.
     pub fn with_flap(&self, x_hinge: f64, y_rel: f64, deg: f64) -> Result<Foil, FoilError> {
+        finite(&[x_hinge, y_rel, deg])?;
         if deg == 0.0 {
             return Ok(self.clone());
         }
@@ -534,10 +652,18 @@ impl Foil {
     }
     /// Set the trailing-edge gap (fraction of chord), blended over `blend` (x/c).
     pub fn with_te_gap(&self, gap: f64, blend: f64) -> Result<Foil, FoilError> {
+        finite(&[gap, blend])?;
+        if !(0.0..=0.5).contains(&gap) || !(0.0..=1.0).contains(&blend) {
+            return Err(FoilError::Geometry("the trailing-edge gap must be between 0 and 0.5 of the chord, its blending distance between 0 and 1".into()));
+        }
         self.gdes(|xf, _| crate::gdes::te_gap(xf, gap, blend), format!("TE gap {gap}"))
     }
     /// Scale the leading-edge radius by `factor`, blended to `blend` (x/c).
     pub fn with_le_radius(&self, factor: f64, blend: f64) -> Result<Foil, FoilError> {
+        finite(&[factor, blend])?;
+        if factor <= 0.0 || blend <= 0.0 {
+            return Err(FoilError::Geometry("the leading-edge radius factor and its blending distance must be positive".into()));
+        }
         self.gdes(|xf, _| crate::gdes::le_radius(xf, factor, blend), format!("LE radius x{factor}"))
     }
     /// Scale thickness and camber.
@@ -547,6 +673,10 @@ impl Foil {
     /// plate, say) one side can run past the other and the result is
     /// wrecked; that is reported as an error instead of returned.
     pub fn scaled_tc(&self, tfac: f64, cfac: f64) -> Result<Foil, FoilError> {
+        finite(&[tfac, cfac])?;
+        if tfac <= 0.0 {
+            return Err(FoilError::Geometry("the thickness must be positive".into()));
+        }
         let f = self.gdes(|xf, st| crate::gdes::scale_thickness_camber(xf, st, tfac, cfac), format!("thickness x{tfac}, camber x{cfac}"))?;
         let (before, after) = (self.props(), f.props());
         let close = |got: f64, want: f64| (got - want).abs() <= 0.1 * want.abs() + 2e-3;
@@ -572,7 +702,28 @@ impl Foil {
     }
     /// Move the points of max thickness / max camber to new chord positions.
     pub fn with_high_points(&self, x_thick: f64, x_camber: f64) -> Result<Foil, FoilError> {
-        self.gdes(|xf, st| crate::gdes::move_high_points(xf, st, x_thick, x_camber), format!("max t at {x_thick}, max c at {x_camber}"))
+        finite(&[x_thick, x_camber])?;
+        if !(0.0..1.0).contains(&x_thick) || !(0.0..1.0).contains(&x_camber) {
+            return Err(FoilError::Geometry("the positions of maximum thickness and camber must be between 0 and 1".into()));
+        }
+        let f = self.gdes(|xf, st| crate::gdes::move_high_points(xf, st, x_thick, x_camber), format!("max t at {x_thick}, max c at {x_camber}"))?;
+        // XFoil stretches the lines; far moves lose height or miss the target
+        let (before, after) = (self.props(), f.props());
+        let height = |got: f64, want: f64| (got - want).abs() <= 0.1 * want.abs() + 1e-3;
+        // the top of a camber line is flat, so its position is less certain
+        let place = |got: f64, want: f64| want == 0.0 || (got - want).abs() <= 0.08;
+        let cambered = before.camber.abs() > 2e-3;
+        if !height(after.thickness, before.thickness) || !place(after.x_thickness, x_thick) || (cambered && (!height(after.camber, before.camber) || !place(after.x_camber, x_camber))) {
+            return Err(FoilError::Geometry(format!(
+                "XFoil's method cannot move the high points of '{}' that far (it gave t/c {:.2}% at {:.3}, camber {:.2}% at {:.3})",
+                self.name,
+                after.thickness * 100.0,
+                after.x_thickness,
+                after.camber * 100.0,
+                after.x_camber
+            )));
+        }
+        Ok(f)
     }
     /// Rotate so that the chord line is horizontal.
     pub fn derotated(&self) -> Result<Foil, FoilError> {

@@ -231,7 +231,8 @@ pub struct SolverOpts {
     /// march in the given order instead of outwards from zero lift
     #[arg(long)]
     pub no_from_zero: bool,
-    /// single-threaded sweep (bit-identical to XFoil's own sequence)
+    /// single-threaded sweep (still marches out from zero and retries failed
+    /// points; for XFoil's own sequence use `foiley xfoil` with FOILEY_JOBS=1)
     #[arg(long)]
     pub sequential: bool,
 }
@@ -576,7 +577,7 @@ pub enum GenFamily {
 
 #[derive(Args, Clone)]
 pub struct PlaneSrc {
-    /// plane: xflr5/flow5 .xml file, or a .foiley project
+    /// plane: xflr5/flow5 .xml file, .foiley project, or .xfl / .fl5 / .avl file
     pub plane: PathBuf,
     /// plane name inside a project (default: first plane)
     #[arg(long)]
@@ -598,8 +599,12 @@ pub enum PlaneCmd {
     Export {
         #[command(flatten)]
         src: PlaneSrc,
+        /// AVL geometry; the foils go beside it as .dat files
         #[arg(long)]
         avl: Option<PathBuf>,
+        /// with --avl: replace foil .dat files that hold something else
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         mass: Option<PathBuf>,
         /// panel mesh as binary STL
@@ -718,10 +723,22 @@ pub enum PlaneCmd {
         /// number of Re values for automatic 2D polar meshes (0 = never compute missing polars)
         #[arg(long, default_value_t = 6)]
         auto_polars: usize,
+        /// use the 2D polars at this Mach number, where the foils have several
+        #[arg(long)]
+        family_mach: Option<f64>,
+        /// use the 2D polars at this Ncrit, where the foils have several
+        #[arg(long)]
+        family_ncrit: Option<f64>,
+        /// use the 2D polars at this bottom-surface Ncrit
+        #[arg(long)]
+        family_ncrit_bot: Option<f64>,
+        /// use the 2D polars with these trips "x/c top,x/c bottom"
+        #[arg(long)]
+        family_xtr: Option<String>,
         /// span distribution output (CSV, one block per point)
         #[arg(long)]
         strips: Option<PathBuf>,
-        /// save plane, foils, 2D and 3D polars into this project
+        /// add plane, foils, 2D and 3D polars to this project (created if missing)
         #[arg(long)]
         save: Option<PathBuf>,
         #[command(flatten)]

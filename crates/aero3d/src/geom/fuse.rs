@@ -84,8 +84,10 @@ impl Fuse {
     /// A fuselage from a triangulated surface (STL / STEP), in plane axes.
     pub fn from_triangles(name: &str, mut tris: Vec<[Vec3; 3]>, mass: f64) -> Fuse {
         crate::cad::orient(&mut tris);
-        let (lo, _) = crate::cad::bbox(&tris);
-        let pos = Vec3::new(lo.x, 0.0, 0.0);
+        let (lo, hi) = crate::cad::bbox(&tris);
+        // a body beside the centreline (a nacelle, a boom) has its own axis
+        let (y, width) = (0.5 * (lo.y + hi.y), hi.y - lo.y);
+        let pos = Vec3::new(lo.x, if y.abs() > 0.01 * width { y } else { 0.0 }, 0.0);
         let tris = tris.into_iter().map(|t| [t[0] - pos, t[1] - pos, t[2] - pos]).collect();
         Fuse { name: name.into(), position: pos, frames: vec![], exponent: 2.0, nx: 0, nh: 0, mass, nurbs: None, triangles: tris }
     }
@@ -163,10 +165,17 @@ impl Fuse {
         (0..=n)
             .map(|k| {
                 let x = x0 + (x1 - x0) * k as f64 / n as f64;
-                let (w, h, z) = cache.section_at(x.clamp(x0 + inset, x1 - inset)).unwrap_or((0.0, 0.0, self.position.z));
-                (Vec3::new(x, self.position.y, z), (w * h).sqrt())
+                match cache.section_at(x.clamp(x0 + inset, x1 - inset)) {
+                    Some(s) => (Vec3::new(x, s.y, s.z), (s.half_width * s.half_height).sqrt()),
+                    None => (Vec3::new(x, self.position.y, self.position.z), 0.0),
+                }
             })
             .collect()
+    }
+
+    /// Lowest point of the surface, plane axes.
+    pub fn lowest_z(&self) -> f64 {
+        self.world_triangles(40, 12).iter().flatten().fold(f64::INFINITY, |z, p| z.min(p.z))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -255,6 +264,17 @@ impl Fuse {
         Some(st.iter().map(|fr| (0..=nh).map(|k| self.point(fr, std::f64::consts::PI * k as f64 / nh as f64, left)).collect()).collect())
     }
 
+    /// Centroid of the skin, where the fuselage's own mass acts.
+    pub fn skin_centroid(&self) -> Vec3 {
+        let (mut sum, mut total) = (Vec3::ZERO, 0.0);
+        for t in self.world_triangles(30, 12) {
+            let a = 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).norm();
+            sum += (t[0] + t[1] + t[2]) * (a / 3.0);
+            total += a;
+        }
+        if total > 0.0 { sum / total } else { self.position }
+    }
+
     /// The whole surface as triangles in plane axes.
     pub fn world_triangles(&self, nx: usize, nh: usize) -> Vec<[Vec3; 3]> {
         if !self.triangles.is_empty() {
@@ -293,8 +313,7 @@ impl Fuse {
             FuseSectionCache::Elliptic {
                 x0: xs[0],
                 x1: *xs.last().unwrap(),
-                pos_x: self.position.x,
-                pos_z: self.position.z,
+                pos: self.position,
                 w: CubicSpline::new(&xs, &ws),
                 h: CubicSpline::new(&xs, &hs),
                 z: CubicSpline::new(&xs, &zs),
@@ -304,8 +323,8 @@ impl Fuse {
         }
     }
 
-    /// Half width, half height and centre z at plane x (None outside the fuse).
-    pub fn section_at(&self, x_plane: f64) -> Option<(f64, f64, f64)> {
+    /// Cross section at plane x (None outside the fuse).
+    pub fn section_at(&self, x_plane: f64) -> Option<FuseSection> {
         self.section_cache().section_at(x_plane)
     }
 
@@ -324,6 +343,16 @@ impl Fuse {
     }
 }
 
+/// Extent of a body's cross section, plane axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FuseSection {
+    pub half_width: f64,
+    pub half_height: f64,
+    /// centre
+    pub y: f64,
+    pub z: f64,
+}
+
 /// Precomputed fuselage section interpolator for fast repeated `section_at` queries.
 #[allow(clippy::large_enum_variant)]
 pub enum FuseSectionCache {
@@ -331,8 +360,7 @@ pub enum FuseSectionCache {
     Elliptic {
         x0: f64,
         x1: f64,
-        pos_x: f64,
-        pos_z: f64,
+        pos: Vec3,
         w: CubicSpline,
         h: CubicSpline,
         z: CubicSpline,
@@ -341,37 +369,33 @@ pub enum FuseSectionCache {
 }
 
 impl FuseSectionCache {
-    pub fn section_at(&self, x_plane: f64) -> Option<(f64, f64, f64)> {
+    pub fn section_at(&self, x_plane: f64) -> Option<FuseSection> {
         match self {
             FuseSectionCache::Empty => None,
-            FuseSectionCache::Elliptic { x0, x1, pos_x, pos_z, w, h, z } => {
-                let x = x_plane - *pos_x;
+            FuseSectionCache::Elliptic { x0, x1, pos, w, h, z } => {
+                let x = x_plane - pos.x;
                 if x < *x0 || x > *x1 {
                     return None;
                 }
-                Some((w.eval(x), h.eval(x), z.eval(x) + *pos_z))
+                Some(FuseSection { half_width: w.eval(x), half_height: h.eval(x), y: pos.y, z: z.eval(x) + pos.z })
             }
             FuseSectionCache::Tris(tris) => {
-                let mut ymax: f64 = 0.0;
-                let (mut zmin, mut zmax) = (f64::MAX, f64::MIN);
-                let mut hit = false;
+                let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
                 for t in tris {
                     for k in 0..3 {
                         let (a, b) = (t[k], t[(k + 1) % 3]);
                         if (a.x - x_plane) * (b.x - x_plane) <= 0.0 && (a.x - b.x).abs() > 1e-15 {
                             let s = (x_plane - a.x) / (b.x - a.x);
                             let p = a.lerp(b, s);
-                            ymax = ymax.max(p.y.abs());
-                            zmin = zmin.min(p.z);
-                            zmax = zmax.max(p.z);
-                            hit = true;
+                            lo = (lo.0.min(p.y), lo.1.min(p.z));
+                            hi = (hi.0.max(p.y), hi.1.max(p.z));
                         }
                     }
                 }
-                if !hit {
+                if lo.0 > hi.0 {
                     return None;
                 }
-                Some((ymax, 0.5 * (zmax - zmin), 0.5 * (zmax + zmin)))
+                Some(FuseSection { half_width: 0.5 * (hi.0 - lo.0), half_height: 0.5 * (hi.1 - lo.1), y: 0.5 * (hi.0 + lo.0), z: 0.5 * (hi.1 + lo.1) })
             }
         }
     }

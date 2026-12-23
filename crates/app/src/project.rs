@@ -12,6 +12,10 @@ use std::path::Path;
 /// older builds refuse them instead of dropping those settings; 2 files
 /// load unchanged.
 pub const FORMAT_VERSION: u32 = 3;
+/// Newest format this version reads.  4 is format 3 with one-sided wings on
+/// the left or turned about z: older versions would silently build them
+/// elsewhere, so only projects with such wings are written as 4.
+const MAX_FORMAT: u32 = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
@@ -48,9 +52,17 @@ impl Project {
 
     pub fn load(path: &Path) -> Result<Project, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        // a list would be read as the project's fields in order
+        let start = std::io::BufRead::fill_buf(&mut reader).map_err(|e| format!("{}: {e}", path.display()))?;
+        if start.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|&b| b == b'[') {
+            return Err(format!("{}: not a Foiley project (a list, not an object)", path.display()));
+        }
         let mut p: Project = serde_json::from_reader(reader).map_err(|e| format!("{}: not a Foiley project ({e})", path.display()))?;
-        if p.format > FORMAT_VERSION {
+        if p.format == 0 && p.name.is_empty() && p.foils.is_empty() && p.foil_polars.is_empty() && p.planes.is_empty() && p.plane_polars.is_empty() {
+            return Err(format!("{}: not a Foiley project (none of a project's keys are in it)", path.display()));
+        }
+        if p.format > MAX_FORMAT {
             return Err(format!("{} was written by a newer Foiley (format {})", path.display(), p.format));
         }
         if p.format < 2 {
@@ -97,7 +109,7 @@ impl Project {
     }
 
     /// Save atomically (write to an exclusively created sibling temp file,
-    /// then rename).  Always writes the current format.
+    /// then rename), in the lowest format that holds everything.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if is_device_path(path) {
             return Err(format!("{}: cannot save a project to a device", path.display()));
@@ -115,7 +127,7 @@ impl Project {
             plane_polars: &'a [PlanePolar],
         }
         let wire = ProjectWire {
-            format: FORMAT_VERSION,
+            format: if self.planes.iter().flat_map(|p| &p.wings).any(|w| w.left_half || w.rz != 0.0) { MAX_FORMAT } else { FORMAT_VERSION },
             name: &self.name,
             foils: &self.foils,
             foil_polars: &self.foil_polars,
@@ -137,6 +149,63 @@ impl Project {
     /// Unique plane name derived from `base`.
     pub fn unique_plane_name(&self, base: &str) -> String {
         unique_name(base, |n| self.planes.iter().any(|p| p.name == n))
+    }
+
+    /// Add a foil and return the name it is stored under: its own, or a new
+    /// one when the project has another shape of that name.  A foil that is
+    /// already there (same shape and hinge) is not added again.
+    pub fn place_foil(&mut self, f: &Foil) -> String {
+        let hash = f.geom_hash();
+        if let Some(g) = self.foils.iter().find(|g| is_name_or_copy(&g.name, &f.name) && g.hinge == f.hinge && g.geom_hash() == hash) {
+            return g.name.clone();
+        }
+        let mut f = f.clone();
+        f.name = self.unique_foil_name(&f.name);
+        self.foils.push(f.clone());
+        f.name
+    }
+
+    /// Add the result of one 3D run: `plane` and its foils from the project
+    /// `from`, their 2D polars, and `polar`.  What the project already has is
+    /// kept; a different plane or foil of the same name gets a new name.
+    /// Returns a line for each thing stored under a new name.
+    pub fn add_run(&mut self, from: &Project, plane: &Plane, mut polar: PlanePolar) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        for f in plane.foil_names().iter().filter_map(|n| from.foil(n)) {
+            let name = self.place_foil(f);
+            if name != f.name {
+                notes.push(format!("the project has another foil '{}'; this one is stored as '{name}'", f.name));
+            }
+            names.insert(f.name.clone(), name);
+        }
+        for p in from.foil_polars.iter().filter(|p| names.contains_key(&p.foil)) {
+            let mut p = p.clone();
+            p.foil = names[&p.foil].clone();
+            self.add_foil_polar(p);
+        }
+        let mut plane = plane.clone();
+        for foil in plane.wings.iter_mut().flat_map(|w| &mut w.sections).flat_map(|s| [&mut s.foil_left, &mut s.foil_right]) {
+            if let Some(name) = names.get(foil.as_str()) {
+                foil.clone_from(name);
+            }
+        }
+        let base = plane.name.clone();
+        let known = self.planes.iter().filter(|p| is_name_or_copy(&p.name, &base)).find(|p| {
+            plane.name.clone_from(&p.name);
+            **p == plane
+        });
+        if known.is_none() {
+            plane.name = self.unique_plane_name(&base);
+            if plane.name != base {
+                notes.push(format!("the project has another plane '{base}'; this one is stored as '{}'", plane.name));
+            }
+            self.planes.push(plane.clone());
+        }
+        polar.rename_plane(&plane.name);
+        polar.follow_foil_renames(&names);
+        self.add_plane_polar(polar);
+        notes
     }
 
     /// Load missing foils referenced by `plane` from `dirs` (`.dat` files) or generate NACA designations.
@@ -261,6 +330,9 @@ impl Project {
         pl.fuses.clear();
         pl.fuses.push(f);
         let mut msg = format!("fuselage '{name}': {n} triangles, length {len:.3} m");
+        if notes.iter().any(|n| n.contains("face skipped") || n.contains(" skipped: ")) {
+            msg = format!("WARNING: faces of this body are missing, so its area and volume are wrong. {msg}");
+        }
         if n > 6000 {
             msg.push_str(" (large: panel analyses will be slow; consider a coarser export)");
         }
@@ -294,12 +366,12 @@ impl Project {
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         match ext.as_str() {
             "xml" => {
-                let mut pl = foiley_aero3d::xml::read_plane(&text).map_err(|e| e.to_string())?;
+                let (mut pl, notes) = foiley_aero3d::xml::read_plane_notes(&text).map_err(|e| e.to_string())?;
                 let dir = path.parent().unwrap_or(Path::new("."));
                 let loaded = self.ensure_plane_foils(&pl, &[dir]);
                 let missing: Vec<String> = pl.foil_names().into_iter().filter(|n| self.foil(n).is_none()).collect();
                 if self.planes.iter().any(|p| p.name == pl.name) {
-                    pl.name = format!("{} (imported)", pl.name);
+                    pl.name = self.unique_plane_name(&format!("{} (imported)", pl.name));
                 }
                 let mut msg = format!("plane '{}' with {} wing(s)", pl.name, pl.wings.len());
                 if !loaded.is_empty() {
@@ -307,6 +379,9 @@ impl Project {
                 }
                 if !missing.is_empty() {
                     msg.push_str(&format!("; foils still missing: {} (load their .dat files)", missing.join(", ")));
+                }
+                for n in notes {
+                    msg.push_str(&format!("; {n}"));
                 }
                 self.planes.push(pl);
                 Ok(msg)
@@ -362,6 +437,11 @@ impl Project {
     }
 }
 
+/// Whether `name` is `base` or a copy named after it by `unique_name`.
+fn is_name_or_copy(name: &str, base: &str) -> bool {
+    name.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')).is_some_and(|n| n.parse::<usize>().is_ok()))
+}
+
 fn unique_name(base: &str, exists: impl Fn(&str) -> bool) -> String {
     if !exists(base) {
         return base.to_string();
@@ -389,7 +469,8 @@ pub fn atomic_write_with(path: &Path, write: impl FnOnce(&mut std::io::BufWriter
     let write_res = (|| -> Result<(), String> {
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
         write(&mut writer)?;
-        writer.flush().map_err(|e| format!("{}: {e}", tmp.display()))
+        // on the disk before the rename, or a power cut could leave an empty file
+        writer.flush().and_then(|()| writer.get_ref().sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);

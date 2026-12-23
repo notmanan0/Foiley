@@ -94,7 +94,7 @@ fn f010_avl_roundtrip_1e9() {
                 let d = (fa[k].le() - fb[k].le()).norm();
                 assert!(d < 1e-9, "{what}: LE {:?} vs {:?} ({d:e})", fa[k].le(), fb[k].le());
                 assert!((a.sections[k].chord - b.sections[k].chord).abs() < 1e-9, "{what}: chord");
-                let (ia, ib) = (a.sections[k].twist + a.ry, b.sections[k].twist + b.ry);
+                let (ia, ib) = (a.incidence(k, &fa[k]), b.incidence(k, &fb[k]));
                 assert!((ia - ib).abs() < 1e-9, "{what}: incidence {ia} vs {ib}");
                 assert_eq!(a.foil(k, left), b.foil(k, left), "{what}: foil");
             }
@@ -182,7 +182,8 @@ fn f010_control_signs_and_names() {
     mix.sort_by(|a, b| format!("{:?}", a.1).cmp(&format!("{:?}", b.1)));
     let main: Vec<_> = mix.iter().filter(|m| matches!(m.1, ControlTarget::Flap { wing: 0, .. })).map(|m| (m.1, m.2)).collect();
     assert_eq!(main, vec![(flap(0), -1.0), (flap(1), 0.5), (flap(2), 0.5), (flap(3), 1.0)]);
-    assert!(imp.report.approximated.is_empty(), "{}", imp.report.text());
+    // only the gains, which belong to the analysis definition
+    assert!(imp.report.approximated.iter().all(|e| e.item.starts_with("CONTROL") && e.item.contains("gain")), "{}", imp.report.text());
 
     // unequal left/right gains are not a mirror image: explicit halves, one control per flap
     let lopsided = vec![(flap(0), -2.0), (flap(3), 1.0)];

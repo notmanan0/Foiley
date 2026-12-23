@@ -42,6 +42,13 @@ pub struct CdClPolar {
 }
 
 impl CdClPolar {
+    /// The three points in order of lift, however the file lists them.
+    pub fn new(points: [(f64, f64); 3]) -> Self {
+        let mut p = points;
+        p.sort_by(|a, b| a.0.total_cmp(&b.0));
+        CdClPolar { cl: p.map(|q| q.0), cd: p.map(|q| q.1) }
+    }
+
     /// Section drag: a parabola through the three points with its minimum at
     /// the middle one; beyond either outer point its tangent plus AVL's stall
     /// rise of 0.05 per (0.2 in CL)^2.
@@ -117,7 +124,7 @@ pub struct AvlSection {
     pub sspace: Option<f64>,
     /// Airfoil camber source
     pub foil: SectionFoil,
-    /// Section lift-slope factor `CLaf` (default `1.0`; collocation at `0.25 + 0.5*CLaf` of the panel)
+    /// Section lift-slope factor `CLaf` between 0 and 2 (default `1.0`; collocation at `0.25 + 0.5*CLaf` of the panel)
     pub claf: f64,
     /// Optional section-level `CDCL` drag polar (overrides surface-level `CDCL`)
     pub cdcl: Option<CdClPolar>,
@@ -166,11 +173,12 @@ pub struct AvlSurface {
     pub component: usize,
     /// Optional `YDUPLICATE` mirror plane `y = y_dupl`
     pub y_duplicate: Option<f64>,
-    /// Ordered transforms (`SCALE`, `TRANSLATE`, `ANGLE`)
+    /// Transforms in the order they apply: `SCALE`, then `TRANSLATE`, then `ANGLE`
     pub transforms: Vec<SurfaceTransform>,
-    /// Suppress trailing wake legs and Trefftz-plane contribution (`NOWAKE`)
+    /// The surface sheds no wake: each strip's circulations add up to zero (`NOWAKE`)
     pub no_wake: bool,
-    /// Exclude freestream alpha/beta from this surface's BC (`NOALBE`)
+    /// The surface feels neither the freestream nor the rotation rates, only
+    /// the velocities induced on it (`NOALBE`)
     pub no_albe: bool,
     /// Exclude surface forces/moments from aircraft totals (`NOLOAD`)
     pub no_load: bool,
@@ -211,6 +219,9 @@ pub struct AvlBody {
     pub bfile: String,
     /// Resolved centerline stations `(x, radius)` sorted nose-to-tail
     pub profile: Vec<(f64, f64)>,
+    /// Height of the centreline at each station of `profile`; empty for a straight body
+    #[serde(default)]
+    pub camber: Vec<f64>,
 }
 
 /// Complete AVL 3.52 aircraft definition (`.avl` file).
@@ -233,6 +244,18 @@ pub struct AvlAircraft {
     /// Airfoil coordinate lookup table loaded alongside `.avl` (`path -> [(x, z)]`)
     #[serde(default)]
     pub foil_files: std::collections::BTreeMap<String, Vec<(f64, f64)>>,
+    /// Vortex core radius seen from other components, as fractions of the
+    /// strip's chord and width; the larger one applies (`CORE`)
+    #[serde(default = "default_core")]
+    pub core: [f64; 2],
+    /// Lines of the file that were not used, and values that were replaced
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// AVL's vortex cores: two strip widths.
+pub fn default_core() -> [f64; 2] {
+    [0.0, 2.0]
 }
 
 impl Default for AvlAircraft {
@@ -251,6 +274,8 @@ impl Default for AvlAircraft {
             surfaces: Vec::new(),
             bodies: Vec::new(),
             foil_files: std::collections::BTreeMap::new(),
+            core: default_core(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -278,6 +303,9 @@ pub struct MassModel {
     pub gravity: f64,
     pub density: f64,
     pub items: Vec<MassItem>,
+    /// Lines of the file that were not used
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl Default for MassModel {
@@ -289,6 +317,7 @@ impl Default for MassModel {
             gravity: 9.80665,
             density: 1.225,
             items: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -383,15 +412,24 @@ pub struct RunCase {
     pub qc2v: f64,
     pub rb2v: f64,
     pub mach: f64,
+    /// Airspeed in m/s; 0 when it was not given
     pub velocity: f64,
     pub density: f64,
     pub gravity: f64,
     pub mass: f64,
+    /// Centre of gravity in the length unit of the geometry
     pub cog: Vec3,
+    /// Metres per length unit of the geometry (`Lunit` of the `.mass` file)
+    #[serde(default = "one")]
+    pub lunit: f64,
     pub bank_deg: f64,
-    pub elevation_deg: f64,
+    /// Pitch of the body axes; `None` for level flight at the case's angle of attack
+    pub elevation_deg: Option<f64>,
     pub heading_deg: f64,
     pub cdp: f64,
+    /// Viscous additions to `[CL_a, CL_u, CM_a, CM_u]` in the flight dynamics
+    #[serde(default)]
+    pub visc: [f64; 4],
     /// Control deflections by name (degrees)
     pub controls: Vec<(String, f64)>,
     /// Design variable values by name
@@ -404,6 +442,10 @@ pub struct RunCase {
     pub trim_flight_state: bool,
 }
 
+fn one() -> f64 {
+    1.0
+}
+
 impl Default for RunCase {
     fn default() -> Self {
         Self {
@@ -414,15 +456,17 @@ impl Default for RunCase {
             qc2v: 0.0,
             rb2v: 0.0,
             mach: 0.0,
-            velocity: 10.0,
+            velocity: 0.0,
             density: 1.225,
             gravity: 9.80665,
             mass: 1.0,
             cog: Vec3::ZERO,
+            lunit: 1.0,
             bank_deg: 0.0,
-            elevation_deg: 0.0,
+            elevation_deg: None,
             heading_deg: 0.0,
             cdp: 0.0,
+            visc: [0.0; 4],
             controls: Vec::new(),
             designs: Vec::new(),
             constraints: Vec::new(),

@@ -341,23 +341,36 @@ pub fn orient(tris: &mut [Tri]) {
 
 /// Read an STL file (binary or ASCII).
 pub fn read_stl(bytes: &[u8]) -> Result<Vec<Tri>, String> {
-    let is_ascii = bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"solid") && {
-        // binary files may also start with "solid": check the size rule
-        let n = if bytes.len() >= 84 { u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize } else { usize::MAX };
-        bytes.len() != 84 + 50 * n
+    let start = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    let is_ascii = start.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"solid")) && {
+        // Binary files may also start with "solid" and have bytes after the
+        // last triangle.  In a text file the four bytes of the count are
+        // letters, which stand for more triangles than any file has.
+        let n = bytes.get(80..84).map_or(usize::MAX, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        bytes.len() < 84usize.saturating_add(n.saturating_mul(50))
     };
     let tris = if is_ascii {
         let text = String::from_utf8_lossy(bytes);
         let mut v: Vec<Vec3> = Vec::new();
-        for line in text.lines() {
-            let l = line.trim_start();
-            if let Some(r) = l.strip_prefix("vertex") {
-                let p: Vec<f64> = r.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        // "solid" lines without their "endsolid"
+        let mut open = 0i64;
+        for line in text.split(['\r', '\n']) {
+            let l = line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            let word = l.split_whitespace().next().unwrap_or("");
+            if word.eq_ignore_ascii_case("solid") {
+                open += 1;
+            } else if word.eq_ignore_ascii_case("endsolid") {
+                open -= 1;
+            } else if word.eq_ignore_ascii_case("vertex") {
+                let p: Vec<f64> = l[word.len()..].split_whitespace().filter_map(|t| t.parse().ok()).collect();
                 if p.len() != 3 {
                     return Err(format!("bad vertex line: {line}"));
                 }
                 v.push(Vec3::new(p[0], p[1], p[2]));
             }
+        }
+        if open > 0 {
+            return Err("the STL file is cut off (its end, \"endsolid\", is missing)".into());
         }
         if !v.len().is_multiple_of(3) {
             return Err("vertex count is not a multiple of 3".into());
@@ -487,5 +500,17 @@ mod tests {
         let ascii = "solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid\n";
         assert_eq!(read_stl(ascii.as_bytes()).unwrap().len(), 1);
         assert!(read_stl(b"garbage").is_err());
+        // as other programs write it
+        for text in [ascii.to_uppercase(), format!("\n  {ascii}"), format!("\u{feff}{ascii}"), ascii.replace('\n', "\r"), ascii.replace('\n', "\r\n")] {
+            assert_eq!(read_stl(text.as_bytes()).unwrap().len(), 1, "{text:?}");
+        }
+        // a binary file that starts like a text file, with bytes after its end
+        let mut odd = write_stl(&t, "tet");
+        odd[..5].copy_from_slice(b"solid");
+        odd.extend([0, 0]);
+        assert_eq!(read_stl(&odd).unwrap().len(), 4);
+        // cut off after a whole triangle
+        let cut = ascii.replace("endsolid\n", "");
+        assert!(read_stl(cut.as_bytes()).unwrap_err().contains("cut off"));
     }
 }

@@ -10,7 +10,7 @@ impl App {
     }
 
     pub(crate) fn track_job(&mut self, id: JobId, action: Pending) {
-        self.pending.push(PendingJob { id, generation: self.job_generation, action });
+        self.pending.push(PendingJob { id, generation: self.job_generation, action, foil_names: HashMap::new() });
     }
 
     pub(crate) fn current_job(&self, id: JobId) -> bool {
@@ -50,11 +50,24 @@ impl App {
             }
         }
         for i in done.into_iter().rev() {
-            let PendingJob { id, generation, action: what } = self.pending.remove(i);
+            let PendingJob { id, generation, action: mut what, foil_names } = self.pending.remove(i);
             let job = self.jobs.get(id);
             let st = job.as_ref().map_or(JobStatus::Cancelled, |job| job.status());
-            let out = job.as_ref().and_then(|job| job.take_output());
+            let mut out = job.as_ref().and_then(|job| job.take_output());
             if generation != self.job_generation { continue; }
+            if let Pending::AutoPolarsThen(chain) = &mut what {
+                // "Cancel all" may come after the last 2D polar
+                chain.2.cancelled = job.as_ref().is_none_or(|job| job.progress.is_cancelled());
+            }
+            // 2D polars follow a rename of their foil; the polars of a chained
+            // 3D run keep the names its plane was submitted with for now
+            if !matches!(what, Pending::AutoPolarsThen(_)) {
+                match &mut out {
+                    Some(JobOutput::FoilPolar { polar, .. }) => self.follow_foil_names(polar, &foil_names),
+                    Some(JobOutput::Batch(polars)) => polars.iter_mut().for_each(|polar| self.follow_foil_names(polar, &foil_names)),
+                    _ => {}
+                }
+            }
             if matches!(what, Pending::BaseMeshHash) {
                 // A finished hash is valid even if the job was cancelled at
                 // the end; a cancelled job without one is asked for again.
@@ -86,9 +99,43 @@ impl App {
         }
     }
 
+    /// Name the foil of a finished polar as it is called now.  An undone
+    /// rename leaves the foil under its submitted name.
+    pub(crate) fn follow_foil_names(&self, polar: &mut FoilPolar, names: &HashMap<String, String>) {
+        let (base, flap) = match foiley_app::auto::parse_deflected(&polar.foil) {
+            Some((base, deg)) => (base.to_owned(), Some(deg)),
+            None => (polar.foil.clone(), None),
+        };
+        if let Some(name) = names.get(&base).filter(|name| self.project.foil(name).is_some()) {
+            polar.foil = flap.map_or_else(|| name.clone(), |deg| foiley_app::auto::deflected_name(name, deg));
+        }
+    }
+
+    /// Whether a finished 2D polar still describes its foil in the project.
+    /// `start` has the foils as they were when a chained run began: a
+    /// deflected copy has no hash of its base to compare.
+    fn polar_is_current(&self, polar: &FoilPolar, start: Option<&(Arc<FoilDb>, String)>) -> bool {
+        let base = foiley_app::auto::parse_deflected(&polar.foil).map_or(polar.foil.as_str(), |(base, _)| base);
+        let Some(foil) = self.project.foil(base) else { return false };
+        match start {
+            Some((db, submitted)) => db.foil_hash(submitted).is_none_or(|h| h == foil.geom_hash()) && (base == polar.foil || db.shape(submitted).is_none_or(|s| s.hinge == foil.hinge)),
+            None => polar.foil_hash.is_none_or(|h| h == foil.geom_hash()),
+        }
+    }
+
+    fn report_dropped_polars(&mut self, foils: std::collections::BTreeSet<String>) {
+        if !foils.is_empty() {
+            let names = foils.into_iter().collect::<Vec<_>>().join(", ");
+            self.notify(format!("2D polars of {names} not stored: the foil was edited or deleted while they were computed"), true);
+        }
+    }
+
     pub(crate) fn apply_output(&mut self, generation: u64, title: &str, what: Pending, out: JobOutput) {
         if generation != self.job_generation { return; }
         match (what, out) {
+            (Pending::FoilPolar, JobOutput::FoilPolar { polar, .. }) if !self.polar_is_current(&polar, None) => {
+                self.report_dropped_polars([polar.foil].into());
+            }
             (Pending::FoilPolar, JobOutput::FoilPolar { polar, details }) => {
                 let msg = format!("{}: {} points{}", polar.name, polar.points.len(), if polar.failed.is_empty() { String::new() } else { format!(", {} not converged", polar.failed.len()) });
                 self.snapshot_foil_polars();
@@ -111,6 +158,12 @@ impl App {
                 None => self.notify(format!("{title}: did not converge - try a different alpha, Re, or Ncrit"), true),
             },
             (Pending::Batch, JobOutput::Batch(pols)) => {
+                let all = pols.len();
+                let (pols, dropped): (Vec<_>, Vec<_>) = pols.into_iter().partition(|p| self.polar_is_current(p, None));
+                self.report_dropped_polars(dropped.into_iter().map(|p| p.foil).collect());
+                if pols.is_empty() && all > 0 {
+                    return;
+                }
                 self.snapshot_foil_polars();
                 let n = pols.len();
                 for p in pols {
@@ -120,14 +173,39 @@ impl App {
                 self.notify(format!("{title}: {n} polars added"), false);
             }
             (Pending::AutoPolarsThen(b), JobOutput::Batch(pols)) => {
-                self.snapshot_foil_polars();
-                for p in pols {
-                    self.project.add_foil_polar(p);
+                let (plane, def, mut target) = *b;
+                // The 3D step uses the foils the run began with, whatever
+                // happened to the project's since.
+                let start = target.inputs.take().unwrap_or_else(|| self.foil_db());
+                let mut db = (*start).clone();
+                for p in &pols {
+                    db.add_polar(&foiley_app::auto::adopt(p.clone(), |base| start.foil_hash(base)));
                 }
-                let (plane, def, target) = *b;
-                let db = self.foil_db();
+                // names as they are now, for the project
+                let now: HashMap<String, String> = target.renamed.foils.iter().map(|(now, then)| (then.clone(), now.clone())).collect();
+                let (mut keep, mut dropped) = (vec![], std::collections::BTreeSet::new());
+                for mut p in pols {
+                    let submitted = foiley_app::auto::parse_deflected(&p.foil).map_or(p.foil.clone(), |(base, _)| base.to_owned());
+                    self.follow_foil_names(&mut p, &now);
+                    if self.polar_is_current(&p, Some(&(Arc::clone(&start), submitted.clone()))) {
+                        keep.push(p);
+                    } else {
+                        dropped.insert(submitted);
+                    }
+                }
+                if !keep.is_empty() {
+                    self.snapshot_foil_polars();
+                    for p in keep {
+                        self.project.add_foil_polar(p);
+                    }
+                }
+                self.report_dropped_polars(dropped);
                 let t = format!("{} - {}", target.plane, def.name);
-                self.submit(t, JobKind::PlanePolar { plane, db: (*db).clone(), def }, Pending::PlanePolar(target));
+                if target.cancelled {
+                    self.notify(format!("{t} cancelled"), false);
+                    return;
+                }
+                self.submit(t, JobKind::PlanePolar { plane, db, def }, Pending::PlanePolar(target));
             }
             (Pending::PlanePolar(target), JobOutput::PlanePolar(pol)) => {
                 let mut pol = *pol;

@@ -1,6 +1,40 @@
 //! 3D analysis module: polar definitions, runs, the analysis viewport and results.
 
 use super::*;
+use foiley_aero3d::foildb::{FamilyKey, FamilySelector, FoilDb};
+
+/// Shown beside the results of a 3D polar whose plane has changed.
+pub(crate) const EDITED_SINCE: &str = "The plane was edited since this polar ran: these are the results of the earlier geometry.";
+
+/// Which 2D polars the viscous step uses, where the plane's foils have
+/// polars at several Mach numbers, Ncrit values or trips.
+fn family_editor(ui: &mut egui::Ui, family: &mut FamilySelector, plane: &Plane, db: &FoilDb) {
+    let keys: Vec<FamilyKey> = plane.foil_names().iter().flat_map(|foil| db.families_of(foil)).map(|id| db.family(id).key).filter(|key| key.flap_deg == 0.0).collect();
+    type Row<'a> = (&'a str, &'a mut Option<f64>, fn(&FamilyKey) -> f64);
+    let rows: [Row; 5] = [
+        ("2D polars: Mach", &mut family.mach, |k| k.mach),
+        ("2D polars: Ncrit", &mut family.ncrit, |k| k.ncrit),
+        ("2D polars: Ncrit bottom", &mut family.ncrit_bot, FamilyKey::ncrit_bottom),
+        ("2D polars: trip top", &mut family.xtr_top, |k| k.xtr_top),
+        ("2D polars: trip bottom", &mut family.xtr_bot, |k| k.xtr_bot),
+    ];
+    for (label, choice, value) in rows {
+        let mut values: Vec<f64> = keys.iter().map(value).collect();
+        values.sort_by(f64::total_cmp);
+        values.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        if values.len() < 2 && choice.is_none() {
+            continue;
+        }
+        ui.label(label).on_hover_text("the foils of this plane have 2D polars at several values; the analysis needs one");
+        egui::ComboBox::from_id_salt(label).selected_text(choice.map_or_else(|| "choose".into(), |v| v.to_string())).show_ui(ui, |ui| {
+            ui.selectable_value(&mut *choice, None, "any (only one may exist)");
+            for v in values {
+                ui.selectable_value(&mut *choice, Some(v), v.to_string());
+            }
+        });
+        ui.end_row();
+    }
+}
 
 impl App {
     pub(crate) fn selected_plane_polar_index(&self) -> Option<usize> {
@@ -15,6 +49,7 @@ impl App {
         }
         self.sel_plane = self.sel_plane.min(self.project.planes.len() - 1);
         let plane = self.project.planes[self.sel_plane].clone();
+        self.refresh_outdated();
         let editor_max = ((ui.available_width() - 390.0) * 0.65).max(120.0);
         egui::SidePanel::left("an3d_left").resizable(true).default_width(340.0).max_width(editor_max).show_inside(ui, |ui| {
             egui::ScrollArea::both().auto_shrink([false, true]).show(ui, |ui| {
@@ -59,15 +94,18 @@ impl App {
                                 self.pui.def = d.clone();
                             }
                         }
+                        if self.pui.is_outdated(&p.plane, &p.name) {
+                            ui.label(RichText::new("old").small().color(Color32::from_rgb(230, 160, 60))).on_hover_text(EDITED_SINCE);
+                        }
                         ui.menu_button("...", |ui| {
                             if ui.button("Export CSV").clicked() {
-                                if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}_{}.csv", p.plane, p.name)).save_file()) {
+                                if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.csv", p.export_stem())).save_file()) {
                                     export = Some((path, p.to_csv()));
                                 }
                                 ui.close();
                             }
                             if ui.button("Export JSON (all results)").clicked() {
-                                if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}_{}.json", p.plane, p.name)).save_file()) {
+                                if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.json", p.export_stem())).save_file()) {
                                     export = Some((path, serde_json::to_string_pretty(p).unwrap_or_default()));
                                 }
                                 ui.close();
@@ -92,6 +130,7 @@ impl App {
     }
 
     pub(crate) fn polar_def_editor(&mut self, ui: &mut egui::Ui, plane: &Plane) {
+        let db = self.foil_db();
         let d = &mut self.pui.def;
         let mut k = PolarKind::ALL.iter().position(|x| *x == d.kind).unwrap_or(0);
         let kl: Vec<&str> = PolarKind::ALL.iter().map(|k| k.label()).collect();
@@ -211,6 +250,7 @@ impl App {
                 check(ui, "viscous drag from 2D polars", &mut d.viscous, "adds profile drag interpolated from the foils' polars at each strip's Re and CL");
                 if d.viscous {
                     int(ui, "auto polar mesh (Re count)", &mut self.pui.auto_polars, 0..=20, "missing 2D polars are computed automatically over the Re range of this analysis (0 = never)");
+                    family_editor(ui, &mut d.family, plane, &db);
                     check(ui, "interpolate by CL (xflr5)", &mut d.viscous_from_cl, "unchecked: interpolate by the section's effective angle of attack");
                     if d.kind != PolarKind::TrimmedGlide {
                         check(ui, "strict 2D polar envelope", &mut d.strict_envelope, "fail a point when any strip's Re or CL falls outside its 2D polars (instead of clamping with a warning)");
@@ -394,8 +434,9 @@ impl App {
         if def.viscous && auto_polars > 0 {
             // Always run auto-polar planning on a worker thread so the UI never
             // freezes during VLM2 meshing/LU factorization for T1..T9.
+            let target = PolarTarget::with_inputs(plane, db.clone());
             let job = JobKind::PrepareAutoPolars { plane: plane.clone(), foils: self.project.foils.clone(), db, def: def.clone(), count: auto_polars, defaults: foil_defaults.clone() };
-            self.submit(format!("2D polars for {}", plane.name), job, Pending::AutoPolarsThen(Box::new((plane.clone(), def, PolarTarget::new(plane)))));
+            self.submit(format!("2D polars for {}", plane.name), job, Pending::AutoPolarsThen(Box::new((plane.clone(), def, target))));
             return;
         }
         self.submit(title, JobKind::PlanePolar { plane: plane.clone(), db: (*db).clone(), def }, Pending::PlanePolar(PolarTarget::new(plane)));
@@ -500,6 +541,9 @@ impl App {
 
     pub(crate) fn results_3d(&mut self, ui: &mut egui::Ui, plane: &Plane) {
         let selected = self.selected_plane_polar_index();
+        if selected.map(|i| &self.project.plane_polars[i]).is_some_and(|p| self.pui.is_outdated(&p.plane, &p.name)) {
+            ui.label(RichText::new(EDITED_SINCE).color(Color32::from_rgb(230, 160, 60)));
+        }
         let sel = selected.map(|i| &self.project.plane_polars[i]);
         if self.pui.plots == DEFAULT_3D_PLOTS && sel.and_then(|p| p.def.as_ref()).is_some_and(|d| d.kind == PolarKind::TrimmedGlide) {
             self.pui.plots = TRIMMED_GLIDE_PLOTS;

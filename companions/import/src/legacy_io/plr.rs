@@ -90,15 +90,20 @@ pub(crate) fn plr_foil(r: &mut Rd) -> Res<RawFoil> {
     if fmt >= 1004 {
         r.skip_i32s(2, w)?;
     }
+    let mut le_angle = 0.0;
     if fmt >= 1005 {
-        r.i32(w)?;
-        r.skip_flts(3, w)?;
+        let le_flap = r.i32(w)? != 0;
+        let angle = r.flt(w)?;
+        r.skip_flts(2, w)?; // its hinge
+        if le_flap {
+            le_angle = angle;
+        }
     }
     let te_flap = r.i32(w)? != 0;
     let te_angle = r.flt(w)?;
     let xh = r.flt(w)?;
     let yh = r.flt(w)?;
-    r.skip_flts(3, w)?;
+    r.skip_flts(3, w)?; // formerly transition parameters
     let n = r.count("plr foil point count", 2 * r.flt_size())?;
     let (mut x, mut y) = (Vec::with_capacity(n), Vec::with_capacity(n));
     for _ in 0..n {
@@ -111,7 +116,7 @@ pub(crate) fn plr_foil(r: &mut Rd) -> Res<RawFoil> {
     }
     // format 1007 (flow5) stores the hinge as fractions, older ones in %
     let k = if fmt >= 1007 { 1.0 } else { 0.01 };
-    Ok(RawFoil { name, desc, te_flap, te_angle, hinge: (xh * k, yh * k), x, y })
+    Ok(RawFoil { name, desc, le_angle, te_flap, te_angle, hinge: (xh * k, yh * k), x, y })
 }
 
 /// `xfl::serializePolar` (xflr5) / `serial::serializePolarv6` (flow5).

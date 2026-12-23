@@ -18,7 +18,7 @@ pub struct AvlDerivatives {
     pub cl_a: f64,
     pub cma: f64,
     pub cna: f64,
-    /// `dCD/dalpha` (Trefftz-plane induced plus profile drag)
+    /// `dCD/dalpha` (near-field induced plus profile drag)
     #[serde(default)]
     pub cda: f64,
     pub clb_l: f64, // CLb
@@ -120,7 +120,9 @@ pub fn solve_run_case(sys: &AvlSystem, case: &RunCase) -> Result<(AvlState, AvlS
     if case.trim_flight_state && case.mass > 0.0 && case.velocity > 0.0 {
         let bank = case.bank_deg * PI / 180.0;
         let q = 0.5 * case.density * case.velocity * case.velocity;
-        let cl_req = case.mass * case.gravity / (q * lat.sref * bank.cos().max(0.1));
+        // the geometry is in units of `lunit` metres
+        let l = case.lunit;
+        let cl_req = case.mass * case.gravity / (q * lat.sref * l * l * bank.cos().max(0.1));
         if !active_cons.iter().any(|c| matches!(c, TrimConstraint::Cl(_))) {
             active_vars.push(TrimVar::Alpha);
             active_cons.push(TrimConstraint::Cl(cl_req));
@@ -130,8 +132,8 @@ pub fn solve_run_case(sys: &AvlSystem, case: &RunCase) -> Result<(AvlState, AvlS
             let omega_turn = case.gravity * bank.tan() / case.velocity;
             let q_turn = omega_turn * bank.sin();
             let r_turn = omega_turn * bank.cos();
-            st.qc2v = q_turn * lat.cref / (2.0 * case.velocity);
-            st.rb2v = r_turn * lat.bref / (2.0 * case.velocity);
+            st.qc2v = q_turn * lat.cref * l / (2.0 * case.velocity);
+            st.rb2v = r_turn * lat.bref * l / (2.0 * case.velocity);
         }
     }
 
@@ -271,13 +273,17 @@ pub fn compute_derivatives(sys: &AvlSystem, st: &AvlState) -> AvlDerivatives {
     let (b0, ba_p, ba_m, bb_p, bb_m) = (body_vec(&base), body_vec(&spa), body_vec(&sma), body_vec(&spb), body_vec(&smb));
     let (bp_p, bp_m, bq_p, bq_m, br_p, br_m) = (body_vec(&spp), body_vec(&smp), body_vec(&spq), body_vec(&smq), body_vec(&spr), body_vec(&smr));
     for row in 0..6 {
-        let da = (ba_p[row] - ba_m[row]) * inv;
+        // the state's rates are about stability axes, which turn with alpha:
+        // p = p_body cos a + r_body sin a, r = r_body cos a - p_body sin a
+        let dp = (bp_p[row] - bp_m[row]) * inv_r;
+        let dr = (br_p[row] - br_m[row]) * inv_r;
+        let da = (ba_p[row] - ba_m[row]) * inv + st.rb2v * dp - st.pb2v * dr;
         d.body_derivs[row][0] = 2.0 * ca * b0[row] - sa * da;
         d.body_derivs[row][1] = (bb_p[row] - bb_m[row]) * inv;
         d.body_derivs[row][2] = 2.0 * sa * b0[row] + ca * da;
-        d.body_derivs[row][3] = (bp_p[row] - bp_m[row]) * inv_r;
+        d.body_derivs[row][3] = ca * dp - sa * dr;
         d.body_derivs[row][4] = (bq_p[row] - bq_m[row]) * inv_r;
-        d.body_derivs[row][5] = (br_p[row] - br_m[row]) * inv_r;
+        d.body_derivs[row][5] = sa * dp + ca * dr;
     }
 
     let make_ctrl = |name: &str, sp: &AvlSolution, sm: &AvlSolution| ControlDeriv {

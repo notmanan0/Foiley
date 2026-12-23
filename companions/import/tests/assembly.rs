@@ -97,6 +97,17 @@ fn mapped_items_move_scale_and_mirror() {
     );
 }
 
+/// Tolerances follow the size of the whole assembly, but a rod 1/300 of it
+/// long is still round.
+#[test]
+fn small_parts_of_a_wide_assembly_keep_their_shape() {
+    let far = text("assembly.stp").replace("(3.,0.,0.)", "(90.,0.,0.)");
+    let r = import_step(&far, &StepOptions::default(), &Progress::none()).unwrap();
+    let rods: Vec<f64> = bodies(&r).into_iter().map(|b| b.1).filter(|v| *v < 0.5 * BOX).collect();
+    assert_eq!(rods.len(), 2);
+    assert!(rods.iter().all(|v| (v / ROD - 1.0).abs() < 0.06), "{rods:?} vs {ROD}");
+}
+
 /// Replace the one entity line that contains `key`.
 fn edit(text: &str, key: &str, f: impl Fn(&str) -> String) -> String {
     let hits: Vec<&str> = text.lines().filter(|l| l.contains(key)).collect();

@@ -8,7 +8,10 @@ optimiser and the inverse methods. Regenerating would otherwise undo the
 change.
 
 Every generator rejects parameters whose contour would cross itself,
-enclose no area, or reach coordinates beyond 1e6. Each family also checks
+enclose no area, or reach coordinates beyond 1e6. The codes XFoil accepts
+are the exception: they always give XFoil's result, so `0000` is a plate
+without thickness, which the lattice methods can use but the 2D solver
+cannot. Each family also checks
 its own conditions, described in its section below.
 
 | Family | Studio | Command line | Library |

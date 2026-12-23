@@ -5,7 +5,10 @@ use std::f64::consts::PI;
 pub(super) const FOUR_PI: f64 = 4.0 * PI;
 
 /// Velocity induced at `p` by a straight vortex segment a->b of unit
-/// circulation (Biot-Savart), with a small viscous core `rc`.
+/// circulation (Biot-Savart), with a viscous core `rc`: at distance h from the
+/// line the velocity is scaled by h^2 / sqrt(h^4 + rc^4) (the core AVL uses),
+/// which fades out quickly away from the line (1.5% at two core radii,
+/// 0.03% at four, against 20% and 6% for h^2 / (h^2 + rc^2)).
 #[inline]
 pub fn segment(p: Vec3, a: Vec3, b: Vec3, rc: f64) -> Vec3 {
     let r0 = b - a;
@@ -21,7 +24,7 @@ pub fn segment(p: Vec3, a: Vec3, b: Vec3, rc: f64) -> Vec3 {
     }
     // distance from the line, for the core
     let h2 = c2 / l0.max(1e-30);
-    let damp = if rc > 0.0 { h2 / (h2 + rc * rc) } else { 1.0 };
+    let damp = if rc > 0.0 { h2 / h2.hypot(rc * rc) } else { 1.0 };
     let k = r0.dot(r1 / n1 - r2 / n2) / (FOUR_PI * c2) * damp;
     c * k
 }
@@ -35,7 +38,7 @@ pub fn semi_infinite(p: Vec3, a: Vec3, d: Vec3, rc: f64) -> Vec3 {
     if c2 < 1e-24 {
         return Vec3::ZERO;
     }
-    let damp = if rc > 0.0 { c2 / (c2 + rc * rc) } else { 1.0 };
+    let damp = if rc > 0.0 { c2 / c2.hypot(rc * rc) } else { 1.0 };
     let cosb = r.dot(d) / r.norm().max(1e-30);
     // V = G/(4 pi h) (1 + cos b) e,  e = d x r / |d x r|
     c * ((1.0 + cosb) / (FOUR_PI * c2) * damp)
@@ -94,6 +97,17 @@ pub fn leishman_horseshoe(p: Vec3, start: Vec3, end: Vec3, radius: f64) -> Vec3 
     pg_horseshoe(p, start, end, radius.max(0.0), 1.0, true)
 }
 
+/// Core radius of a vortex of a strip of transverse extent `span`, seen from
+/// another surface: a quarter of the strip's width.  Within a lattice the
+/// nearest leg is half a width from a control point, where this core changes
+/// the velocity by 3%; it bounds the velocity where a wake passes closer than
+/// that.  A wider core (AVL's is two widths) also weakens the downwash on a tail
+/// well clear of the wake: the static margin of the default plane was 60% too
+/// high on its default mesh.
+pub(crate) fn foreign_core(span: Vec3) -> f64 {
+    0.25 * span.y.hypot(span.z)
+}
+
 /// The vortex elements of a thin mesh.
 #[derive(Clone)]
 pub struct Lattice<'a> {
@@ -121,7 +135,7 @@ impl<'a> Lattice<'a> {
             }
         }
         let size = mesh.panels.iter().map(|p| p.size).fold(0.0, f64::max);
-        let m = mach.clamp(0.0, 0.85);
+        let m = mach.clamp(0.0, crate::MACH_LIMIT);
         let beta = if m >= 0.05 { (1.0 - m * m).sqrt() } else { 1.0 };
         Lattice { mesh, rings, next, rc: 1e-6 * size.max(1e-3), ground, beta }
     }
@@ -147,13 +161,12 @@ impl<'a> Lattice<'a> {
     #[inline]
     fn source_cross_core(&self, j: usize) -> f64 {
         let source = &self.mesh.panels[j];
-        let width = source.vb - source.va;
-        self.rc.max(2.0 * width.y.hypot(width.z))
+        self.rc.max(foreign_core(source.vb - source.va))
     }
 
     #[inline]
     pub(super) fn collocation_core(&self, j: usize, i: usize) -> f64 {
-        if self.mesh.panels[j].wing == self.mesh.panels[i].wing {
+        if self.mesh.component(self.mesh.panels[j].wing) == self.mesh.component(self.mesh.panels[i].wing) {
             self.rc
         } else {
             self.source_cross_core(j)

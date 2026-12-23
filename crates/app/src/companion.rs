@@ -27,6 +27,16 @@ fn import_exe() -> Result<PathBuf, String> {
     find("foiley-import").ok_or_else(|| "xflr5 / flow5 archives and STEP files need the foiley-import companion, which was not found next to foiley or on PATH".into())
 }
 
+/// A remark when the companion does not come from the same release as this
+/// program: what one writes the other may not understand in full.
+fn version_note(exe: &Path) -> Option<String> {
+    let out = Command::new(exe).arg("--version").stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let theirs = text.split_whitespace().last()?;
+    let ours = env!("CARGO_PKG_VERSION");
+    (theirs != ours).then(|| format!("{} is version {theirs}, but Foiley is version {ours}: use the files of one release together", exe.display()))
+}
+
 /// A unique temporary file name.
 fn temp_path(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,11 +54,21 @@ impl Drop for TempFile {
 }
 
 /// Run `foiley-import <input> --out <tmp> --wire <args>` (cancellable
-/// through `p`) and read the wire JSON it wrote.
-fn run_import<T: serde::de::DeserializeOwned>(input: &Path, args: &[String], p: &Progress) -> Result<T, String> {
+/// through `p`) and read the wire JSON it wrote.  Also returns a remark when
+/// the companion belongs to another release.
+fn run_import<T: serde::de::DeserializeOwned>(input: &Path, args: &[String], p: &Progress) -> Result<(T, Option<String>), String> {
     let exe = import_exe()?;
+    let note = version_note(&exe);
+    let r = run_import_exe(&exe, input, args, p);
+    match (r, note) {
+        (Err(e), Some(note)) if !p.is_cancelled() => Err(format!("{e} ({note})")),
+        (r, note) => r.map(|v| (v, note)),
+    }
+}
+
+fn run_import_exe<T: serde::de::DeserializeOwned>(exe: &Path, input: &Path, args: &[String], p: &Progress) -> Result<T, String> {
     let out = TempFile(temp_path("import.json"));
-    let mut child = Command::new(&exe)
+    let mut child = Command::new(exe)
         .arg(input)
         .arg("--out")
         .arg(&out.0)
@@ -89,7 +109,9 @@ fn run_import<T: serde::de::DeserializeOwned>(input: &Path, args: &[String], p: 
 
 /// Read an xflr5 `.xfl`, flow5 `.fl5` or `.plr` archive with `foiley-import`.
 pub fn import_legacy(path: &Path) -> Result<LegacyImport, String> {
-    run_import(path, &[], &Progress::none())
+    let (mut import, note): (LegacyImport, _) = run_import(path, &[], &Progress::none())?;
+    import.warnings.extend(note);
+    Ok(import)
 }
 
 /// A STEP body tessellated by `foiley-import` to about `target` triangles,
@@ -107,7 +129,8 @@ pub fn step_triangles(path: &Path, target: usize, unit: Option<f64>, p: &Progres
     if let Some(u) = unit {
         args.extend(["--units".into(), u.to_string()]);
     }
-    let w: StepWire = run_import(path, &args, p)?;
+    let (mut w, note): (StepWire, _) = run_import(path, &args, p)?;
+    w.notes.extend(note);
     Ok((w.triangles, w.notes))
 }
 

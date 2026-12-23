@@ -79,7 +79,7 @@ impl<'a> System<'a> {
             rows_checked: rep.residuals.rows.len(),
             unknowns: rep.n,
             refined: rep.refined.iter().any(|r| *r),
-            cd_near_minus_trefftz: (raw.pressure_force - raw.induced_force).dot(wd) / qs,
+            cd_near_minus_trefftz: (raw.near_force - raw.induced_force).dot(wd) / qs,
             cl_pressure_minus_wake: dp.dot(wn) / qs,
             wake: None,
         }
@@ -254,6 +254,10 @@ impl<'a> Ctx<'a> {
         let (wd, wn, ws) = (wind_dir(alpha, beta), wind_normal(alpha), wind_side(alpha, beta));
         let qs = q * self.s_ref;
         let mut warnings = Vec::new();
+        let mach = self.def.fluid.mach(v);
+        if mach > crate::MACH_LIMIT {
+            warnings.push(format!("Mach {mach:.2} is beyond the compressibility correction: computed at Mach {}", crate::MACH_LIMIT));
+        }
         let mut strips = Vec::with_capacity(mesh.strips.len());
         let mut f_visc = Vec3::ZERO;
         let mut m_visc = Vec3::ZERO;
@@ -440,7 +444,7 @@ pub fn mesh_options(def: &PlanePolarDef, extra_flaps: &HashMap<(usize, usize), f
 /// the Prandtl-Glauert factor sqrt(1 - M^2) in steps of 0.005, so nearby speeds
 /// share one factorisation.
 pub fn system_mach(def: &PlanePolarDef, v: f64) -> f64 {
-    let m = def.fluid.mach(v).clamp(0.0, 0.85);
+    let m = def.fluid.mach(v).clamp(0.0, crate::MACH_LIMIT);
     let beta = 1.0 - ((1.0 - (1.0 - m * m).sqrt()) / 0.005).round() * 0.005;
     (1.0 - beta * beta).sqrt()
 }

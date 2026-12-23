@@ -13,21 +13,20 @@ use std::f64::consts::PI;
 /// Pre-factored AVL aerodynamic influence system.
 ///
 /// One LU factorisation gives the unit solutions of the six flow and rate
-/// components, of every control and of every design variable, together with the
-/// velocities they induce at the bound midpoints, which the Kutta-Joukowski
-/// forces and moments need (AVL's `Cnp` and `Cnr`).
+/// components, alone and with every control or design variable set to one,
+/// together with the velocities they induce at the bound midpoints, which the
+/// Kutta-Joukowski forces and moments need (AVL's `Cnp` and `Cnr`).
+///
+/// The columns come in groups of six, `[u, v, w, p, q, r]` (about `ref_xyz`):
+/// the flow itself, then the change per unit of each control and of each
+/// design variable, which turn the panel normals in that flow.
 pub struct AvlSystem {
     pub lat: AvlLattice,
     /// Factored AIC matrix kept for discrete adjoints (`Lu::solve_transpose`) & custom RHS
     pub lu: Lu,
-    /// Unit vortex circulations for `[u, v, w, p, q, r]` (about `ref_xyz`)
-    pub unit_flow: [Vec<f64>; 6],
-    /// Unit vortex circulations per degree of each control variable
-    pub unit_ctrl: Vec<Vec<f64>>,
-    /// Unit vortex circulations per unit of each design variable
-    pub unit_design: Vec<Vec<f64>>,
-    /// Velocity at every bound midpoint per unit of `[u, v, w, p, q, r]`, then
-    /// of each control and design variable; slender bodies included
+    /// Vortex circulations of each column
+    pub unit: Vec<Vec<f64>>,
+    /// Velocity at every bound midpoint of each column; slender bodies included
     unit_velocity: Vec<Vec<Vec3>>,
 }
 
@@ -166,54 +165,64 @@ impl AvlSystem {
             if vj.component == lat.vortices[i].component { lat.rc_base } else { lat.rc_base.max(vj.core_cross) }
         };
 
+        // A surface without a wake cannot shed circulation: the last panel of
+        // each of its strips has "the strip's circulations add up to zero" in
+        // place of the condition at its control point
+        let mut closes: Vec<Option<std::ops::Range<usize>>> = vec![None; n];
+        for s in lat.strips.iter().filter(|s| s.no_wake && !s.vortices.is_empty()) {
+            closes[s.vortices.end - 1] = Some(s.vortices.clone());
+        }
+
         prog.stage(format!("AVL: building {n} x {n} influence matrix"));
         let mut a = DenseMatrix::zeros(n, n);
         a.fill_columns_par(|j, col| {
             for (i, c) in col.iter_mut().enumerate() {
                 let vi = &lat.vortices[i];
-                *c = lat.horseshoe_velocity(j, vi.ctrl, core(j, i)).dot(vi.normal);
+                *c = match &closes[i] {
+                    // divided by a length, like the influence of a vortex
+                    Some(strip) => if strip.contains(&j) { 1.0 / vi.dx.max(1e-12) } else { 0.0 },
+                    None => lat.horseshoe_velocity(j, vi.ctrl, core(j, i)).dot(vi.normal),
+                };
             }
         });
 
         prog.stage(format!("AVL: factorising {n} x {n} AIC"));
         let lu = Lu::factor_with(a, prog).map_err(|e| e.to_string())?;
 
-        // Build all 6 + nc + nd RHS columns simultaneously
-        let nrhs = 6 + nc + nd;
+        // Build all RHS columns simultaneously
+        let nrhs = 6 * (1 + nc + nd);
         let mut rhs = DenseMatrix::zeros(n, nrhs);
         let e = [Vec3::X, Vec3::Y, Vec3::Z];
         for (i, v) in lat.vortices.iter().enumerate() {
+            if closes[i].is_some() {
+                continue;
+            }
             let r = v.ctrl - lat.ref_xyz;
-            // Translation unit flows (u, v, w) + slender-body interference
             for (k, &ek) in e.iter().enumerate() {
-                let v_body = lat.body_velocity(v.ctrl, ek, Vec3::ZERO);
-                let v_free = if v.no_albe { Vec3::ZERO } else { ek };
-                rhs.set(i, k, -(v_free + v_body).dot(v.normal));
-            }
-            // Rotation unit flows (p, q, r about ref_xyz; AVL: V_rel = V_inf - omega x r)
-            for (k, &ek) in e.iter().enumerate() {
-                let v_rot = -ek.cross(r);
-                let v_body = lat.body_velocity(v.ctrl, Vec3::ZERO, ek);
-                rhs.set(i, 3 + k, -(v_rot + v_body).dot(v.normal));
-            }
-            // Control unit deflections (1 deg control -> normal rotation d_normal; unit freestream +X)
-            for vc in &v.ctrl_derivs {
-                let col = 6 + vc.ctrl_idx;
-                rhs.add(i, col, -Vec3::X.dot(vc.d_normal_per_deg));
-            }
-            // Design unit perturbations
-            for &(di, dn) in &v.design_derivs {
-                let col = 6 + nc + di;
-                rhs.add(i, col, -Vec3::X.dot(dn));
+                // Unit translation (u, v, w) and rotation (p, q, r about ref_xyz;
+                // AVL: V_rel = V_inf - omega x r), each with the flow around the bodies
+                let (free, turning) = if v.no_albe { (Vec3::ZERO, Vec3::ZERO) } else { (ek, -ek.cross(r)) };
+                let onset = [
+                    (k, free + lat.body_velocity(v.ctrl, ek, Vec3::ZERO)),
+                    (3 + k, turning + lat.body_velocity(v.ctrl, Vec3::ZERO, ek)),
+                ];
+                for (col, flow) in onset {
+                    rhs.set(i, col, -flow.dot(v.normal));
+                    // 1 deg of a control and one unit of a design variable turn the normal
+                    for vc in &v.ctrl_derivs {
+                        rhs.add(i, 6 * (1 + vc.ctrl_idx) + col, -flow.dot(vc.d_normal_per_deg));
+                    }
+                    for &(di, dn) in &v.design_derivs {
+                        rhs.add(i, 6 * (1 + nc + di) + col, -flow.dot(dn));
+                    }
+                }
             }
         }
 
         prog.stage("AVL: solving unit flow, control and design solutions");
         lu.solve_many(&mut rhs);
 
-        let unit_flow = std::array::from_fn(|k| rhs.col(k).to_vec());
-        let unit_ctrl: Vec<Vec<f64>> = (0..nc).map(|k| rhs.col(6 + k).to_vec()).collect();
-        let unit_design: Vec<Vec<f64>> = (0..nd).map(|k| rhs.col(6 + nc + k).to_vec()).collect();
+        let unit: Vec<Vec<f64>> = (0..nrhs).map(|k| rhs.col(k).to_vec()).collect();
 
         let by_target: Vec<Vec<Vec3>> = (0..n)
             .into_par_iter()
@@ -221,14 +230,14 @@ impl AvlSystem {
                 let mid = lat.vortices[i].vmid;
                 let mut v = vec![Vec3::ZERO; nrhs];
                 for j in 0..n {
-                    let mut unit = lat.horseshoe_velocity(j, mid, core(j, i));
+                    let mut one = lat.horseshoe_velocity(j, mid, core(j, i));
                     if i == j {
                         // singular at its own midpoint; its wake and images stay
                         let vj = &lat.vortices[j];
-                        unit -= pg_horseshoe(mid, vj.va, vj.vb, core(j, j), lat.beta_pg, false);
+                        one -= pg_horseshoe(mid, vj.va, vj.vb, core(j, j), lat.beta_pg, false);
                     }
                     for (k, vk) in v.iter_mut().enumerate() {
-                        *vk += unit * rhs.at(j, k);
+                        *vk += one * rhs.at(j, k);
                     }
                 }
                 for (k, &ek) in e.iter().enumerate() {
@@ -240,7 +249,7 @@ impl AvlSystem {
             .collect();
         let unit_velocity = (0..nrhs).map(|k| by_target.iter().map(|v| v[k]).collect()).collect();
 
-        Ok(AvlSystem { lat, lu, unit_flow, unit_ctrl, unit_design, unit_velocity })
+        Ok(AvlSystem { lat, lu, unit, unit_velocity })
     }
 
     /// Freestream unit vector and angular rate vector (at unit airspeed `V = 1`)
@@ -262,16 +271,25 @@ impl AvlSystem {
         (vinf, omega)
     }
 
-    /// Superpose vortex circulations `gamma` at unit speed `V = 1` in O(N * (6 + nc + nd)).
-    pub fn solve_gamma(&self, st: &AvlState) -> Vec<f64> {
+    /// The factor of every column of `unit` at the state `st`.
+    fn column_factors(&self, st: &AvlState) -> Vec<f64> {
         let (vinf, omega) = self.flow_vectors(st);
-        let mut g = crate::wake::combine_unit(&self.unit_flow, vinf, omega);
-        for (vals, units) in [(&st.controls, &self.unit_ctrl), (&st.designs, &self.unit_design)] {
-            for (k, &v) in vals.iter().enumerate() {
-                if v != 0.0 && k < units.len() {
-                    for (gi, &uk) in g.iter_mut().zip(&units[k]) {
-                        *gi += v * uk;
-                    }
+        let flow = [vinf.x, vinf.y, vinf.z, omega.x, omega.y, omega.z];
+        let setting = |v: &[f64], count: usize| (0..count).map(|k| v.get(k).copied().unwrap_or(0.0)).collect::<Vec<f64>>();
+        std::iter::once(1.0)
+            .chain(setting(&st.controls, self.lat.control_names.len()))
+            .chain(setting(&st.designs, self.lat.design_names.len()))
+            .flat_map(|s| flow.map(|f| s * f))
+            .collect()
+    }
+
+    /// Superpose vortex circulations `gamma` at unit speed `V = 1`.
+    pub fn solve_gamma(&self, st: &AvlState) -> Vec<f64> {
+        let mut g = vec![0.0; self.lat.vortices.len()];
+        for (c, unit) in self.column_factors(st).into_iter().zip(&self.unit) {
+            if c != 0.0 {
+                for (gi, u) in g.iter_mut().zip(unit) {
+                    *gi += c * u;
                 }
             }
         }
@@ -288,10 +306,7 @@ impl AvlSystem {
 
         // velocity induced at the bound midpoints
         let mut induced = vec![Vec3::ZERO; n];
-        let flow = [vinf.x, vinf.y, vinf.z, omega.x, omega.y, omega.z];
-        let setting = |v: &[f64], count: usize| (0..count).map(|k| v.get(k).copied().unwrap_or(0.0)).collect::<Vec<f64>>();
-        let state = flow.into_iter().chain(setting(&st.controls, lat.control_names.len())).chain(setting(&st.designs, lat.design_names.len()));
-        for (c, unit) in state.zip(&self.unit_velocity) {
+        for (c, unit) in self.column_factors(st).into_iter().zip(&self.unit_velocity) {
             if c != 0.0 {
                 for (v, u) in induced.iter_mut().zip(unit) {
                     *v += *u * c;
@@ -303,7 +318,10 @@ impl AvlSystem {
         let a = st.alpha_deg * PI / 180.0;
         let wd = vinf.normalized();
         let wn = Vec3::new(-a.sin(), 0.0, a.cos());
-        let ws = wn.cross(wd).normalized();
+        // AVL's drag and side force stay in the plane of symmetry and normal to
+        // it in a sideslip
+        let sd = Vec3::new(a.cos(), 0.0, a.sin());
+        let ws = Vec3::Y;
         let q_dyn = 0.5; // unit rho = 1, unit V = 1
         let qs = q_dyn * lat.sref.max(1e-12);
         let qsc = qs * lat.cref.max(1e-12);
@@ -350,7 +368,7 @@ impl AvlSystem {
             // Hinge moment integration (`HM`)
             for vc in &v.ctrl_derivs {
                 let rh = v.vmid - vc.hinge_pt;
-                let mh = rh.cross(f).dot(vc.hinge_axis) * vc.sign;
+                let mh = rh.cross(f).dot(vc.hinge_axis) * vc.share;
                 hm_acc[vc.ctrl_idx] += mh;
             }
         }
@@ -384,55 +402,56 @@ impl AvlSystem {
                 volume: bvol[bi],
                 cl: f.dot(wn) / qs,
                 cy: f.dot(ws) / qs,
-                cd: f.dot(wd) / qs,
+                cd: f.dot(sd) / qs,
                 cm: m.y / qsc,
                 cn: -m.z / qsb,
             });
         }
 
-        // Far-field Trefftz plane (`FT`) with `IYsym` / `IZsym` image reflections
+        // Far-field Trefftz plane (`FT`)
         let n_strips = lat.strips.len();
         let mut strip_g = vec![0.0f64; n_strips];
         for (si, s) in lat.strips.iter().enumerate() {
             strip_g[si] = s.vortices.clone().map(|j| gamma[j]).sum();
         }
-        let trefftz_vel = |m: Vec3| -> Vec3 {
-            let proj = |pt: Vec3| pt - wd * pt.dot(wd);
-            let pm = proj(m);
-            let mut w = Vec3::ZERO;
-            let add_leg = |w: &mut Vec3, at: Vec3, g: f64, sign: f64| {
-                let r = pm - proj(at);
-                let r2 = r.norm2();
-                if r2 > 1e-16 {
-                    *w += wd.cross(r) * (sign * g / (4.0 * PI * r2));
-                }
-            };
-            for (si, s) in lat.strips.iter().enumerate() {
-                if s.no_wake {
+        // The wakes run along x, so the Trefftz plane is a y-z plane.  Velocity
+        // `(vy, vz)` at the middle of strip `i` from every wake and its images,
+        // half of that far downstream.
+        let trefftz_velocity = |i: usize| -> (f64, f64) {
+            let target = &lat.strips[i];
+            let mid = target.te;
+            let mut images = vec![(1.0, false, false)];
+            if lat.iysym != SymFlag::None {
+                images.push((-lat.iysym.sign(), true, false));
+            }
+            if lat.izsym != SymFlag::None {
+                images.push((-lat.izsym.sign(), false, true));
+            }
+            if lat.iysym != SymFlag::None && lat.izsym != SymFlag::None {
+                images.push((lat.iysym.sign() * lat.izsym.sign(), true, true));
+            }
+            let (mut vy, mut vz) = (0.0, 0.0);
+            for (s, &g) in lat.strips.iter().zip(&strip_g) {
+                if s.no_wake || g == 0.0 {
                     continue;
                 }
-                let g = strip_g[si];
-                if g == 0.0 {
-                    continue;
-                }
-                add_leg(&mut w, s.te_b, g, 1.0);
-                add_leg(&mut w, s.te_a, g, -1.0);
-                if lat.iysym != SymFlag::None {
-                    let sy = lat.iysym.sign();
-                    let ma = Vec3::new(s.te_a.x, -s.te_a.y, s.te_a.z);
-                    let mb = Vec3::new(s.te_b.x, -s.te_b.y, s.te_b.z);
-                    add_leg(&mut w, mb, g, -sy);
-                    add_leg(&mut w, ma, g, sy);
-                }
-                if lat.izsym != SymFlag::None {
-                    let sz = lat.izsym.sign();
-                    let ma = Vec3::new(s.te_a.x, s.te_a.y, 2.0 * lat.zsym - s.te_a.z);
-                    let mb = Vec3::new(s.te_b.x, s.te_b.y, 2.0 * lat.zsym - s.te_b.z);
-                    add_leg(&mut w, mb, g, -sz);
-                    add_leg(&mut w, ma, g, sz);
+                let own = &lat.vortices[s.vortices.start];
+                for &(sign, in_y, in_z) in &images {
+                    // the core applies between components, as in the lattice
+                    let core = if s.component == target.component { 0.0 } else { own.core_cross };
+                    for (at, end) in [(s.te_b, 1.0), (s.te_a, -1.0)] {
+                        let y = mid.y - if in_y { -at.y } else { at.y };
+                        let z = mid.z - if in_z { 2.0 * lat.zsym - at.z } else { at.z };
+                        let r2 = (y * y + z * z).hypot(core * core);
+                        if r2 > 1e-16 {
+                            let k = end * sign * g / (4.0 * PI * r2);
+                            vy -= k * z;
+                            vz += k * y;
+                        }
+                    }
                 }
             }
-            w
+            (vy, vz)
         };
 
         let mut f_ff_lift = 0.0;
@@ -449,24 +468,32 @@ impl AvlSystem {
                 sm_c4 += (lat.vortices[j].vmid - s.c4).cross(elem_fvec[j]);
             }
             let q_strip = q_dyn * s.area.max(1e-30);
-            let cl_s = sf.dot(wn) / q_strip;
-            let cd_s = sf.dot(wd) / q_strip;
+            // lift is normal to the stream and to the strip's own span
+            let along = Vec3::new(0.0, s.normal.z, -s.normal.y);
+            let cl_s = sf.dot(wd.cross(along).normalized()) / q_strip;
+            let cd_s = sf.dot(sd) / q_strip;
             let cm_c4 = sm_c4.y / (q_strip * s.chord.max(1e-12));
-            let cdv_s = s.cdcl.map(|p| p.eval(cl_s)).unwrap_or(0.0);
+            // section drag acts along the local stream at the quarter chord
+            let arm = s.c4 - lat.ref_xyz;
+            let local = vinf - omega.cross(arm);
+            let drag = local * (local.norm() * s.cdcl.map_or(0.0, |p| p.eval(cl_s)));
+            let cdv_s = drag.dot(wd);
+            let (f_visc, m_visc) = (drag * q_strip, arm.cross(drag * q_strip));
+            surf_f[s.surface] += f_visc;
+            surf_m[s.surface] += m_visc;
             if !s.no_load {
                 cdv_strips += cdv_s * s.area / lat.sref.max(1e-12);
+                f_tot += f_visc;
+                m_tot += m_visc;
             }
-            let mid_te = (s.te_a + s.te_b) * 0.5;
-            let wi = if s.no_wake { Vec3::ZERO } else { trefftz_vel(mid_te) };
-            let dl_te = s.te_b - s.te_a;
+            let (wy, wz) = if s.no_wake { (0.0, 0.0) } else { trefftz_velocity(si) };
+            let (dy, dz) = (s.te_b.y - s.te_a.y, s.te_b.z - s.te_a.z);
             if !s.no_wake && !s.no_load {
-                let f_tre = wd.cross(dl_te) * strip_g[si];
-                f_ff_lift += f_tre.dot(wn);
-                f_ff_side += f_tre.dot(ws);
-                let f_ind = wi.cross(dl_te) * strip_g[si];
-                f_ff_drag += f_ind.dot(wd);
+                f_ff_lift += strip_g[si] * dy;
+                f_ff_side -= strip_g[si] * dz;
+                f_ff_drag += strip_g[si] * (wy * dz - wz * dy);
             }
-            let ai_deg = (-wi.dot(wn)).atan2(1.0) * 180.0 / PI;
+            let ai_deg = ((wy * dz - wz * dy) / dy.hypot(dz).max(1e-12)).atan().to_degrees();
             strips_out.push(StripForces {
                 surface: s.surface,
                 y: s.c4.y,
@@ -533,6 +560,8 @@ impl AvlSystem {
             f_ff_side = 0.0;
         }
         f_tot += f_body;
+        let cd = f_tot.dot(sd) / qs + lat.cdp;
+        f_tot += vinf * (lat.cdp * qs);
         m_tot += m_body;
         let cl = f_tot.dot(wn) / qs;
         let cy = f_tot.dot(ws) / qs;
@@ -542,7 +571,6 @@ impl AvlSystem {
         let ar = lat.bref * lat.bref / lat.sref.max(1e-12);
         let oswald_e = if cd_ff > 1e-12 { (cl_ff * cl_ff + cy_ff * cy_ff) / (PI * ar * cd_ff) } else { 0.0 };
         let cdv = lat.cdp + sym_mult * cdv_strips;
-        let cd = cd_ff + cdv;
 
         // Body-axis & stability-axis moments (AVL sign convention: +Cl roll right-wing-down = -Mx_geom, +Cm nose-up = +My_geom, +Cn nose-right = -Mz_geom)
         let cx = -f_tot.x / qs;
@@ -567,7 +595,7 @@ impl AvlSystem {
                     name: name.clone(),
                     area: surf_area[i],
                     cl: f.dot(wn) / qs,
-                    cd: f.dot(wd) / qs,
+                    cd: f.dot(sd) / qs,
                     cy: f.dot(ws) / qs,
                     cm: m.y / qsc,
                     cl_mom: clb * a.cos() + cnb * a.sin(),
@@ -595,7 +623,7 @@ impl AvlSystem {
             cl,
             cy,
             cd,
-            cdi: cd_ff,
+            cdi: cd - cdv,
             cdv,
             cx,
             cz,

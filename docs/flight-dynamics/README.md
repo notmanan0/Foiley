@@ -8,6 +8,11 @@ AVL body elevation was set equal to angle of attack for level flight.
 The reported period is the damped period, 2π divided by the imaginary
 part of the eigenvalue. The half-life is ln(2) divided by the decay rate.
 
+The Foiley numbers on this page are those of the investigation. With the
+induced velocity it recommended, VLM1 now gives Cnp = −0.09486,
+Cnr = −0.04366 and a Dutch roll of −1.2114 ± 2.0857i (damping ratio 0.502,
+half-life 0.572 s) at this point.
+
 | Solver | Cnp | Cnr | Dutch-roll eigenvalue (1/s) | Damping ratio | Period (s) | Amplitude half-life (s) |
 |---|---:|---:|---:|---:|---:|---:|
 | Foiley VLM1 | −0.14731 | −0.03192 | −1.3305 ± 2.0640i | 0.542 | 3.04 | 0.521 |

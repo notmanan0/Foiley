@@ -21,6 +21,12 @@ pub use vec3::Vec3;
 
 pub const DEG: f64 = std::f64::consts::PI / 180.0;
 
+/// `name` as part of a file name: characters that a file system refuses or
+/// gives a meaning (such as the `/` of "10.0m/s") become `_`.
+pub fn safe_file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() || "<>:\"/\\|?* ".contains(c) { '_' } else { c }).collect()
+}
+
 /// Point-distribution laws used for paneling (chordwise and spanwise).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Spacing {

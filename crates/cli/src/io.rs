@@ -50,6 +50,35 @@ pub fn guard_paths(outputs: &[&Option<PathBuf>], inputs: &[&Option<PathBuf>]) ->
     Ok(())
 }
 
+/// Refuse a `--save` that would replace an input which is not a project: a
+/// project is added to, anything else would be lost.
+pub fn guard_save(save: &Option<PathBuf>, inputs: &[&Option<PathBuf>]) -> Result<(), String> {
+    let sources: Vec<&Option<PathBuf>> = inputs.iter().copied().filter(|p| p.as_ref().is_some_and(|p| !matches!(ext_lower(p).as_str(), "foiley" | "json"))).collect();
+    guard_paths(&[save], &sources)
+}
+
+/// The project a command adds its results to: the `--save` file if it exists.
+pub fn load_save(save: &Option<PathBuf>) -> Result<Option<Project>, String> {
+    match save {
+        Some(p) if p.exists() => Project::load(p).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// `text` to `path`, naming the path when it fails.
+pub fn write_file(path: &Path, text: impl AsRef<[u8]>) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The two integer indices and the value of a "wing,flap,deg" option.
+pub fn parse_flap(spec: &str, usage: &str) -> Result<(usize, usize, f64), String> {
+    let fields: Vec<&str> = spec.split([',', ';']).map(str::trim).collect();
+    let [wing, flap, value] = fields.as_slice() else { return Err(usage.into()) };
+    let index = |t: &str| t.parse::<usize>().map_err(|_| format!("{usage}: '{t}' in '{spec}' is not an index (0, 1, 2, ...)"));
+    let value: f64 = value.parse().ok().filter(|v: &f64| v.is_finite()).ok_or_else(|| format!("{usage}: '{value}' in '{spec}' is not a number"))?;
+    Ok((index(wing)?, index(flap)?, value))
+}
+
 /// Preflight an output file destination before starting a long computation.
 pub fn preflight_output(path: &Path, allow_device: bool) -> Result<(), String> {
     if is_device_path(path) {
@@ -98,7 +127,7 @@ pub fn write_out(out: &Out, text: &str, protected: &[&Option<PathBuf>]) -> Resul
 /// Print a one-line summary of a foil to stderr and write it.
 pub fn emit_foil(f: &Foil, out: &Option<PathBuf>, protected: &[&Option<PathBuf>]) -> Result<(), String> {
     let p = f.props();
-    eprintln!(
+    note!(
         "  {}: {} points, t/c {:.2}% at {:.3}, camber {:.2}% at {:.3}, LE radius {:.4}",
         f.name,
         p.points,
@@ -283,7 +312,7 @@ pub fn strips_csv(p: &PlanePolar) -> String {
 pub fn import_file(p: &mut Project, file: &Path) -> Result<String, String> {
     if foiley_app::interchange::is_interchange(file) {
         let r = foiley_app::interchange::import_into(p, file)?;
-        eprint!("{}", r.text());
+        note!("{}", r.text().trim_end());
         Ok(format!("{} ({} mapped, {} approximated, {} skipped)", r.source, r.mapped.len(), r.approximated.len(), r.skipped.len()))
     } else {
         p.import(file)
@@ -294,9 +323,11 @@ pub fn import_file(p: &mut Project, file: &Path) -> Result<String, String> {
 pub fn load_plane(src: &PlaneSrc) -> Result<(Project, Plane), String> {
     let ext = ext_lower(&src.plane);
     let mut proj = if ext == "foiley" || ext == "json" { Project::load(&src.plane)? } else { Project::new("cli") };
-    if ext == "xml" {
-        let msg = proj.import(&src.plane)?;
-        eprintln!("  imported {msg}");
+    match ext.as_str() {
+        "foiley" | "json" => {}
+        "xml" => note!("  imported {}", proj.import(&src.plane)?),
+        "xfl" | "fl5" | "avl" => note!("  imported {}", import_file(&mut proj, &src.plane)?),
+        _ => return Err(format!("{}: a plane comes from an .xml, .foiley, .xfl, .fl5 or .avl file", src.plane.display())),
     }
     let plane = find_plane(&proj, src.name.as_deref())?;
     let dirs: Vec<&Path> = src.foils.iter().map(PathBuf::as_path).collect();
@@ -327,7 +358,7 @@ pub fn ensure_polars(mgr: &mut JobManager, ui: &mut Ui, proj: &mut Project, plan
         if plan.is_empty() {
             return Ok(());
         }
-        eprintln!("  computing {}", plan.describe());
+        note!("  computing {}", plan.describe());
         JobKind::AutoPolars { batches: plan.batches }
     };
     if let JobOutput::Batch(pols) = run_job(mgr, ui, "2D polar mesh", job)? {

@@ -4,22 +4,27 @@
 [![Release](https://img.shields.io/github/v/release/notmanan0/Foiley?include_prereleases&sort=semver)](https://github.com/notmanan0/Foiley/releases)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue)](LICENSE)
 
-Airfoil, wing and plane design and analysis in Rust. It covers the
-xflr5 / flow5 workflow:
+**Design a wing or plane and see how it'll fly, without the app freezing on you.**
 
-* **2D:** XFoil 6.99, ported line by line (wake, separate top/bottom Ncrit, integrated CDp, file formats). Six committed MIT 6.99 polars run in CI and match at printed precision; the optional 51-case raw-array audit against the double-precision Fortran reports the remaining convergence and rounding differences. See [the upgrade and validation notes](docs/xfoil-6.99.md).
+Foiley predicts the lift, drag, trim and stability of airfoils, wings and
+whole aircraft. It covers the xflr5 / flow5 workflow, imports their projects,
+and is written in Rust.
+
+* **2D:** a port of XFoil 6.99 (wake, separate top/bottom Ncrit, integrated CDp, file formats). Six committed MIT 6.99 polars run in CI and match at printed precision; the optional 51-case raw-array audit against the double-precision Fortran reports the remaining convergence and rounding differences. See [the upgrade and validation notes](docs/xfoil-6.99.md).
 * **3D:** VLM1/VLM2 (with near-field yaw moments, compressibility and optional slender-body fuselage), Galerkin linear-doublet `PanelP1`, and integrated AVL 3.52.
 * **Flight dynamics:** stability analysis.
 
 One binary, `foiley`, has two front ends:
 
-* **Foiley Studio** (`foiley studio`): a desktop GUI that never blocks.
-  Every analysis, mesh, save and load runs in the background, with live
-  progress, stage text, point counts, ETA and a Cancel button.
+* **Foiley Studio** (`foiley studio`): a desktop GUI. Analyses,
+  meshing, saves and loads run in the background, with progress, an ETA and
+  a Cancel button.
 * **The command line** (`foiley <command>`): for scripts and servers. It
   shows progress bars or JSON progress events, writes tables, CSV or JSON,
-  and runs JSON job scripts. It also stays a drop-in XFoil: pipe an XFoil
-  script on stdin.
+  and runs JSON job scripts. It also runs XFoil scripts from stdin: the
+  analysis, geometry and inverse commands listed in
+  [docs/xfoil-6.99.md](docs/xfoil-6.99.md); it exits with an error if a
+  script uses others.
 
 ## Download
 
@@ -42,8 +47,7 @@ companions/studio/target/release/foiley-studio   # GUI
 
 `foiley studio` runs `foiley-studio` from the same directory as `foiley`
 (else from `PATH`), so copy it next to `foiley` to launch Studio through the
-CLI. `foiley` itself links no windowing or GL code (a piped `QUIT` takes
-about 7 ms).
+CLI. `foiley` itself links no windowing or GL code.
 
 How a start is routed (`crates/cli/src/launch.rs`):
 
@@ -68,7 +72,7 @@ headless server.
 Pushing a tag `vX.Y.Z` (equal to the version in `Cargo.toml`) runs
 `.github/workflows/release.yml`. It builds `foiley` for Linux (x86-64,
 aarch64; glibc 2.28+), Windows (x86-64) and macOS (Apple silicon),
-smoke-tests each binary, and publishes a GitHub release with the archives
+smoke-tests the three programs, and publishes a GitHub release with the archives
 and their checksums. A version with a hyphen (`0.1.0-dev.1`) is published as
 a pre-release. Notes in `.github/release-notes/vX.Y.Z.md`, if present, open
 the release text.
@@ -108,21 +112,20 @@ to keep their download size down.
 | `companions/studio` | `foiley-studio`: Foiley Studio (egui) and `snap`, a workspace of its own run by `foiley studio` |
 | `companions/import` | `foiley-import`: xflr5 `.xfl`, flow5 `.fl5` and `.plr` archives to Foiley projects, STEP B-rep bodies to triangles; `foiley` runs it for those files (next to `foiley`, on `PATH`, or `$FOILEY_IMPORT`) |
 
-## Why it does not freeze (and other design decisions)
+## Design differences from xflr5 / flow5
 
-The xflr5 / flow5 sources show why those programs freeze or crash. The
-problems found and how Foiley avoids them:
+Problems found in the xflr5 / flow5 sources, and what Foiley does instead:
 
 | flow5 / xflr5 | Foiley |
 |---|---|
-| Streamlines, meshing, CAD import and project saving run on the GUI thread, and the GUI thread waits on worker futures, so Windows marks the window "Not Responding". | The UI thread never computes. Jobs run on a dedicated pool that leaves one core free for the interface. Meshing, saving and loading are background jobs too. |
+| Streamlines, meshing, CAD import and project saving run on the GUI thread, and the GUI thread waits on worker futures, so Windows marks the window "Not Responding". | Jobs run on a dedicated pool that leaves one core free for the interface. Meshing, saving and opening a project are background jobs too (*File › Import* reads its file directly). |
 | Some task paths exit without posting their final message, and the dialog then waits forever. | Every job ends in exactly one terminal state (Done, Failed or Cancelled), even if the solver panics. Panics are caught per job (the build uses `panic = "unwind"`). |
-| Cancel flags are global, non-atomic statics, so starting one task un-cancels the others. | Each job has its own atomic cancel handle. Cancellation is checked between points and matrix blocks, and above 2,000 unknowns the LU factorization is blocked and checks between column tiles, so it takes effect within milliseconds: 17 ms p95 over 10 cancels of a 14,100-unknown factorization (i7-14650HX). |
+| Cancel flags are global, non-atomic statics, so starting one task un-cancels the others. | Each job has its own atomic cancel handle. Cancellation is checked between points and matrix blocks, and above 2,000 unknowns the LU factorization is blocked and checks between column tiles. Measured cancel latency: 17 ms p95 over 10 cancels of a 14,100-unknown factorization (i7-14650HX). |
 | Workers write into polars the GUI is drawing, and deleting a foil during a run can crash. | A job owns immutable copies of its inputs. Results stream through a mutex-protected buffer and are merged on the UI thread, and finished points appear live in the plots. |
-| Unconverged XFoil points are skipped, with no retry. | Recovery strategy: re-initialise the boundary layer with more iterations, then march in sub-steps from the last converged point or from easier neighbouring points. Points that still fail are listed and marked in the plots, never silently lost. Sweeps march outwards from zero lift so each point warm-starts on the attached-flow branch. |
+| Unconverged XFoil points are skipped, with no retry. | Recovery strategy: re-initialise the boundary layer with more iterations, then march in sub-steps from the last converged point or from easier neighbouring points. Points that still fail are listed and marked in the plots. Sweeps march outwards from zero lift so each point warm-starts on the attached-flow branch. |
 | Analysis settings are process-global. | Every setting is stored with the polar, so results are reproducible from the project file alone. |
 | Lednicer .dat files are misread, and the clockwise check is a no-op. | Selig and Lednicer are both parsed, the orientation is detected from the data, and errors are reported clearly. |
-| Project save is not atomic. | Saves write to a temp file and rename it. There is an autosave every 3 minutes when modified, and undo/redo covers 40 steps. |
+| Project save is not atomic. | Saves write to a temp file and rename it. There is an autosave every 3 minutes when modified; after a crash the next start offers to recover it, and closing with unsaved changes asks first. Undo/redo covers 40 steps, one per drag. |
 
 All settings have hover help that explains the parameter and its typical
 values (for example Ncrit: 9 is an average wind tunnel, 11–12 quiet free air).
@@ -153,7 +156,7 @@ foiley foil fit-cst e387.dat --order 8 --json > e387-cst.json
 
 foiley plane info glider.xml                     # xflr5 / flow5 XML or a .foiley project
 foiley plane analyze glider.xml --type t2 --method vlm2 --range=-2:10:1 --strips span.csv
-foiley plane analyze glider.xml --type t7 --gain 1,0,5 --gain 1,1,5 --response doublet:0.5 --response-out r.csv
+foiley plane analyze tests/data/projects/flapped.foiley --type t7 --gain 1,0,5 --gain 1,1,5 --response doublet:0.5 --response-out r.csv
 foiley plane analyze tests/data/projects/flapped.foiley --type t9 --elevator 1,-10,10 --range 7:21:1 --save trimmed.foiley
 foiley plane analyze glider.xml --method panelp1 --inviscid --speed 20 -f json -o out.json
 foiley plane analyze glider.xml --method panelp1 --inviscid --range=0:6:2  # Galerkin linear doublets
@@ -170,6 +173,15 @@ foiley < script.xfoil                            # XFoil-compatible menu mode
   over the Reynolds range the analysis needs (`--auto-polars N`).
 * NACA foils referenced by an imported plane are generated automatically,
   in every family Foiley generates.
+* If a foil has polars for several Mach numbers, Ncrit values or trips, a 3D
+  run asks which to use: `--family-mach`, `--family-ncrit`,
+  `--family-ncrit-bot` and `--family-xtr`.
+* `plane export --avl` writes the foils next to the `.avl` file and stops
+  before it replaces a `.dat` file that holds something else (`--force`
+  replaces it).
+* In a sideslip (T5) and other lateral results, the rolling and yawing
+  moments are in wind axes with xflr5's signs. `Clb` and `Cnb` in the
+  stability output have the opposite signs, AVL's.
 * Batch and scripted 2D CSV filenames include a hash of the foil and run
   settings, so runs at nearby Reynolds numbers produce separate files.
   An explicit `-o` path keeps the filename you supply.
@@ -287,6 +299,9 @@ methods, the mesh hash. A mismatch shows the geometry and a notice.
 workspace. File › Import also reads xflr5 `.xfl`, flow5 `.fl5`, `.plr` and
 AVL `.avl` files, and shows a conversion report (what was mapped,
 approximated and skipped, and why); `foiley project` prints the same report.
+Projects with a left half wing or a wing turned about the vertical axis are
+saved in format 4, which older versions of Foiley refuse; all others stay in
+format 3.
 
 ## Feature coverage compared with xflr5 / flow5
 
@@ -298,18 +313,22 @@ approximated and skipped, and why); `foiley project` prints the same report.
 | Mixed and full inverse design (QDES / MDES) | ✔ GUI and CLI (all other XFoil menus via `foiley xfoil`) |
 | Foil optimiser: MOPSO and genetic algorithm, Hicks–Henne bumps or CST weights, flap, multi-point operating-point table with spar floor, 3D wing-station handoff and rerun | ✔ |
 | Planes: multi-section wings, dihedral, twist, sweep, fins, flaps (control surfaces), point masses, inertia | ✔ |
-| Fuselages: elliptic frames, NURBS (xflr5/flow5 frames), STL and STEP surfaces | ✔ (STEP: planes, cylinders, cones, spheres, tori, revolutions, extrusions and B-spline/NURBS surfaces; other surface types, such as offset surfaces, are skipped with a note; assemblies are placed part by part, and parts that touch or overlap are not joined) |
+| Fuselages: elliptic frames, NURBS (xflr5/flow5 frames), STL and STEP surfaces | ✔ (STEP: planes, cylinders, cones, spheres, tori, revolutions, extrusions and B-spline/NURBS surfaces; faceted bodies too; other surface types, such as offset surfaces, are skipped with a note; internal cavities are left out; assemblies are placed part by part, and parts that touch or overlap are not joined) |
 | VLM1, VLM2, Galerkin linear-doublet triangles (`PanelP1`), ground effect | ✔ |
 | Free (relaxed) wake for VLM | ✔ |
 | Polar types T1 fixed speed, T2 fixed lift, T3 glide, T4 fixed α, T5 sideslip, T6 control, T7 stability, T8 list | ✔ |
 | T9 elevator-trimmed glide at prescribed airspeeds (Foiley extension) | ✔ (VLM2) |
 | Stability derivatives, control derivatives, state matrices, modes, root locus, modal and forced time responses | ✔ |
-| Import: xflr5 `.xfl` and flow5 `.fl5` projects (foils, polars, planes, plane polar definitions), `.plr` polars, AVL `.avl` geometry, plane/wing XML, `.dat`, XFoil polar text | ✔ (plane polar results and operating points are not imported; every import lists what it mapped, approximated and skipped; the readers were tested against byte streams built from the C++ write code and hand-written minimal files, not real project files) |
-| Export: AVL `.avl` and `.mass`, STL mesh, xflr5 XML, `.dat`, XFoil polar text, CSV, JSON | ✔ |
+| Import: xflr5 `.xfl` and flow5 `.fl5` projects (foils, polars, planes, plane polar definitions), `.plr` polars, AVL `.avl` geometry, plane and wing XML with their units, `.dat`, XFoil polar text | ✔ (plane polar results and operating points are not imported; every import lists what it mapped, approximated and skipped; the readers were tested against byte streams built from the C++ write code and hand-written minimal files, not real project files) |
+| Export: AVL `.avl` and `.mass`, STL mesh, xflr5 XML, `.dat`, XFoil polar text, CSV, JSON | ✔ (the AVL and XML exports list what the format cannot hold) |
 
-`PanelP1` has no carry-through of circulation across a fuselage: with a body it
-loses lift (16–18% on a mid-wing test case, at every mesh density tried). Use
-VLM2 for the lift of a wing-body.
+`PanelP1` carries the circulation of a wing across the fuselage, but the lift on
+the fuselage itself comes out low. With a pod of 3% of the span in diameter it
+gives 5–6% less lift than the wing alone and VLM2 2% more; with a body of 7% of
+the span, 7% less and 14% more. Slender wing-body theory gives about 6% more for
+the second case, so treat the lift of a wing with a thick body as uncertain by
+about that much. `PanelP1` cuts a wing at a body only at the root of a two-sided
+wing; it warns when a wing passes through a nacelle further out.
 
 Viscous drag is interpolated between the 2D polars in log Re and log CD (skin
 friction and total drag are close to power laws of Re). Against withheld polars
@@ -335,7 +354,7 @@ length and keeps its scale.
 * Fixed-lift polars satisfy Re = Re√CL/√CL.
 * Recovery: a NACA 2412 point at Re 4.5e5 fails from a cold start in XFoil
   and is recovered.
-* Cancellation and invalid inputs return errors and never hang.
+* Cancellation and invalid inputs return errors instead of hanging.
 * Inverse design: a mixed inverse changes only the targeted segment.
 * Optimiser: NACA 0012 Cl/Cd improves (53 → 73 in a short run).
 
@@ -411,21 +430,46 @@ an AVL executable:
 python bench/compare_avl.py --foiley target/release/foiley.exe --avl path/to/avl352.exe
 ```
 
-The table compares the flapped aircraft fixture at 9.324° angle of attack and
-5.638 m/s, with zero sideslip and zero elevator. AVL uses the exported geometry
-and mass properties. Both calculations are inviscid. That point was Foiley's
-trim when AVL was run; since then the pitching moment includes the velocity the
-wake induces on the bound vortices, and VLM1 trims at 5.769° and 6.828 m/s.
-Foiley's own AVL port (`foiley avl`) gives Cm = −0.00792 at the table's point,
-where AVL gives −0.00848.
+The table compares the flapped aircraft fixture at Foiley's trim, 9.168° angle
+of attack and 5.678 m/s, with zero sideslip and zero elevator. AVL uses the
+exported geometry and mass properties. Both calculations are inviscid.
 
-| Stability-axis quantity | Foiley VLM1 | AVL 3.52 |
-|---|---:|---:|
-| Roll damping, Clp | −0.58863 | −0.57753 |
-| Pitch damping, Cmq | −13.63019 | −13.58296 |
-| Yaw damping, Cnr | −0.04206 | −0.04241 |
-| Yawing moment due to roll rate, Cnp | −0.08982 | −0.08976 |
-| Pitch acceleration per degree of symmetric elevator, rad/s²/deg (recorded with AVL, not rerun) | −0.48009 | −0.40700 |
+| Stability-axis quantity | Foiley VLM1 | AVL 3.52 | Foiley's AVL port |
+|---|---:|---:|---:|
+| Pitching moment, Cm | 0 | −0.00758 | −0.00763 |
+| Roll damping, Clp | −0.58911 | −0.57809 | −0.57809 |
+| Pitch damping, Cmq | −13.53825 | −13.58881 | −13.58882 |
+| Yaw damping, Cnr | −0.04340 | −0.04215 | −0.04215 |
+| Yawing moment due to roll rate, Cnp | −0.09353 | −0.08848 | −0.08847 |
+| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.48645 | −0.41310 | −0.43490 |
+
+Most of the difference in the last row is the air that moves with the surfaces:
+AVL adds its inertia to the aircraft's and Foiley's T7 does not. Without it the
+port gives −0.470. AVL also takes that inertia about the origin of the drawing
+instead of the centre of gravity, so its result changes when the same aircraft
+is drawn from another origin. With the centre of gravity at the origin AVL
+gives −0.4349, as the port does for any origin.
+
+`foiley avl` was compared with AVL 3.52, compiled from its source, on AVL's own
+sample files and on simple wings. Total forces, moments and derivatives of
+plain, tapered, swept, cambered and flapped wings agree to the printed digits,
+with sideslip, rates and Mach number too, and so do the modes of a glider with
+its centre of gravity at the origin. `crates/aero3d/tests/avl_port.rs` keeps
+these numbers. Known differences:
+
+* Bodies: the port integrates the flow of a body along its line, AVL uses point
+  sources and doublets.
+* Camber of a foil file: the port keeps more points near the nose. CL differs
+  by up to 0.003. Together with the body this trims AVL's `bd.avl` at CL 0.7
+  with an angle of attack of 2.79° against 2.78° and an elevator of −0.59°
+  against −0.54°.
+* With sideslip and rates together AVL's printed CLa is not the slope of its own
+  lift; the port prints the slope. The same holds for CYb with a constant drag
+  (`CDp`).
+* The modes, by the origin described above: for `bd.avl` the port gives a short
+  period of −11.11 ± 4.31i and a Dutch roll of −1.52 ± 3.20i, AVL
+  −10.92 ± 4.19i and −1.51 ± 3.20i.
+* A missing foil file is an error in the port; AVL continues with a flat plate.
 
 The rates for these coefficient derivatives are normalized by b/(2V)
 for roll and yaw and c/(2V) for pitch. The script also prints the eight
@@ -457,11 +501,11 @@ Measured on an i7-14650HX, release build.
 | case | time |
 |---|---|
 | NACA 4412, 20-point viscous polar (Re 3e5, transition and stall) | < 0.1 s |
-| 2D polar mesh: 2 foils × 6 Re × 57 points (696 points) | 2.7 s |
-| T2 VLM2 polar of the flapped glider, 21 points (whole command) | 0.02 s |
-| T7 trim, derivatives and modes (whole command) | 0.02 s |
+| 2D polar mesh: 2 foils × 6 Re × 57 points (684 points) | 1.4 s |
+| T2 VLM2 polar of the flapped glider, 21 points (whole command) | 0.06 s |
+| T7 trim, derivatives and modes (whole command) | 0.06 s |
 | `PanelP1`, 7,896 unknowns, 15 operating points (single factorisation, unit-solution superposition) | 2.3 s |
-| complete scripted study: XFoil polar, batch, XML import, T2, T7, T6 | 2.0 s |
+| complete scripted study: XFoil polar, batch, XML import, T2, T7, T6 | 4.4 s |
 
 **Engine speed against Fortran XFoil.** The XFoil engine keeps its own
 optimisations: a cache-blocked BLSOLV, AVX2 kernels, a pipelined wake
@@ -475,7 +519,9 @@ gfortran-built Fortran XFoil are in `bench/run_bench.py`:
 
 | variable | default | effect |
 |---|---|---|
-| `FOILEY_JOBS` | min(8, logical CPUs / 2) | parallel sweep chunks; `1` gives exact XFoil sweep semantics. Parallel chunks warm-start from other neighbours: bit-identical to the sequential sweep on 15 of 48 corpus cases, otherwise within 1.3e-4 scaled (F015 matrix) |
+| `FOILEY_JOBS` | min(8, logical CPUs / 2) | parallel sweep chunks; `1` gives exact XFoil sweep semantics. Parallel chunks warm-start from other neighbours: bit-identical to the sequential sweep on 15 of 48 corpus cases, otherwise within 1.3e-4 scaled (F015 matrix). Stalled low-Re flow can have several solutions, and there a different start can give another one, or converge at other points |
+| `FOILEY_STALL` | `1` | `0` lets every Newton iteration of a library analysis run to its limit instead of giving up when it stops converging. Retries of a failed point always run to the limit |
+| `FOILEY_EXACT` | `0` | `1` keeps XFoil's own iteration in library analyses: no early give-up and no wake data shared between Reynolds numbers |
 | `FOILEY_PIPELINE` | `1` | `0` disables the helper-thread pipelining of ASEQ (bit-identical either way, 48 of 48 corpus cases) |
 | `FOILEY_FINE_PAR` | `0` | `1` enables intra-iteration parallelism |
 

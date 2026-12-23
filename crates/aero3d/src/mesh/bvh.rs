@@ -6,7 +6,7 @@ use foiley_core::Vec3;
 /// Is `p` inside the cross section of a cached body at the plane x of `p`?
 pub(super) fn inside_body_cached(cache: &crate::geom::FuseSectionCache, p: Vec3) -> bool {
     match cache.section_at(p.x) {
-        Some((hw, hh, zc)) if hw > 0.0 && hh > 0.0 => (p.y / hw).powi(2) + ((p.z - zc) / hh).powi(2) < 1.0,
+        Some(s) if s.half_width > 0.0 && s.half_height > 0.0 => ((p.y - s.y) / s.half_width).powi(2) + ((p.z - s.z) / s.half_height).powi(2) < 1.0,
         _ => false,
     }
 }
@@ -17,6 +17,19 @@ pub(super) fn body_bbox(f: &Fuse) -> (Vec3, Vec3) {
     let (lo, hi) = pts_bbox(f.world_triangles(f.nx.max(2), f.nh.max(2)).iter().flatten());
     let pad = 0.1 * (hi - lo).norm() + 1e-9;
     (lo - Vec3::new(pad, pad, pad), hi + Vec3::new(pad, pad, pad))
+}
+
+/// Wings with whole strips inside a body: `(wing, body)`.  A thick mesh cuts a
+/// wing at a body only at the root of a two-sided wing.
+pub(super) fn wings_in_bodies(strips: &[super::Strip], bodies: &[Fuse]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (ib, body) in bodies.iter().enumerate() {
+        let (cache, bb) = (body.section_cache(), body_bbox(body));
+        out.extend(strips.iter().filter(|s| in_box(s.c4, bb) && inside_body_cached(&cache, s.c4)).map(|s| (s.wing, ib)));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn pts_bbox<'a>(pts: impl Iterator<Item = &'a Vec3>) -> (Vec3, Vec3) {

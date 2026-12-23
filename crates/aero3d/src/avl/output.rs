@@ -17,9 +17,12 @@ pub fn format_ft(sys: &AvlSystem, sol: &AvlSolution) -> String {
     let _ = writeln!(s, " Configuration: {}", lat.name);
     let _ = writeln!(s, "  Sref = {:11.5}   Cref = {:11.5}   Bref = {:11.5}", lat.sref, lat.cref, lat.bref);
     let _ = writeln!(s, "  Xref = {:11.5}   Yref = {:11.5}   Zref = {:11.5}", lat.ref_xyz.x, lat.ref_xyz.y, lat.ref_xyz.z);
-    let _ = writeln!(s, "  Alpha = {:9.5}  pb/2V = {:10.5}  p'b/2V = {:10.5}", sol.alpha_deg, sol.pb2v, sol.pb2v);
+    // the primed rates are about the stability axes
+    let (sa, ca) = sol.alpha_deg.to_radians().sin_cos();
+    let (p, r) = (sol.pb2v * ca - sol.rb2v * sa, sol.pb2v * sa + sol.rb2v * ca);
+    let _ = writeln!(s, "  Alpha = {:9.5}  pb/2V = {:10.5}  p'b/2V = {:10.5}", sol.alpha_deg, p, sol.pb2v);
     let _ = writeln!(s, "  Beta  = {:9.5}  qc/2V = {:10.5}", sol.beta_deg, sol.qc2v);
-    let _ = writeln!(s, "  Mach  = {:9.5}  rb/2V = {:10.5}", sol.mach, sol.rb2v);
+    let _ = writeln!(s, "  Mach  = {:9.5}  rb/2V = {:10.5}  r'b/2V = {:10.5}", sol.mach, r, sol.rb2v);
     let _ = writeln!(s, "  CXtot = {:10.5}  Cltot = {:10.5}  Cl'tot = {:10.5}", sol.cx, sol.cl_body, sol.cl_mom);
     let _ = writeln!(s, "  CYtot = {:10.5}  Cmtot = {:10.5}", sol.cy, sol.cm_mom);
     let _ = writeln!(s, "  CZtot = {:10.5}  Cntot = {:10.5}  Cn'tot = {:10.5}", sol.cz, sol.cn_body, sol.cn_mom);
@@ -149,7 +152,7 @@ pub fn format_hm(sol: &AvlSolution) -> String {
 pub fn format_vm(sol: &AvlSolution) -> String {
     let mut s = String::new();
     let _ = writeln!(s, " Shear and Bending Moment Distributions");
-    let _ = writeln!(s, "  Surf   2Y/B      Vz/(q*S)      Mx/(q*S*B)    My/(q*S*C)");
+    let _ = writeln!(s, "  Surf    Y (Lunit) Vz/(q*S)      Mx/(q*S*B)    My/(q*S*C)");
     for st in &sol.strips {
         let _ = writeln!(s, "  {:4} {:9.4} {:13.6} {:13.6} {:13.6}", st.surface + 1, st.y, st.shear_z, st.bend_x, st.torsion_y);
     }

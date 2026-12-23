@@ -4,7 +4,7 @@ use super::types::{ControlTarget, PlanePolarDef, PolarKind, G};
 use crate::evaluator::Evaluator;
 use crate::foildb::{Envelope, FoilDb};
 use crate::geom::Plane;
-use crate::mesh::{build, Mesh};
+use crate::mesh::{build, Mesh, MeshOptions};
 use crate::stability::{self, StabilityResult};
 use crate::PlaneError;
 use foiley_core::linalg::Diagnostics;
@@ -101,7 +101,9 @@ pub fn wake_failure(def: &PlanePolarDef, o: &PlaneOpp) -> Option<String> {
 
 /// Why a computed point is not reportable (non-finite, strict envelope, strict wake).
 fn point_failure(def: &PlanePolarDef, o: &PlaneOpp) -> Option<String> {
-    nonfinite_reason(o).or_else(|| envelope_failure(def, o)).or_else(|| wake_failure(def, o))
+    let mach = def.fluid.mach(o.velocity);
+    let supersonic = (mach >= 1.0).then(|| format!("Mach {mach:.2}: the 3D methods are subsonic"));
+    nonfinite_reason(o).or(supersonic).or_else(|| envelope_failure(def, o)).or_else(|| wake_failure(def, o))
 }
 
 /// Loads of one state through the evaluator, reduced to an operating point,
@@ -124,10 +126,59 @@ pub(crate) fn evaluate(ctx: &Ctx, ev: &Evaluator, cog: Vec3, alpha: f64, beta: f
     Ok(opp)
 }
 
+/// Flap and tilt settings must name flaps and wings the plane has: the mesh
+/// would leave any other out without a word.
+fn check_controls(plane: &Plane, db: &FoilDb, def: &PlanePolarDef) -> Result<(), PlaneError> {
+    let mut targets: Vec<ControlTarget> = def.flaps.iter().filter(|f| f.1 != 0.0).map(|&((wing, index), _)| ControlTarget::Flap { wing, index }).collect();
+    match def.kind {
+        PolarKind::Control => targets.extend(def.ranges.iter().filter(|r| r.min != 0.0 || r.max != 0.0).map(|r| r.target)),
+        PolarKind::Stability => targets.extend(def.gains.iter().filter(|g| g.1 != 0.0).map(|g| g.0)),
+        _ => {}
+    }
+    let mut flaps: Option<Vec<usize>> = None;
+    for t in targets {
+        let (wing, flap) = match t {
+            ControlTarget::Flap { wing, index } => (wing, Some(index)),
+            ControlTarget::Tilt { wing } => (wing, None),
+            _ => continue,
+        };
+        let Some(w) = plane.wings.get(wing) else {
+            return Err(PlaneError::Input(format!("{} is set, but the plane has {} wing(s)", t.label(plane), plane.wings.len())));
+        };
+        let Some(index) = flap else { continue };
+        let flaps = match &flaps {
+            Some(f) => f,
+            None => {
+                let mesh = build(plane, db, &MeshOptions { allow_missing_foils: true, ..Default::default() })?;
+                flaps.insert((0..plane.wings.len()).map(|w| mesh.flaps.iter().filter(|f| f.wing == w).count()).collect())
+            }
+        };
+        if index >= flaps[wing] {
+            return Err(PlaneError::Input(match flaps[wing] {
+                0 => format!("{} is set, but '{}' has no flap: give the foils at both ends of a section a hinge", t.label(plane), w.name),
+                n => format!("{} is set, but '{}' has {n} flap(s)", t.label(plane), w.name),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// What `PanelP1` makes of wings that pass through a body away from their
+/// root (a nacelle, a boom): it does not cut them there.
+fn uncut_wings(plane: &Plane, db: &FoilDb, def: &PlanePolarDef) -> Result<Option<String>, PlaneError> {
+    if def.method != crate::Method::PanelP1 || plane.fuses.is_empty() {
+        return Ok(None);
+    }
+    let pairs = build(plane, db, &mesh_options(def, &HashMap::new(), &HashMap::new()))?.wings_in_bodies(plane);
+    let list: Vec<String> = pairs.iter().map(|&(w, b)| format!("'{}' through '{}'", plane.wings[w].name, plane.fuses[b].name)).collect();
+    Ok((!list.is_empty()).then(|| format!("PanelP1 cuts a wing at a body only at the root of a two-sided wing, not {}: the load there is wrong; use VLM2", list.join(", "))))
+}
+
 /// Run a 3D polar.  Points are streamed to `on_point` as they are computed.
 pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progress, on_point: &(dyn Fn(&PlaneOpp) + Sync)) -> Result<PlanePolar, PlaneError> {
     def.validate().map_err(PlaneError::Input)?;
     plane.validate().map_err(PlaneError::Geometry)?;
+    check_controls(plane, db, def)?;
     let ctx = Ctx::new(plane, db, def)?;
     let mass = ctx.inertia.mass;
     if def.kind.needs_mass() && mass <= 0.0 {
@@ -140,6 +191,10 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
     prog.info(format!("{} - {} - {}", plane.name, def.kind.label(), def.method.label()));
     if mass > 0.0 {
         prog.info(format!("mass {:.3} kg, CoG ({:.4}, {:.4}, {:.4}) m", mass, cog.x, cog.y, cog.z));
+    }
+    let uncut = uncut_wings(plane, db, def)?;
+    if let Some(w) = &uncut {
+        prog.warn(w.clone());
     }
     match def.kind {
         PolarKind::Control => run_control(&ctx, &mut polar, prog, on_point)?,
@@ -204,6 +259,9 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
     }
     for f in &polar.failed {
         prog.warn(f.clone());
+    }
+    if let Some(w) = uncut {
+        polar.points.iter_mut().for_each(|p| p.warnings.push(w.clone()));
     }
     drop_strips(&mut polar);
     prog.set(1.0);
@@ -651,11 +709,13 @@ mod station_tests {
             name: "Fin".into(),
             kind: WingKind::Fin,
             two_sided: false,
+            left_half: false,
             symmetric: true,
             close_inner: false,
             position: Vec3::ZERO,
             rx: 90.0,
             ry: 0.0,
+            rz: 0.0,
             mass: 0.0,
             point_masses: vec![],
             sections: vec![

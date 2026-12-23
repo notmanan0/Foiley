@@ -101,6 +101,28 @@ impl Sweep {
             Sweep::AlphaList(v) => v.clone(),
         }
     }
+    /// Refuse values no solver can take and lists that `values` would cut.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Sweep::Alpha { from, to, step } | Sweep::Cl { from, to, step } | Sweep::Re { from, to, step } | Sweep::Flap { from, to, step } => {
+                if !(from.is_finite() && to.is_finite() && step.is_finite()) {
+                    return Err(format!("the sweep {from}:{to}:{step} must be made of finite numbers"));
+                }
+                if *step == 0.0 && from != to {
+                    return Err(format!("the sweep {from}:{to} needs a step other than 0"));
+                }
+                if *step != 0.0 && ((to - from) / step).abs() > 100_000.0 {
+                    return Err(format!("the sweep {from}:{to}:{step} has more than 100000 points"));
+                }
+            }
+            Sweep::AlphaList(v) => {
+                if let Some(a) = v.iter().find(|a| !a.is_finite()) {
+                    return Err(format!("{a} is not an angle of attack"));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn is_alpha(&self) -> bool {
         matches!(self, Sweep::Alpha { .. } | Sweep::AlphaList(_))
     }
@@ -209,6 +231,10 @@ impl AnalysisSettings {
     pub fn validate(&self) -> Result<(), String> {
         if self.viscous && !(self.re > 1.0e3 && self.re < 1.0e10) {
             return Err(format!("Reynolds number {} is out of the supported range 1e3..1e10", self.re));
+        }
+        // unused without a boundary layer, but stored with the polar
+        if !(self.re >= 0.0 && self.re.is_finite()) {
+            return Err(format!("{} is not a Reynolds number", self.re));
         }
         if !(0.0..0.95).contains(&self.mach) {
             return Err(format!("Mach {} must be in 0..0.95 (XFoil is a subsonic code)", self.mach));

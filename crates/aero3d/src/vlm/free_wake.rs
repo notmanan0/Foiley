@@ -45,26 +45,36 @@ pub struct WakeSettings {
 }
 
 impl<'a> VlmSystem<'a> {
-    /// Corners of element `j` where its trailing legs start.
-    fn corners(&self, j: usize) -> (Vec3, Vec3) {
-        let pj = &self.lat.mesh.panels[j];
-        if !self.lat.rings {
-            return (pj.va, pj.vb);
+    /// The same lattice with vortex rings, without unit solutions.
+    ///
+    /// A relaxed wake leaves the wing at the trailing edge, so the legs of a
+    /// VLM1 horseshoe must run along its strip to the trailing edge before
+    /// they follow a wake line.  A strip of such horseshoes is a strip of
+    /// rings: the ring circulation is the running sum of the horseshoes'.
+    fn as_rings(&self) -> VlmSystem<'a> {
+        VlmSystem {
+            lat: super::Lattice { rings: true, ..self.lat.clone() },
+            cog: self.cog,
+            unit: Default::default(),
+            unit_velocity: Default::default(),
+            body_segs: self.body_segs.clone(),
+            report: SolveReport::default(),
         }
-        let [la, ta, tb, lb] = pj.nodes;
+    }
+
+    /// Corners of the trailing ring `j` where its trailing legs start.
+    fn corners(&self, j: usize) -> (Vec3, Vec3) {
+        let [la, ta, tb, lb] = self.lat.mesh.panels[j].nodes;
         (ta + (ta - la) * 0.25, tb + (tb - lb) * 0.25)
     }
 
-    /// Velocity of element `j` without its trailing legs, `p` and the result
-    /// in Prandtl-Glauert coordinates.
+    /// Velocity of ring `j` without its trailing legs, `p` and the result in
+    /// Prandtl-Glauert coordinates.
     fn element_core(&self, j: usize, p: Vec3, rc: f64) -> Vec3 {
         let lat = &self.lat;
         let seg = |a: Vec3, b: Vec3| segment(p, lat.pg_point(a), lat.pg_point(b), rc);
         let pj = &lat.mesh.panels[j];
         let (va, vb) = (pj.va, pj.vb);
-        if !lat.rings {
-            return seg(va, vb);
-        }
         match lat.next[j] {
             Some(k) => {
                 let (na, nb) = (lat.mesh.panels[k].va, lat.mesh.panels[k].vb);
@@ -182,6 +192,12 @@ impl<'a> VlmSystem<'a> {
     /// moves, so the matrix without wake legs is factored once and each
     /// iteration is a Sherman-Morrison-Woodbury update of those columns.
     pub fn solve_free_wake(&self, vinf: Vec3, omega: Vec3, ws: &WakeSettings, prog: &Progress) -> Result<RelaxedWake, PlaneError> {
+        if !self.lat.rings {
+            let rings = self.as_rings();
+            let mut sol = rings.solve_free_wake(vinf, omega, ws, prog)?;
+            sol.gamma = rings.lat.bound_circulation(&sol.gamma);
+            return Ok(sol);
+        }
         let mesh = self.lat.mesh;
         let n = mesh.panels.len();
         let dir = vinf.normalized();
@@ -334,6 +350,12 @@ impl<'a> VlmSystem<'a> {
     /// those wake lines, factored once, and its six unit solutions, so that
     /// perturbations about a relaxed reference state superpose.
     pub fn frozen(&self, fw: &FreeWake, prog: &Progress) -> Result<VlmSystem<'a>, PlaneError> {
+        if !self.lat.rings {
+            let mut sys = self.as_rings().frozen(fw, prog)?;
+            sys.unit = std::array::from_fn(|k| sys.lat.bound_circulation(&sys.unit[k]));
+            sys.lat.rings = false;
+            return Ok(sys);
+        }
         let lu = Lu::factor_with(self.wake_matrix(fw), prog)?;
         let mut rhs = unit_rhs(self.cog, &self.body_segs, &self.lat);
         lu.solve_many(&mut rhs);
@@ -358,7 +380,8 @@ mod tests {
 
     /// Unrelaxed wake lines along x are the rigid wake, so the solution, the
     /// loads and the frozen system must equal the rigid ones, with bodies,
-    /// compressibility and ground included.
+    /// compressibility and ground included.  VLM1 with wake lines has its
+    /// horseshoe legs on the strips, so it equals VLM2.
     #[test]
     fn straight_wake_lines_reproduce_the_rigid_wake() {
         let mut plane = crate::geom::Plane::default_plane("flat", "flat");
@@ -366,15 +389,20 @@ mod tests {
         let mesh = build(&plane, &crate::FoilDb::new(), &MeshOptions { allow_missing_foils: true, ..Default::default() }).unwrap();
         let none = Progress::none();
         for ground in [None, Some(0.5)] {
-            let sys = VlmSystem::build_full(&mesh, true, Vec3::X * 0.1, ground, 0.5, &plane.fuses, &none, Diagnostics::Off).unwrap();
+            let build = |rings| VlmSystem::build_full(&mesh, rings, Vec3::X * 0.1, ground, 0.5, &plane.fuses, &none, Diagnostics::Off).unwrap();
+            let (sys, horseshoes) = (build(true), build(false));
             let omega = Vec3::new(0.1, 0.2, -0.1);
             let ws = WakeSettings { max_iter: 0, tol: 1e-6, nseg: 20, relax: 0.5, length: 5.0, c_ref: 0.2 };
             let sol = sys.solve_free_wake(Vec3::X, omega, &ws, &none).unwrap();
             let frozen = sys.frozen(&sol.wake, &none).unwrap();
             let rigid = sys.loads_at(Vec3::X, omega);
+            let sol1 = horseshoes.solve_free_wake(Vec3::X, omega, &ws, &none).unwrap();
+            let frozen1 = horseshoes.frozen(&sol1.wake, &none).unwrap();
             for (what, raw) in [
                 ("relaxed", sys.relaxed_loads(&sol, 1.0, Vec3::X, omega)),
                 ("frozen", frozen.loads_at(Vec3::X, omega)),
+                ("VLM1 relaxed", horseshoes.relaxed_loads(&sol1, 1.0, Vec3::X, omega)),
+                ("VLM1 frozen", frozen1.loads_at(Vec3::X, omega)),
                 ("summed anew", sys.loads(&sys.solve(Vec3::X, omega), Vec3::X, omega)),
             ] {
                 assert!((raw.force - rigid.force).norm() < 1e-9 * rigid.force.norm(), "{what} force, ground {ground:?}");

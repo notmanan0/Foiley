@@ -7,6 +7,7 @@
 //! ETA and a Cancel button, so the window stays responsive at all times.
 
 mod app;
+mod autosave;
 mod body_list;
 mod foil;
 mod jobs_ui;
@@ -20,6 +21,7 @@ use eframe::egui::{self, Color32, RichText};
 use foiley_app::{JobId, JobKind, JobManager, JobOutput, JobStatus, Project};
 use foiley_core::progress::LogLevel;
 use foiley_foil2d::analysis::PointDetail;
+use foiley_foil2d::FoilPolar;
 use foiley_aero3d::provenance::RenamedLabels;
 use foiley_aero3d::{FoilDb, Plane, PlanePolar, PlanePolarDef};
 use std::collections::{HashMap, VecDeque};
@@ -76,11 +78,20 @@ struct ProjectRevision {
 pub struct PolarTarget {
     plane: String,
     renamed: RenamedLabels,
+    /// the foils and 2D polars the run started from (names of that moment):
+    /// a run that first computes 2D polars uses them for its 3D step too
+    inputs: Option<Arc<FoilDb>>,
+    /// cancelled once its 2D polars were done: the 3D step must not start
+    cancelled: bool,
 }
 
 impl PolarTarget {
     pub fn new(plane: &Plane) -> Self {
-        PolarTarget { plane: plane.name.clone(), renamed: RenamedLabels::default() }
+        PolarTarget { plane: plane.name.clone(), renamed: RenamedLabels::default(), inputs: None, cancelled: false }
+    }
+
+    fn with_inputs(plane: &Plane, db: Arc<FoilDb>) -> Self {
+        PolarTarget { inputs: Some(db), ..Self::new(plane) }
     }
 
     fn follow_plane_edit(&mut self, before: &Plane, after: &Plane) {
@@ -122,6 +133,18 @@ pub struct PendingJob {
     id: JobId,
     generation: u64,
     action: Pending,
+    /// foils renamed since the job started: name at the start -> name now
+    foil_names: HashMap<String, String>,
+}
+
+/// Something the user asked for that ends the open project.  When it has
+/// unsaved changes, Studio asks first.
+#[derive(Clone, Debug, PartialEq)]
+enum Leave {
+    New,
+    Open(PathBuf),
+    Recover(autosave::Recovery),
+    Close,
 }
 
 enum IoMsg {
@@ -165,6 +188,25 @@ pub struct App {
     job_generation: u64,
     queued_io: VecDeque<IoTask>,
     autosave_at: Instant,
+    /// this session's autosave (none in headless runs and tests)
+    autosave: Option<autosave::Slot>,
+    /// autosaves of sessions that ended without saving
+    recoveries: Vec<autosave::Recovery>,
+    /// the autosave the open project was recovered from, until it is saved
+    recovered_from: Option<PathBuf>,
+    /// waits for the answer to "save the changes?"
+    leaving: Option<Leave>,
+    /// the user has agreed to close the window
+    closing: bool,
+    /// revision at which a project was asked to be opened
+    opening: Option<u64>,
+    /// the project file and its modification time when last read or written
+    file_stamp: Option<(PathBuf, std::time::SystemTime)>,
+    /// the drag or typing in progress, and the one the last undo step belongs to
+    gesture: Option<u64>,
+    undo_gesture: Option<u64>,
+    gesture_count: u64,
+    gesture_key: (bool, Option<egui::Id>),
     pub details: HashMap<(String, String), Vec<PointDetail>>,
     pub point_detail: Option<PointDetail>,
     bottom_tab: usize,
@@ -209,6 +251,13 @@ impl App {
             app.view3d_gl.lock().unwrap().init(gl);
         }
         app.module = module.unwrap_or(Module::FoilDesign);
+        let temp = std::env::temp_dir();
+        app.recoveries = autosave::leftovers(&temp);
+        app.autosave = autosave::Slot::claim(&temp);
+        if let Some(newest) = app.recoveries.first() {
+            let text = format!("an earlier session ended without saving {}: File > Recover autosave opens it", newest.label());
+            app.notify(text, false);
+        }
         for f in files {
             let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             if ext == "foiley" || ext == "json" {
@@ -217,6 +266,7 @@ impl App {
                     Ok(p) => {
                         app.project = p;
                         app.path = Some(f.clone());
+                        app.stamp_file(&f);
                         app.sel_foil = app.project.foils.first().map(|f| f.name.clone());
                         for q in &app.project.foil_polars {
                             app.fui.visible.insert(q.key());
@@ -230,7 +280,10 @@ impl App {
                 }
             } else {
                 match import_file(&mut app.project, &f) {
-                    Ok(m) => app.notify(format!("imported {m}"), false),
+                    Ok(m) => {
+                        app.dirty = true;
+                        app.notify(format!("imported {m}"), false);
+                    }
                     Err(e) => app.notify(e, true),
                 }
             }
@@ -273,6 +326,17 @@ impl App {
             job_generation: 0,
             queued_io: VecDeque::new(),
             autosave_at: Instant::now(),
+            autosave: None,
+            recoveries: vec![],
+            recovered_from: None,
+            leaving: None,
+            closing: false,
+            opening: None,
+            file_stamp: None,
+            gesture: None,
+            undo_gesture: None,
+            gesture_count: 0,
+            gesture_key: (false, None),
             details: HashMap::new(),
             point_detail: None,
             bottom_tab: 0,
@@ -293,6 +357,37 @@ impl App {
         self.redo.clear();
         self.version.revision += 1;
         self.dirty = true;
+        self.undo_gesture = None;
+    }
+
+    /// `snapshot` for a value changed by a drag or by typing: one undo step
+    /// covers the whole gesture, not each frame of it.
+    fn snapshot_gesture(&mut self) {
+        if self.gesture.is_some() && self.undo_gesture == self.gesture {
+            self.redo.clear();
+            self.version.revision += 1;
+            self.dirty = true;
+        } else {
+            self.snapshot();
+            self.undo_gesture = self.gesture;
+        }
+    }
+
+    /// Number the current drag (button held) or edit (field with the focus).
+    fn track_gesture(&mut self, ctx: &egui::Context) {
+        // the frame of the release still belongs to the drag
+        let held = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let key = (held, if held { None } else { ctx.memory(|m| m.focused()) });
+        if key != self.gesture_key || ctx.input(|i| i.pointer.any_pressed()) {
+            self.gesture_count += 1;
+            self.gesture_key = key;
+        }
+        self.gesture = (key != (false, None)).then_some(self.gesture_count);
+    }
+
+    /// Remember the state of the project file on disk.
+    fn stamp_file(&mut self, path: &Path) {
+        self.file_stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(|t| (path.to_path_buf(), t));
     }
 
     fn foil_db(&mut self) -> Arc<FoilDb> {
@@ -326,6 +421,12 @@ impl App {
             if let Pending::Optimise { meta, .. } = &mut pending.action {
                 meta.follow_foil_rename(old, new);
             }
+            match pending.foil_names.values_mut().find(|name| *name == old) {
+                Some(name) => new.clone_into(name),
+                None => {
+                    pending.foil_names.insert(old.to_owned(), new.to_owned());
+                }
+            }
         }
         self.fui.follow_foil_rename(old, new);
     }
@@ -343,6 +444,7 @@ impl App {
             self.invalidate_preview_inputs();
             self.version.revision += 1;
             self.dirty = true;
+            self.undo_gesture = None;
             self.notify("undone", false);
         }
     }
@@ -354,6 +456,7 @@ impl App {
             self.invalidate_preview_inputs();
             self.version.revision += 1;
             self.dirty = true;
+            self.undo_gesture = None;
         }
     }
 
@@ -384,6 +487,13 @@ impl App {
         let m: String = msg.into();
         self.log.push(LogLine { level: if error { LogLevel::Error } else { LogLevel::Info }, text: m.clone(), job: String::new() });
         self.toast = Some((m, Instant::now(), error));
+    }
+
+    /// What a file just written does not hold of the plane.
+    fn export_notes(&mut self, notes: &[String]) {
+        for n in notes {
+            self.notify(format!("export: {n}"), false);
+        }
     }
 
     /// Write an exported file and report the outcome.
@@ -701,5 +811,119 @@ mod review_regressions {
         app.fui.visible.remove(&a.key());
         assert!(app.fui.visible.contains(&b.key()));
     }
-}
 
+    #[test]
+    fn a_plane_rename_cannot_take_another_planes_polars() {
+        let mut app = app();
+        let mut second = app.project.planes[0].clone();
+        let first = second.name.clone();
+        second.name = format!("{first} 2");
+        app.project.planes.push(second.clone());
+        app.project.plane_polars.push(PlanePolar { plane: first.clone(), name: "T1".into(), ..Default::default() });
+        app.sel_plane = 1;
+        // the name of the first plane is refused, a new one is taken
+        app.edit_active_plane(Plane { name: first.clone(), ..second.clone() });
+        assert_eq!(app.project.planes[1].name, second.name);
+        app.edit_active_plane(Plane { name: "X".into(), ..second });
+        assert_eq!(app.project.planes[1].name, "X");
+        assert_eq!(app.project.plane_polars[0].plane, first, "the rename moved another plane's polar");
+    }
+
+    #[test]
+    fn one_drag_is_one_undo_step() {
+        let mut app = app();
+        let chord = app.project.planes[0].wings[0].sections[0].chord;
+        let set = |app: &mut App, c: f64| {
+            let mut plane = app.project.planes[0].clone();
+            plane.wings[0].sections[0].chord = c;
+            app.edit_active_plane(plane);
+        };
+        app.gesture = Some(1);
+        for k in 1..=60 {
+            set(&mut app, chord + 0.001 * k as f64);
+        }
+        app.gesture = Some(2);
+        set(&mut app, 2.0 * chord);
+        assert_eq!(app.undo.len(), 2);
+        app.undo();
+        app.undo();
+        assert_eq!(app.project.planes[0].wings[0].sections[0].chord, chord);
+        // an added section inside one gesture is a step of its own
+        app.gesture = Some(3);
+        set(&mut app, 1.5 * chord);
+        let mut plane = app.project.planes[0].clone();
+        let copy = plane.wings[0].sections.last().unwrap().clone();
+        plane.wings[0].sections.push(copy);
+        app.edit_active_plane(plane);
+        assert_eq!(app.undo.len(), 2);
+    }
+
+    #[test]
+    fn unsaved_work_is_asked_about_before_it_goes() {
+        let mut app = app();
+        app.leave(Leave::New);
+        assert!(app.leaving.is_none(), "nothing to save, nothing to ask");
+        app.snapshot();
+        app.project.name = "work".into();
+        app.leave(Leave::New);
+        assert_eq!(app.leaving, Some(Leave::New));
+        assert_eq!(app.project.name, "work");
+        app.leave(Leave::Close);
+        assert!(!app.closing);
+    }
+
+    #[test]
+    fn recovered_work_is_unsaved_and_goes_back_to_its_own_file() {
+        let mut app = app();
+        let file = PathBuf::from("foiley_autosave_1.foiley");
+        let origin = PathBuf::from("mine.foiley");
+        app.recoveries = vec![autosave::Recovery { file: file.clone(), origin: Some(origin.clone()), written: std::time::SystemTime::now() }];
+        app.process_io(IoMsg::Loaded { project: app.version.project, result: Ok((Project::new("recovered"), file.clone())) });
+        assert_eq!((app.project.name.as_str(), &app.path, app.dirty), ("recovered", &Some(origin), true));
+        assert_eq!(app.recovered_from, Some(file));
+        assert!(app.recoveries.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_after_the_project_was_replaced() {
+        let mut app = app();
+        let old = app.version;
+        app.replace_project(Project::new("next"), None, false);
+        app.process_io(IoMsg::Saved { version: old, autosave: false, result: Err("disk full".into()) });
+        assert!(app.log.iter().any(|line| line.text.contains("disk full")));
+    }
+
+    #[test]
+    fn polars_follow_a_foil_rename_and_an_edited_foil_drops_them() {
+        let polar = |foil: &foiley_foil2d::Foil| FoilPolar { name: "T1".into(), foil: foil.name.clone(), foil_hash: Some(foil.geom_hash()), viscous: true, points: vec![FoilPoint::default(), FoilPoint { alpha: 2.0, cl: 0.2, ..Default::default() }], ..Default::default() };
+        let mut app = app();
+        let foil = app.project.foils[0].clone();
+        app.track_job(1, Pending::Batch);
+        app.rename_foil(&foil.name, "Root");
+        app.rename_foil("Root", "Root 2");
+        let names = app.pending.remove(0).foil_names;
+        let mut renamed = polar(&foil);
+        app.follow_foil_names(&mut renamed, &names);
+        assert_eq!(renamed.foil, "Root 2");
+        app.apply_output(app.job_generation, "batch", Pending::Batch, JobOutput::Batch(vec![renamed]));
+        assert_eq!(app.project.foil_polars.len(), 1);
+
+        // the other foil is edited while its polar and a chained 3D run are computed
+        let tail = app.project.foils[1].clone();
+        let plane = app.project.planes[0].clone();
+        let start = app.foil_db();
+        app.project.foils[1] = foiley_foil2d::Foil { name: tail.name.clone(), ..foiley_foil2d::Foil::naca("4415").unwrap() };
+        app.apply_output(app.job_generation, "batch", Pending::Batch, JobOutput::Batch(vec![polar(&tail)]));
+        let target = PolarTarget::with_inputs(&plane, start);
+        let inviscid = PlanePolarDef { viscous: false, ..Default::default() };
+        let jobs = app.pending.len();
+        let stopped = PolarTarget { cancelled: true, ..target.clone() };
+        app.apply_output(app.job_generation, "auto", Pending::AutoPolarsThen(Box::new((plane.clone(), inviscid.clone(), stopped))), JobOutput::Batch(vec![]));
+        assert_eq!(app.pending.len(), jobs, "the 3D step started after \"Cancel all\"");
+        app.apply_output(app.job_generation, "auto", Pending::AutoPolarsThen(Box::new((plane, inviscid, target))), JobOutput::Batch(vec![polar(&tail)]));
+        assert_eq!(app.project.foil_polars.len(), 1, "a polar of the earlier shape was stored");
+        assert!(app.log.iter().any(|line| line.text.contains("not stored")));
+        assert!(matches!(app.pending.last().unwrap().action, Pending::PlanePolar(_)), "the 3D step still runs, on the foils it began with");
+        app.jobs.cancel_all();
+    }
+}

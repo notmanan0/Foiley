@@ -93,9 +93,14 @@ impl Ent {
     }
 }
 
+/// Deepest nesting of lists and typed values that is read (real files need
+/// about five levels).
+const MAX_DEPTH: usize = 64;
+
 struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -135,6 +140,15 @@ impl<'a> Lexer<'a> {
         }
     }
     fn value(&mut self) -> Result<Val, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!("STEP: lists nested more than {MAX_DEPTH} deep at byte {}", self.i));
+        }
+        self.depth += 1;
+        let v = self.value_here();
+        self.depth -= 1;
+        v
+    }
+    fn value_here(&mut self) -> Result<Val, String> {
         match self.peek() {
             b'#' => {
                 self.i += 1;
@@ -250,17 +264,51 @@ pub struct StepFile {
     /// (length, angle) scales of the entities of representations whose units
     /// differ from the two above
     local: HashMap<u64, (f64, f64)>,
+    /// records that others refer to and that are not in the file: how many,
+    /// and the lowest number
+    pub missing: Option<(usize, u64)>,
+}
+
+/// Start of the records of the first DATA section at or after byte `from`:
+/// `DATA;`, or `DATA('name',('schema'));` in edition 3 files.
+fn data_section(text: &str, from: usize) -> Option<usize> {
+    text[from..].match_indices("DATA").map(|(k, _)| from + k).find_map(|k| {
+        if text[..k].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let mut lx = Lexer { s: text.as_bytes(), i: k + 4, depth: 0 };
+        if lx.peek() == b'(' {
+            lx.value().ok()?;
+        }
+        lx.expect(b';').ok().map(|()| lx.i)
+    })
 }
 
 impl StepFile {
     pub fn parse(text: &str) -> Result<StepFile, String> {
-        let start = text.find("DATA;").ok_or("not a STEP file (no DATA section)")? + 5;
-        let mut lx = Lexer { s: text.as_bytes(), i: start };
         let mut map = HashMap::new();
+        let mut start = data_section(text, 0).ok_or("not a STEP file (no DATA section)")?;
+        loop {
+            let end = Self::parse_section(text, start, &mut map)?;
+            match data_section(text, end) {
+                Some(next) => start = next,
+                None => break,
+            }
+        }
+        Self::resolve(map)
+    }
+
+    /// Read the records from byte `start` to the end of their section, whose
+    /// position is returned.
+    fn parse_section(text: &str, start: usize, map: &mut HashMap<u64, Ent>) -> Result<usize, String> {
+        let mut lx = Lexer { s: text.as_bytes(), i: start, depth: 0 };
         loop {
             lx.ws();
-            if lx.i >= lx.s.len() || lx.s[lx.i..].starts_with(b"ENDSEC") {
-                break;
+            if lx.i >= lx.s.len() {
+                return Err("the STEP file is cut off: its DATA section has no end (ENDSEC)".into());
+            }
+            if lx.s[lx.i..].starts_with(b"ENDSEC") {
+                return Ok(lx.i);
             }
             if lx.peek() != b'#' {
                 // skip to the next statement
@@ -293,7 +341,22 @@ impl StepFile {
             lx.expect(b';')?;
             map.insert(id, Ent { parts });
         }
-        let mut f = StepFile { ents: map, length_scale: 1.0, angle_scale: 1.0, has_length_unit: false, local: HashMap::new() };
+    }
+
+    /// Find the units and the missing records.
+    fn resolve(map: HashMap<u64, Ent>) -> Result<StepFile, String> {
+        let mut missing = std::collections::BTreeSet::new();
+        for (_, args) in map.values().flat_map(|e| &e.parts) {
+            args.iter().for_each(|v| {
+                v.each_ref(&mut |r| {
+                    if !map.contains_key(&r) {
+                        missing.insert(r);
+                    }
+                })
+            });
+        }
+        let missing = missing.first().map(|&r| (missing.len(), r));
+        let mut f = StepFile { ents: map, length_scale: 1.0, angle_scale: 1.0, has_length_unit: false, local: HashMap::new(), missing };
         let contexts = f.ids_of("GLOBAL_UNIT_ASSIGNED_CONTEXT");
         let length = contexts.iter().find_map(|&c| f.unit_scale(c, "LENGTH_UNIT"));
         f.has_length_unit = length.is_some();

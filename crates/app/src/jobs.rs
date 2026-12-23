@@ -271,6 +271,17 @@ impl Job {
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// `threads` if this computer can reasonably run that many compute threads
+/// (0 = automatic).
+pub fn check_threads(threads: usize) -> Result<usize, String> {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let limit = (4 * cores).max(64);
+    if threads > limit {
+        return Err(format!("--threads {threads} is far more than this computer has ({cores}); give at most {limit}, or 0 for automatic"));
+    }
+    Ok(threads)
+}
+
 pub struct JobManager {
     pool: OnceLock<Arc<rayon::ThreadPool>>,
     jobs: Vec<Arc<Job>>,

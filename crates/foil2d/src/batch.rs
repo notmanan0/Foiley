@@ -21,13 +21,20 @@ pub struct BatchCase {
 }
 
 /// Re values spaced geometrically (typical for polar meshes feeding 3D analyses).
-/// Values are rounded to 1000, so dense lists drop the duplicates that creates.
+/// The ends are kept; values between them are rounded to 1000 (to 3 digits in
+/// lists that start below 20,000), and dense lists drop the duplicates that
+/// creates.
 pub fn re_list_geometric(from: f64, to: f64, count: usize) -> Vec<f64> {
     if count <= 1 || from <= 0.0 || to <= 0.0 {
         return vec![from];
     }
     let r = (to / from).powf(1.0 / (count - 1) as f64);
-    let mut v: Vec<f64> = (0..count).map(|i| (from * r.powi(i as i32) / 1000.0).round() * 1000.0).collect();
+    let round = |v: f64| {
+        let digits = 10f64.powf(v.log10().floor() - 2.0);
+        let step = if from.min(to) < 2e4 { digits.min(1000.0) } else { 1000.0 };
+        (v / step).round() * step
+    };
+    let mut v: Vec<f64> = (0..count).map(|i| if i == 0 { from } else if i == count - 1 { to } else { round(from * r.powi(i as i32)) }).collect();
     v.dedup();
     v
 }
@@ -129,6 +136,8 @@ mod tests {
         assert!(v.windows(2).all(|w| w[1] > w[0]));
         assert_eq!((v[0], *v.last().unwrap()), (5e4, 1e6));
         assert_eq!(re_list_geometric(5e4, 1e6, 40).len(), 40);
+        assert_eq!(re_list_geometric(200.0, 2000.0, 4), [200.0, 431.0, 928.0, 2000.0]);
+        assert_eq!(re_list_geometric(5e4, 4e5, 3), [5e4, 141000.0, 4e5]);
     }
 
     #[test]

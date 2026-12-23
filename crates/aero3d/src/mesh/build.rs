@@ -23,6 +23,76 @@ fn rotate_about(p: Vec3, a: Vec3, axis: Vec3, ang: f64) -> Vec3 {
     a + (p - a).rot_axis(axis, ang)
 }
 
+/// Where a wing leaves the body around its root.
+struct RootTrim {
+    /// first surface of the wing that is meshed
+    surface: usize,
+    /// per chordwise node of that surface: the surface and span fraction at
+    /// which the node's spanwise line leaves the body
+    exits: Vec<(usize, f64)>,
+}
+
+/// Follow the wing's spanwise lines outwards from its root until all of them
+/// have left the body, over as many surfaces as that takes: the surfaces before
+/// that are inside the body.  None if the root is not inside a body.
+/// `nodes(is)` are the chord fractions of surface `is`, `point(is, t, x)` the
+/// camber surface.
+fn trim_root(live: &[usize], nodes: impl Fn(usize) -> Vec<f64>, point: impl Fn(usize, f64, f64) -> Vec3, bodies: &[(crate::geom::FuseSectionCache, (Vec3, Vec3))]) -> Option<RootTrim> {
+    // at most this fraction of a surface is cut off; past it the next one starts at the body
+    const MAX: f64 = 0.9;
+    let (&first, &last) = (live.first()?, live.last()?);
+    for &is in live {
+        let xi = nodes(is);
+        // bounding-box prefilter, then the section test on the root nodes
+        let (cache, _) = bodies.iter().find(|(cache, bb)| {
+            xi.iter().any(|&x| {
+                let p = point(first, 0.0, x);
+                in_box(p, *bb) && inside_body_cached(cache, p)
+            })
+        })?;
+        let inside = |s: usize, t: f64, x: f64| inside_body_cached(cache, point(s, t, x));
+        let exit = |x: f64| -> (usize, f64) {
+            for &s in live.iter().take_while(|&&s| s <= is) {
+                if !inside(s, 0.0, x) {
+                    return (s, 0.0);
+                }
+                let (mut lo, mut hi) = (0.0, MAX);
+                if inside(s, MAX, x) {
+                    if inside(s, 1.0, x) {
+                        continue;
+                    }
+                    (lo, hi) = (MAX, 1.0);
+                }
+                for _ in 0..40 {
+                    let m = 0.5 * (lo + hi);
+                    if inside(s, m, x) {
+                        lo = m;
+                    } else {
+                        hi = m;
+                    }
+                }
+                return (s, hi);
+            }
+            (is, 1.0)
+        };
+        let mut exits: Vec<(usize, f64)> = xi.iter().map(|&x| exit(x)).collect();
+        if is != last && exits.iter().any(|&(s, t)| s == is && t > MAX) {
+            continue;
+        }
+        for e in &mut exits {
+            if e.0 == is {
+                e.1 = e.1.min(MAX);
+            }
+        }
+        // only touching the body
+        if is == first && exits.iter().all(|e| e.1 <= 1e-9) {
+            return None;
+        }
+        return Some(RootTrim { surface: is, exits });
+    }
+    None
+}
+
 /// Build the mesh of a plane.
 pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, PlaneError> {
     plane.validate().map_err(PlaneError::Geometry)?;
@@ -46,99 +116,87 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
         }
         let first_strip = mesh.strips.len();
         let nsurf = wing.sections.len() - 1;
-        let sides: Vec<bool> = if wing.two_sided { vec![true, false] } else { vec![false] };
         let mut flap_counter = 0usize;
-        let mut root_trimmed = false;
-        for &left in &sides {
+        // surface that starts on a body: [right, left] side
+        let mut root_strips = [None; 2];
+        for &left in wing.sides() {
             let frames = wing.frames(left);
-            // surfaces from tip to root for the left side, root to tip for the right
-            let order: Vec<usize> = if left { (0..nsurf).rev().collect() } else { (0..nsurf).collect() };
-            for &is in &order {
+            // surfaces with some span, and the foils at the sections they use
+            let live: Vec<usize> = (0..nsurf).filter(|&is| (wing.sections[is + 1].y - wing.sections[is].y).abs() >= 1e-4).collect();
+            let shapes: Vec<Arc<FoilShape>> = (0..=nsurf)
+                .map(|i| shape(wing.foil(i, left)).or_else(|e| if live.iter().any(|&is| i == is || i == is + 1) { Err(e) } else { Ok(Arc::new(FoilShape::flat_plate())) }))
+                .collect::<Result<_, _>>()?;
+            // point of surface `is` at span fraction t and chord fraction x (which: 0 camber, 1 lower, 2 upper)
+            let surface_point = |is: usize, t: f64, x: f64, which: u8| -> Vec3 {
+                let e = |sh: &FoilShape| match which {
+                    0 => sh.camber_at(x),
+                    1 => sh.lower_at(x),
+                    _ => sh.upper_at(x),
+                };
+                frames[is].point(x, e(&shapes[is])).lerp(frames[is + 1].point(x, e(&shapes[is + 1])), t)
+            };
+            // hinge (x/c, and its height at both sections), chordwise
+            // distribution and first flap panel of a surface, which is split
+            // at the hinge if both foils have one
+            type Chordwise = (Option<(f64, f64, f64)>, Vec<f64>, Option<usize>);
+            let chordwise = |is: usize| -> Chordwise {
                 let s0 = &wing.sections[is];
-                let s1 = &wing.sections[is + 1];
-                if (s1.y - s0.y).abs() < 1e-4 {
-                    continue;
-                }
-                let (fa_name, fb_name) = (wing.foil(is, left).to_string(), wing.foil(is + 1, left).to_string());
-                let (sha, shb) = (shape(&fa_name)?, shape(&fb_name)?);
-                let (fi, fo) = (&frames[is], &frames[is + 1]);
-                // chordwise distribution, split at the hinge if both foils have one
-                let hinge = match (sha.hinge, shb.hinge) {
+                let hinge = match (shapes[is].hinge, shapes[is + 1].hinge) {
                     (Some(a), Some(b)) => Some((0.5 * (a.0 + b.0), a.1, b.1)),
                     _ => None,
                 };
                 let nx = s0.nx.max(1);
-                let (xi, flap_from) = match hinge {
+                match hinge {
                     Some((xh, _, _)) if nx >= 2 && xh > 0.02 && xh < 0.98 => {
                         let nf = (((1.0 - xh) * nx as f64).round() as usize).clamp(1, nx - 1);
                         let nl = nx - nf;
                         let mut v: Vec<f64> = distribution(s0.xdist, nl).into_iter().map(|t| t * xh).collect();
                         v.pop();
                         v.extend(distribution(s0.xdist, nf).into_iter().map(|t| xh + t * (1.0 - xh)));
-                        (v, Some(nl))
+                        (hinge, v, Some(nl))
                     }
-                    _ => (distribution(s0.xdist, nx), None),
-                };
-                let point = |t: f64, x: f64, which: u8| -> Vec3 {
-                    let ea = match which {
-                        0 => sha.camber_at(x),
-                        1 => sha.lower_at(x),
-                        _ => sha.upper_at(x),
-                    };
-                    let eb = match which {
-                        0 => shb.camber_at(x),
-                        1 => shb.lower_at(x),
-                        _ => shb.upper_at(x),
-                    };
-                    fi.point(x, ea).lerp(fo.point(x, eb), t)
-                };
+                    _ => (hinge, distribution(s0.xdist, nx), None),
+                }
+            };
+            let root = if wing.two_sided && !trim_bodies.is_empty() { trim_root(&live, |is| chordwise(is).1, |is, t, x| surface_point(is, t, x, 0), &trim_bodies) } else { None };
+            let start = root.as_ref().map_or(live.first().copied().unwrap_or(0), |r| r.surface);
+            if root.is_some() {
+                root_strips[left as usize] = Some(start);
+            }
+            // surfaces from tip to root for the left side, root to tip for the right
+            let order: Vec<usize> = if left { live.iter().rev().copied().collect() } else { live.clone() };
+            for &is in &order {
+                let s0 = &wing.sections[is];
+                let s1 = &wing.sections[is + 1];
+                let (hinge, xi, flap_from) = chordwise(is);
+                if is < start {
+                    // inside the body; its flap keeps its number
+                    flap_counter += flap_from.is_some() as usize;
+                    continue;
+                }
+                let (fa_name, fb_name) = (wing.foil(is, left).to_string(), wing.foil(is + 1, left).to_string());
+                let (sha, shb) = (&shapes[is], &shapes[is + 1]);
+                let (fi, fo) = (&frames[is], &frames[is + 1]);
+                let point = |t: f64, x: f64, which: u8| surface_point(is, t, x, which);
                 // wing root trimmed on the surface of the body it intersects, node by node
-                let mut troot = vec![0.0; xi.len()];
-                let root_body = if wing.two_sided && is == 0 {
-                    // bounding-box prefilter, then the section test on the root nodes
-                    trim_bodies
-                        .iter()
-                        .find(|(cache, bb)| {
-                            xi.iter().any(|&x| {
-                                let p = point(0.0, x, 0);
-                                in_box(p, *bb) && inside_body_cached(cache, p)
-                            })
-                        })
-                        .map(|(cache, _)| cache)
-                } else {
-                    None
+                let trim = root.as_ref().filter(|r| r.surface == is);
+                let troot: Vec<f64> = match trim {
+                    Some(r) => r.exits.iter().map(|&(s, t)| if s == is { t } else { 0.0 }).collect(),
+                    None => vec![0.0; xi.len()],
                 };
-                if let Some(cache) = root_body {
-                    let inside = |p: Vec3| inside_body_cached(cache, p);
-                    for (l, &x) in xi.iter().enumerate() {
-                        if !inside(point(0.0, x, 0)) {
-                            continue;
-                        }
-                        let (mut lo, mut hi) = (0.0, 0.9);
-                        if inside(point(hi, x, 0)) {
-                            troot[l] = hi;
-                            continue;
-                        }
-                        for _ in 0..40 {
-                            let m = 0.5 * (lo + hi);
-                            if inside(point(m, x, 0)) {
-                                lo = m;
-                            } else {
-                                hi = m;
-                            }
-                        }
-                        troot[l] = hi;
-                    }
-                }
                 let t_in = troot.iter().sum::<f64>() / troot.len().max(1) as f64;
-                if t_in > 1e-9 {
-                    root_trimmed = true;
-                }
                 let rs: Vec<f64> = distribution(s0.ydist, s0.ny.max(1));
                 // orientation: side A = left in plane axes
                 let rs_or: Vec<f64> = if left { rs.iter().rev().cloned().collect() } else { rs.clone() };
                 let ts: Vec<f64> = rs_or.iter().map(|r| t_in + r * (1.0 - t_in)).collect();
-                let grid_of = |which: u8| -> Vec<Vec<Vec3>> { rs_or.iter().map(|&r| xi.iter().enumerate().map(|(l, &x)| point(troot[l] + r * (1.0 - troot[l]), x, which)).collect()).collect() };
+                let grid_of = |which: u8| -> Vec<Vec<Vec3>> {
+                    let node = |r: f64, l: usize, x: f64| match trim.map(|t| t.exits[l]) {
+                        // left the body in an earlier surface: straight on from there
+                        Some((s, t)) if s != is => surface_point(s, t, x, which).lerp(point(1.0, x, which), r),
+                        _ => point(troot[l] + r * (1.0 - troot[l]), x, which),
+                    };
+                    rs_or.iter().map(|&r| xi.iter().enumerate().map(|(l, &x)| node(r, l, x)).collect()).collect()
+                };
                 let mut g = SurfGrid { mid: grid_of(0), low: grid_of(1), up: grid_of(2), xi: xi.clone(), ts: ts.clone(), flap_from };
                 // close the trailing edge
                 let nl = g.xi.len() - 1;
@@ -270,16 +328,16 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                 }
                 // closing patches for thick meshes: tips and open roots
                 if opt.thick {
-                    let is_tip = is == nsurf - 1;
-                    let is_root = is == 0 && (!wing.two_sided || t_in > 0.0 || s0.y > 1e-6);
-                    let root_open_to_fuse = t_in > 1e-9;
+                    let is_tip = live.last() == Some(&is);
+                    let is_root = is == start && (!wing.two_sided || s0.y > 1e-6);
+                    let root_open_to_fuse = trim.is_some();
                     let mut caps: Vec<usize> = Vec::new();
                     // grid column index of the outer / inner side
                     let (outer, inner) = if left { (0, g.ts.len() - 1) } else { (g.ts.len() - 1, 0) };
                     if is_tip {
                         caps.push(outer);
                     }
-                    if is_root && !root_open_to_fuse && (wing.close_inner || !wing.two_sided || s0.y > 1e-6) {
+                    if is_root && !root_open_to_fuse {
                         caps.push(inner);
                     }
                     for c in caps {
@@ -304,16 +362,17 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                 }
             }
         }
-        if root_trimmed && wing.two_sided {
+        if let [Some(right), Some(left)] = root_strips {
             // left side strips run tip -> root, right side root -> tip
-            let ls = (first_strip..mesh.strips.len()).rfind(|&i| mesh.strips[i].left && mesh.strips[i].surf == 0);
-            let rs = (first_strip..mesh.strips.len()).find(|&i| !mesh.strips[i].left && mesh.strips[i].surf == 0);
+            let ls = (first_strip..mesh.strips.len()).rfind(|&i| mesh.strips[i].left && mesh.strips[i].surf == left);
+            let rs = (first_strip..mesh.strips.len()).find(|&i| !mesh.strips[i].left && mesh.strips[i].surf == right);
             if let (Some(l), Some(r)) = (ls, rs) {
                 mesh.carry.push((l, r));
             }
         }
-        mesh.wings.push(WingMesh { name: wing.name.clone(), kind: wing.kind, strips: first_strip..mesh.strips.len() });
+        mesh.wings.push(WingMesh { name: wing.name.clone(), kind: wing.kind, strips: first_strip..mesh.strips.len(), component: 0 });
     }
+    mesh.join_wings();
     mesh.n_wing_panels = mesh.panels.len();
 
     // fuselages: every body, panels tagged with its index

@@ -258,7 +258,7 @@ impl Ctx<'_> {
                     Err(_) => return Ok(self.infeasible(genes, foil, spar_thickness, Vec::new())),
                 };
                 let vals: Vec<f64> = specs.iter().map(|o| o.objective.value(pt.cl, pt.cd, pt.cm, pt.cpmin)).collect();
-                let ok = pt.cd > 0.0 && [pt.cl, pt.cd, pt.cm, pt.cpmin].iter().all(|v| v.is_finite()) && vals.iter().all(|v| v.is_finite());
+                let ok = (pt.cd > 0.0 || !self.s.analysis.viscous) && [pt.cl, pt.cd, pt.cm, pt.cpmin].iter().all(|v| v.is_finite()) && vals.iter().all(|v| v.is_finite());
                 if !ok {
                     return Ok(self.infeasible(genes, foil, spar_thickness, Vec::new()));
                 }

@@ -162,6 +162,7 @@ pub(crate) struct Marcher<'a> {
     lalfa: bool,
     xf: XFoil,
     last_ok: Option<f64>,
+    prog: Progress,
 }
 
 impl<'a> Marcher<'a> {
@@ -170,7 +171,7 @@ impl<'a> Marcher<'a> {
     }
 
     fn from(src: Fresh<'a>, st: &'a AnalysisSettings, re: f64, lalfa: bool) -> Self {
-        let mut m = Marcher { src, st, re, lalfa, xf: XFoil::default(), last_ok: None };
+        let mut m = Marcher { src, st, re, lalfa, xf: XFoil::default(), last_ok: None, prog: Progress::none() };
         m.xf = m.fresh();
         m
     }
@@ -194,12 +195,22 @@ impl<'a> Marcher<'a> {
 
     fn rebuild(&mut self) {
         self.xf = self.fresh();
+        self.xf.cancel = self.prog.clone();
         self.last_ok = None;
+    }
+
+    /// Like [`Marcher::rebuild`], for a recovery attempt: a slow iteration
+    /// may still converge, so it gets all of its iterations.
+    fn rebuild_patient(&mut self) {
+        self.rebuild();
+        self.xf.stall = None;
     }
 
     /// Solve `v` (alpha deg or CL), with recovery.  Returns the point and log notes.
     fn solve(&mut self, v: f64, prog: &Progress) -> Option<FoilPoint> {
         let it = self.st.max_iter;
+        self.prog = prog.clone();
+        self.xf.cancel = prog.clone();
         if let Some(p) = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, v), it) {
             self.last_ok = Some(v);
             return Some(p);
@@ -210,7 +221,10 @@ impl<'a> Marcher<'a> {
         }
         // 1. fresh BL from inviscid solution, more iterations
         self.reset_bl();
-        if let Some(mut p) = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, v), it * 2) {
+        let stall = self.xf.stall.take();
+        let retry = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, v), it * 2);
+        self.xf.stall = stall;
+        if let Some(mut p) = retry {
             p.recovered = true;
             p.recovery = crate::polar::Recovery::ReinitBl;
             prog.debug(format!("recovered {} by re-initialising the boundary layer", self.fmt(v)));
@@ -238,7 +252,7 @@ impl<'a> Marcher<'a> {
             if tries >= 6 || prog.is_cancelled() {
                 break;
             }
-            self.rebuild();
+            self.rebuild_patient();
             let start_ok = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, start), it).is_some();
             if !start_ok {
                 tries += 2;
@@ -271,6 +285,7 @@ impl<'a> Marcher<'a> {
                 if let Some(mut p) = try_solve(&mut self.xf, self.lalfa, eng(self.lalfa, v), it) {
                     p.recovered = true;
                     p.recovery = crate::polar::Recovery::March { substeps: nsub as u32, attempts: tries as u32 };
+                    self.xf.stall = stall;
                     prog.debug(format!("recovered {} by marching in {nsub} sub-steps from {}", self.fmt(v), self.fmt(start)));
                     self.last_ok = Some(v);
                     return Some(p);
@@ -345,6 +360,7 @@ pub fn analyze(foil: &Foil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progres
 /// Like [`analyze`], reusing a pre-paneled and pre-factored [`PreparedFoil`].
 pub fn analyze_with_prepared(foil: &Foil, prepared: &PreparedFoil, st: &AnalysisSettings, sweep: &Sweep, prog: &Progress) -> Result<(FoilPolar, Vec<PointDetail>), FoilError> {
     st.validate().map_err(FoilError::Geometry)?;
+    sweep.validate().map_err(FoilError::Geometry)?;
     crate::set_quiet(true);
     let mut polar = FoilPolar {
         name: st.polar_name(),
@@ -367,6 +383,13 @@ pub fn analyze_with_prepared(foil: &Foil, prepared: &PreparedFoil, st: &Analysis
         nodes: prepared.nodes,
         node_hash: prepared.node_hash,
     };
+    match (st.polar_type, sweep) {
+        (PolarType::FixedAlpha, Sweep::Re { .. }) | (PolarType::FlapSweep, Sweep::Flap { .. }) => {}
+        (PolarType::FixedAlpha, _) => return Err(FoilError::Geometry("a type 4 polar (fixed alpha) needs a sweep of the Reynolds number".into())),
+        (PolarType::FlapSweep, _) => return Err(FoilError::Geometry("a type 6 polar (fixed alpha) needs a sweep of the flap angle".into())),
+        (_, Sweep::Re { .. } | Sweep::Flap { .. }) => return Err(FoilError::Geometry("this sweep kind needs a type 4 (Re) or type 6 (flap) polar".into())),
+        _ => {}
+    }
     let values = sweep.values();
     if values.is_empty() {
         return Ok((polar, vec![]));
@@ -456,9 +479,6 @@ pub fn analyze_with_prepared(foil: &Foil, prepared: &PreparedFoil, st: &Analysis
         }
         _ => {
             let lalfa = sweep.is_alpha();
-            if matches!(sweep, Sweep::Re { .. } | Sweep::Flap { .. }) {
-                return Err(FoilError::Geometry("this sweep kind needs a type 4 (Re) or type 6 (flap) polar".into()));
-            }
             let chunks = march_order(&values, st.from_zero);
             let threads = rayon::current_num_threads();
             let pieces = if st.parallel && total >= 16 { (threads / 2).clamp(1, 8) } else { 1 };
@@ -517,6 +537,12 @@ pub fn analyze_with_prepared(foil: &Foil, prepared: &PreparedFoil, st: &Analysis
     }
     details.sort_by(|a, b| (a.point.alpha + a.point.flap).total_cmp(&(b.point.alpha + b.point.flap)));
     prog.set(1.0);
+    if st.viscous && matches!(st.polar_type, PolarType::FixedLift | PolarType::RubberChord) {
+        let held: Vec<String> = polar.points.iter().filter(|p| p.re >= 99.9 * st.re).map(|p| format!("{:.2}", p.alpha)).collect();
+        if !held.is_empty() {
+            prog.warn(format!("{} / {}: CL is too low for Re(CL) at alpha {}: Re is held at 100 times {:.0} there", foil.name, polar.name, held.join(", "), st.re));
+        }
+    }
     let nf = polar.failed.len();
     if nf > 0 {
         prog.warn(format!("{} / {}: {} of {} points did not converge", foil.name, polar.name, nf, total));
