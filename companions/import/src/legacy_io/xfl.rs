@@ -90,7 +90,8 @@ pub(crate) fn xfl_foil(r: &mut Rd) -> Res<RawFoil> {
     r.bool(w)?; // centre line
     let le_flap = r.bool(w)?;
     let te_flap = r.bool(w)?;
-    let le_angle = Some(r.f64(w)?).filter(|_| le_flap).unwrap_or(0.0);
+    let le_angle = r.f64(w)?; // stored with or without a flap
+    let le_angle = if le_flap { le_angle } else { 0.0 };
     r.skip_f64s(2, w)?; // LE hinge
     let te_angle = r.f64(w)?;
     let xh = r.f64(w)?;
