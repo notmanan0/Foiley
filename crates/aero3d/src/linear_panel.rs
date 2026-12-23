@@ -205,13 +205,20 @@ struct LinearWake {
     /// the strip that sheds it; none for the wake that crosses a body
     strip: Option<usize>,
     wing: usize,
-    /// trailing-edge ends A and B, Prandtl-Glauert coordinates
-    te: [Vec3; 2],
+    /// lines from side A to side B that the circulation is bound on, as other
+    /// surfaces see it, and its share on each; the last one is the trailing
+    /// edge (Prandtl-Glauert coordinates)
+    bound: Vec<([Vec3; 2], f64)>,
+    /// core of its trailing vortices
+    core: f64,
     /// DOFs at endpoints A and B on each side of the TE.
     upper: [usize; 2],
     lower: [usize; 2],
     /// Triangle, with the endpoint (A=0 or B=1) associated with each vertex.
     panels: Vec<(Triangle, [usize; 3])>,
+    /// The sheet between the `bound` lines: triangle, ends as in `panels`, share
+    /// of the circulation bound ahead of it, and whether it is inside a body.
+    inner: Vec<(Triangle, [usize; 3], f64, bool)>,
 }
 
 impl LinearWake {
@@ -221,13 +228,22 @@ impl LinearWake {
     /// becomes a row of vortices that overlap within their cores.
     fn velocity(&self, p: Vec3, ground: Option<f64>) -> [Vec3; 2] {
         const STEPS: usize = 4;
-        let [a, b] = self.te;
-        let core = crate::vlm::foreign_core(b - a);
-        let at = |k: usize| a.lerp(b, k as f64 / STEPS as f64);
+        // bound lines inside a wing or body stay off the skin and need no core
+        let bound_core = if self.bound.len() > 1 { 0.0 } else { self.core };
+        let at = |[a, b]: [Vec3; 2], k: usize| a.lerp(b, k as f64 / STEPS as f64);
+        let (te, _) = *self.bound.last().expect("a wake has a trailing edge");
         let direct = |p: Vec3| {
             let mut v = [Vec3::ZERO; 2];
             for k in 0..=STEPS {
-                let leg = crate::vlm::semi_infinite(p, at(k), Vec3::X, core);
+                // the trailing leg, from the first bound line to infinity
+                let mut leg = crate::vlm::semi_infinite(p, at(te, k), Vec3::X, self.core);
+                let mut ahead = 0.0;
+                for w in self.bound.windows(2) {
+                    ahead += w[0].1;
+                    if ahead > 0.0 {
+                        leg += crate::vlm::segment(p, at(w[0].0, k), at(w[1].0, k), self.core) * ahead;
+                    }
+                }
                 // circulation of step k: (k + 1/2) / STEPS at end B, the rest at A
                 let g = |k: usize| (k as f64 + 0.5) / STEPS as f64;
                 let (mut shed, mut inner) = ([0.0; 2], [0.0; 2]);
@@ -236,9 +252,11 @@ impl LinearWake {
                 }
                 if k < STEPS {
                     shed = [1.0 - g(k), g(k)];
-                    let bound = crate::vlm::segment(p, at(k), at(k + 1), core);
-                    v[0] += bound * shed[0];
-                    v[1] += bound * shed[1];
+                    for &(line, share) in self.bound.iter().filter(|l| l.1 != 0.0) {
+                        let bound = crate::vlm::segment(p, at(line, k), at(line, k + 1), bound_core) * share;
+                        v[0] += bound * shed[0];
+                        v[1] += bound * shed[1];
+                    }
                 }
                 v[0] += leg * (inner[0] - shed[0]);
                 v[1] += leg * (inner[1] - shed[1]);
@@ -381,21 +399,56 @@ impl<'a> LinearPanelSystem<'a> {
             panels
         };
         let edge = |a: Vec3, b: Vec3| [a, b].map(|v| Vec3::new(v.x * inv_b, v.y, v.z));
+        let foreign_core = |a: Vec3, b: Vec3| crate::vlm::foreign_core(b - a);
+        // bound lines (all at the trailing edge `te` without `lines`) and the
+        // sheet between them
+        let bound = |lines: Vec<(Vec3, Vec3, f64)>, te: (Vec3, Vec3), in_body: bool, through: &dyn Fn(usize) -> Option<Vec3>| {
+            if lines.is_empty() {
+                return (vec![(edge(te.0, te.1), 1.0)], Vec::new());
+            }
+            let (mut inner, mut ahead) = (Vec::new(), 0.0);
+            for (l, w) in lines.windows(2).enumerate() {
+                ahead += w[0].2;
+                if let (Some(x), true) = (through(l), ahead > 0.0) {
+                    // one of the lines is a point on the centre line outside the
+                    // body, and the sheet leaves the body at `x`
+                    let first = (w[0].1 - w[0].0).norm() > (w[1].1 - w[1].0).norm();
+                    let ((a, b, _), (c, _, _)) = if first { (w[0], w[1]) } else { (w[1], w[0]) };
+                    for (nodes, side, in_body) in [([a, x, b], [0, 0, 1], true), ([a, c, x], [0, 0, 0], false), ([b, x, c], [1, 1, 1], false)] {
+                        // the order of the nodes of [a, a2, b2, b] above
+                        let (nodes, side) = if first { (nodes, side) } else { ([nodes[0], nodes[2], nodes[1]], [side[0], side[2], side[1]]) };
+                        if let Ok(t) = Triangle::new(&pg_scale(&Panel::tri(nodes[0], nodes[1], nodes[2], PanelKind::Mid, usize::MAX, None))) {
+                            inner.push((t, side, ahead, in_body));
+                        }
+                    }
+                } else if ahead > 0.0 {
+                    let sheet = Panel::quad([w[0].0, w[1].0, w[1].1, w[0].1]);
+                    inner.extend(triangulated(vec![sheet]).into_iter().map(|(t, side)| (t, side, ahead, in_body)));
+                }
+            }
+            (lines.iter().map(|l| (edge(l.0, l.1), l.2)).collect(), inner)
+        };
         let mut wake = Vec::new();
         for w in build_wake(mesh, wake_length, wake_panels, wake_ratio) {
             let s = &mesh.strips[w.strip];
             let upper = trace_dofs(mesh, &w.upper_te, s.te_a, s.te_b)?;
             let lower = trace_dofs(mesh, &w.lower_te, s.te_a, s.te_b)?;
-            wake.push(LinearWake { strip: Some(w.strip), wing: s.wing, te: edge(s.te_a, s.te_b), upper, lower, panels: triangulated(w.panels) });
+            let (bound, inner) = bound(s.bound.clone(), (s.te_a, s.te_b), false, &|_| None);
+            wake.push(LinearWake { strip: Some(w.strip), wing: s.wing, core: foreign_core(s.te_a, s.te_b), bound, upper, lower, panels: triangulated(w.panels), inner });
         }
-        for w in build_carry_wake(mesh, wake_length, wake_panels, wake_ratio) {
+        for (ic, w) in build_carry_wake(mesh, wake_length, wake_panels, wake_ratio).into_iter().enumerate() {
             let shed_by = |strip: usize| wake.iter().find(|w: &&LinearWake| w.strip == Some(strip));
             if let (Some(l), Some(r)) = (shed_by(w.strips.0), shed_by(w.strips.1)) {
                 // from side B of the left root to side A of the right one
                 let (upper, lower) = ([l.upper[1], r.upper[0]], [l.lower[1], r.lower[0]]);
-                let te = [l.te[1], r.te[0]];
+                // The vortices along the roots cancel those of the strips beside
+                // them, as long as they have the same core.
+                let core = 0.5 * (l.core + r.core);
                 let wing = l.wing;
-                wake.push(LinearWake { strip: None, wing, te, upper, lower, panels: triangulated(w.panels) });
+                let (l, r) = (&mesh.strips[w.strips.0], &mesh.strips[w.strips.1]);
+                let lines = l.bound.iter().zip(&r.bound).map(|(l, r)| (l.1, r.0, l.2)).collect();
+                let (bound, inner) = bound(lines, (l.te_b, r.te_a), true, &|k| mesh.through.iter().find(|t| (t.0, t.1) == (ic, k)).map(|t| t.2));
+                wake.push(LinearWake { strip: None, wing, core, bound, upper, lower, panels: triangulated(w.panels), inner });
             }
         }
         let nt = triangles.len();
@@ -458,16 +511,19 @@ impl<'a> LinearPanelSystem<'a> {
                     .iter()
                     .map(|w| {
                         let mut rows = [[0.0; 2]; 3];
-                        if foreign(i, w) {
-                            return rows;
-                        }
-                        for (t, side) in &w.panels {
+                        let foreign = foreign(i, w);
+                        let sheets = w.panels.iter().filter(|_| !foreign).map(|(t, side)| (t, side, 1.0));
+                        // the sheet ahead of the trailing edge is not there: what
+                        // `velocity` adds with it is taken away again (inside a
+                        // body for its own surface, outside for the others)
+                        let ahead = w.inner.iter().filter(|t| foreign != t.3).map(|(t, side, share, _)| (t, side, if foreign { -share } else { *share }));
+                        for (t, side, share) in sheets.chain(ahead) {
                             for sample in tested(i, t) {
                                 let d = t.image_potentials(sample.p, ground, false).1;
                                 for (r, row) in rows.iter_mut().enumerate() {
                                     let wt = sample.weight * sample.basis[r];
                                     for k in 0..3 {
-                                        row[side[k]] += wt * d[k];
+                                        row[side[k]] += wt * d[k] * share;
                                     }
                                 }
                             }
@@ -679,7 +735,7 @@ impl<'a> LinearPanelSystem<'a> {
                 let vt = onset - t.normal * onset.dot(t.normal) + grad[i];
                 // Bernoulli relative to the local onset speed, which includes
                 // the rotation of the body axes
-                let pressure = (v.norm2() - vt.norm2()) / v2 * sample.weight;
+                let pressure = if self.mesh.panels[i].covered { 0.0 } else { 1.0 } * (v.norm2() - vt.norm2()) / v2 * sample.weight;
                 let df = t.normal * (-0.5 * v2 * t.area * pressure);
                 c += pressure;
                 force += df;
@@ -1034,7 +1090,7 @@ mod tests {
             }
             let panels: Vec<_> = faces.iter().map(|&[a, b, c]| Panel::tri(a, b, c, PanelKind::Fuse, usize::MAX, None)).collect();
             let n = panels.len();
-            let m = Mesh { panels, strips: vec![], wings: vec![], flaps: vec![], thick: true, n_wing_panels: 0, carry: vec![] };
+            let m = Mesh { panels, strips: vec![], wings: vec![], flaps: vec![], thick: true, n_wing_panels: 0, carry: vec![], through: vec![], loose_roots: vec![] };
             let sys = LinearPanelSystem::build(&m, Vec3::ZERO, 100.0, 5, 1.1, None, &Progress::none()).unwrap();
             let loads = sys.loads(Vec3::X, Vec3::ZERO);
             let potential =
@@ -1059,5 +1115,37 @@ mod tests {
         assert!(errors[1].0 < 0.5 * errors[0].0 && errors[1].0 < 0.015);
         assert!(errors[1].1 < 0.65 * errors[0].1 && errors[1].1 < 0.05);
         assert!(errors[1].2 < 0.65 * errors[0].2 && errors[1].2 < 0.05);
+    }
+
+    /// The velocity a wake adds on other surfaces is the gradient of the
+    /// potential of its sheets.
+    #[test]
+    fn wake_velocity_is_the_gradient_of_its_sheets() {
+        use crate::geom::{Fuse, Plane};
+        let foil = foiley_foil2d::Foil::naca("2412").unwrap();
+        let mut db = crate::FoilDb::new();
+        db.add_foil(&foil);
+        let mut plane = Plane::default_plane(&foil.name, &foil.name);
+        plane.wings.truncate(1);
+        plane.fuses.push(Fuse::default_pod());
+        let mesh = crate::mesh::build(&plane, &db, &crate::mesh::MeshOptions { thick: true, include_fuse: true, triangulate: true, ..Default::default() }).unwrap();
+        let sys = LinearPanelSystem::build(&mesh, Vec3::ZERO, 20.0, 10, 1.3, None, &Progress::none()).unwrap();
+        let carry = sys.wake.iter().position(|w| w.strip.is_none()).unwrap();
+        for w in [&sys.wake[carry], &sys.wake[0]] {
+            assert!(w.bound.len() > 2);
+            let potential = |p: Vec3| -> f64 {
+                let all = |t: &Triangle| t.potentials(p).1.iter().sum::<f64>();
+                w.panels.iter().map(|(t, _)| all(t)).sum::<f64>() + w.inner.iter().map(|(t, _, share, _)| all(t) * share).sum::<f64>()
+            };
+            let te = w.bound.last().unwrap().0[0];
+            for d in [Vec3::new(-0.05, 0.1, 0.2), Vec3::new(-0.1, -0.2, -0.3)] {
+                let (p, h) = (te + d, 1e-4);
+                let slope = |e: Vec3| (potential(p + e * h) - potential(p - e * h)) / (2.0 * h);
+                let grad = Vec3::new(slope(Vec3::X), slope(Vec3::Y), slope(Vec3::Z));
+                let [a, b] = w.velocity(p, None);
+                println!("{grad:?} {:?}", a + b);
+                assert!((grad - a - b).norm() < 0.02 * grad.norm(), "{grad:?} vs {:?}", a + b);
+            }
+        }
     }
 }

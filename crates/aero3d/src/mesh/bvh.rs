@@ -51,7 +51,7 @@ fn boxes_overlap(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 }
 
 /// Triangles of a panel range (quads split along LA-TB).
-fn panel_tris(panels: &[Panel]) -> Vec<[Vec3; 3]> {
+pub(super) fn panel_tris(panels: &[Panel]) -> Vec<[Vec3; 3]> {
     let mut v = Vec::with_capacity(2 * panels.len());
     for p in panels {
         let [a, b, c, d] = p.nodes;
@@ -157,7 +157,7 @@ fn tris_intersect(a: &[Vec3; 3], b: &[Vec3; 3]) -> bool {
 }
 
 /// Ray-parity test of a point against a (nearly) closed triangulated body.
-fn point_in_tris(p: Vec3, tris: &[[Vec3; 3]], reach: f64) -> bool {
+pub(super) fn point_in_tris(p: Vec3, tris: &[[Vec3; 3]], reach: f64) -> bool {
     // an oblique direction that does not run along mesh lines or out of an open nose / tail
     let dir = Vec3::new(0.2113, 0.9318, 0.2951).normalized();
     let q = p + dir * reach;

@@ -48,7 +48,7 @@ fn naca_23012_full_scale_wing() {
     // Per-method absolute regression limits for this mesh and attached-flow range.
     // The experimental Cm precision is +/-0.003; the solvers have larger errors.
     for (method, cl_limit, cm_limit) in [
-        (Method::Vlm2, 0.020, 0.013),
+        (Method::Vlm2, 0.020, 0.009),
         (Method::PanelP1, 0.065, 0.020),
     ] {
         def.method = method;
@@ -95,10 +95,9 @@ fn naca_0012_wing_with_a_round_fuselage() {
     };
     // Cylinder theory gives 1.07: potential flow has no boundary layer at the
     // junction.  VLM2 gave 1.21 when the body's upwash also reached the wing
-    // inside it, and PanelP1 0.84 to 0.91 when the wing's circulation stopped at
-    // the body.  PanelP1 still moves by some percent with the position of the
-    // trailing edge on the body's panels, which do not meet the wing's edge to edge.
-    for (method, (nx, ny), limit) in [(Method::Vlm2, (4, 11), 0.08), (Method::PanelP1, (6, 12), 0.11)] {
+    // inside it, and PanelP1 0.84 to 1.02 before its panels met the wing's edge
+    // to edge.
+    for (method, (nx, ny), limit) in [(Method::Vlm2, (4, 11), 0.08), (Method::PanelP1, (6, 12), 0.02)] {
         let def = PlanePolarDef { method, viscous: false, range: Range { from: 2.0, to: 2.0, step: 1.0 }, reference: RefDims::Custom { area: 6.0, span: 6.0, chord: 1.0 }, ..Default::default() };
         let cl = |ahead| run_polar(&plane(ahead, nx, ny), &db, &def, &Progress::none(), &|_| {}).unwrap().points[0].cl;
         let alone = cl(None);

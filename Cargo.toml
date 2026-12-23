@@ -5,7 +5,7 @@ exclude = ["companions"]
 resolver = "2"
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 
@@ -22,6 +22,7 @@ faer = { version = "0.24", default-features = false, features = ["std", "rayon"]
 crossbeam-channel = "0.5"
 clap = { version = "4.6", features = ["derive"] }
 quick-xml = "0.42"
+spade = "2.15"
 blake3 = { version = "1.8", default-features = false, features = ["std"] }
 mimalloc = { version = "0.1.52", default-features = false }
 

@@ -682,6 +682,7 @@ mod tests {
             trailing: false,
             leading: false,
             flap: None,
+            covered: false,
         }
     }
 
@@ -839,6 +840,8 @@ mod tests {
             thick: true,
             n_wing_panels: 2,
             carry: vec![],
+            through: vec![],
+            loose_roots: vec![],
         };
         let cache = MeshCache::build(42, &mesh);
 
@@ -913,6 +916,8 @@ mod tests {
             thick: false,
             n_wing_panels: 2,
             carry: vec![],
+            through: vec![],
+            loose_roots: vec![],
         };
         let cache = MeshCache::build(0, &mesh);
         assert_eq!(
@@ -934,6 +939,8 @@ mod tests {
             thick: false,
             n_wing_panels: 1,
             carry: vec![],
+            through: vec![],
+            loose_roots: vec![],
         };
         let mut cam = Camera::default();
         let mut prefs = ViewPrefs::default();

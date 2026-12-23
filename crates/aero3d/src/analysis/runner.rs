@@ -163,15 +163,24 @@ fn check_controls(plane: &Plane, db: &FoilDb, def: &PlanePolarDef) -> Result<(),
     Ok(())
 }
 
-/// What `PanelP1` makes of wings that pass through a body away from their
-/// root (a nacelle, a boom): it does not cut them there.
-fn uncut_wings(plane: &Plane, db: &FoilDb, def: &PlanePolarDef) -> Result<Option<String>, PlaneError> {
-    if def.method != crate::Method::PanelP1 || plane.fuses.is_empty() {
-        return Ok(None);
+/// Warnings about wings that `PanelP1` cannot join to a body: those that pass
+/// through one away from their root (a nacelle, a boom), and roots that do not
+/// lie on it as a whole.
+fn unjoined_wings(plane: &Plane, db: &FoilDb, def: &PlanePolarDef) -> Result<Vec<String>, PlaneError> {
+    if def.method != crate::Method::PanelP1 || plane.fuses.is_empty() || !def.include_fuse {
+        return Ok(vec![]);
     }
-    let pairs = build(plane, db, &mesh_options(def, &HashMap::new(), &HashMap::new()))?.wings_in_bodies(plane);
-    let list: Vec<String> = pairs.iter().map(|&(w, b)| format!("'{}' through '{}'", plane.wings[w].name, plane.fuses[b].name)).collect();
-    Ok((!list.is_empty()).then(|| format!("PanelP1 cuts a wing at a body only at the root of a two-sided wing, not {}: the load there and the total lift are wrong. VLM2 can take a wing through a body", list.join(", "))))
+    let mesh = build(plane, db, &mesh_options(def, &HashMap::new(), &HashMap::new()))?;
+    let list = |pairs: &[(usize, usize)], word: &str| pairs.iter().map(|&(w, b)| format!("'{}' {word} '{}'", plane.wings[w].name, plane.fuses[b].name)).collect::<Vec<_>>().join(", ");
+    let mut out = Vec::new();
+    let through = mesh.wings_in_bodies(plane);
+    if !through.is_empty() {
+        out.push(format!("PanelP1 cuts a wing at a body only at the root of a two-sided wing, not {}: the load there and the total lift are wrong. VLM2 can take a wing through a body", list(&through, "through")));
+    }
+    if !mesh.loose_roots.is_empty() {
+        out.push(format!("PanelP1 could not join {}: the root section has to meet the body in one closed curve. The load there and the total lift can be far off; move the wing or the body, or use VLM2", list(&mesh.loose_roots, "to")));
+    }
+    Ok(out)
 }
 
 /// Run a 3D polar.  Points are streamed to `on_point` as they are computed.
@@ -192,8 +201,8 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
     if mass > 0.0 {
         prog.info(format!("mass {:.3} kg, CoG ({:.4}, {:.4}, {:.4}) m", mass, cog.x, cog.y, cog.z));
     }
-    let uncut = uncut_wings(plane, db, def)?;
-    if let Some(w) = &uncut {
+    let unjoined = unjoined_wings(plane, db, def)?;
+    for w in &unjoined {
         prog.warn(w.clone());
     }
     match def.kind {
@@ -260,7 +269,7 @@ pub fn run_polar(plane: &Plane, db: &FoilDb, def: &PlanePolarDef, prog: &Progres
     for f in &polar.failed {
         prog.warn(f.clone());
     }
-    if let Some(w) = uncut {
+    for w in unjoined {
         polar.points.iter_mut().for_each(|p| p.warnings.push(w.clone()));
     }
     drop_strips(&mut polar);

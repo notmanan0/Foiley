@@ -1,4 +1,5 @@
-use super::bvh::{body_bbox, check_bodies, in_box, inside_body_cached};
+use super::bvh::{body_bbox, check_bodies, in_box, inside_body_cached, panel_tris, point_in_tris};
+use super::joint;
 use super::{FlapInfo, Mesh, MeshOptions, Panel, PanelKind, Strip, WingMesh};
 use crate::foildb::{FoilDb, FoilShape};
 use crate::geom::{Fuse, Plane};
@@ -25,6 +26,7 @@ fn rotate_about(p: Vec3, a: Vec3, axis: Vec3, ang: f64) -> Vec3 {
 
 /// Where a wing leaves the body around its root.
 struct RootTrim {
+    body: usize,
     /// first surface of the wing that is meshed
     surface: usize,
     /// per chordwise node of that surface: the surface and span fraction at
@@ -44,7 +46,7 @@ fn trim_root(live: &[usize], nodes: impl Fn(usize) -> Vec<f64>, point: impl Fn(u
     for &is in live {
         let xi = nodes(is);
         // bounding-box prefilter, then the section test on the root nodes
-        let (cache, _) = bodies.iter().find(|(cache, bb)| {
+        let (body, (cache, _)) = bodies.iter().enumerate().find(|(_, (cache, bb))| {
             xi.iter().any(|&x| {
                 let p = point(first, 0.0, x);
                 in_box(p, *bb) && inside_body_cached(cache, p)
@@ -88,15 +90,96 @@ fn trim_root(live: &[usize], nodes: impl Fn(usize) -> Vec<f64>, point: impl Fn(u
         if is == first && exits.iter().all(|e| e.1 <= 1e-9) {
             return None;
         }
-        return Some(RootTrim { surface: is, exits });
+        return Some(RootTrim { body, surface: is, exits });
     }
     None
+}
+
+/// Panels of a whole body.
+fn body_panels(f: &Fuse) -> Result<Vec<Panel>, PlaneError> {
+    f.validate().map_err(PlaneError::Geometry)?;
+    let mut out = Vec::new();
+    match (f.grid(f.nx, f.nh, false), f.grid(f.nx, f.nh, true)) {
+        (Some(gr), Some(gl)) => {
+            for g in [&gr, &gl] {
+                for i in 0..g.len() - 1 {
+                    // section centre for the outward check
+                    let c: Vec3 = (gr[i].iter().chain(gl[i].iter()).fold(Vec3::ZERO, |a, p| a + *p) + gr[i + 1].iter().chain(gl[i + 1].iter()).fold(Vec3::ZERO, |a, p| a + *p)) / (2.0 * (gr[i].len() + gl[i].len()) as f64);
+                    for k in 0..g[i].len() - 1 {
+                        let (p00, p01, p10, p11) = (g[i][k], g[i][k + 1], g[i + 1][k], g[i + 1][k + 1]);
+                        let mut p = if (p00 - p01).norm() < 1e-12 {
+                            Panel::tri(p00, p10, p11, PanelKind::Fuse, usize::MAX, None)
+                        } else if (p10 - p11).norm() < 1e-12 {
+                            Panel::tri(p00, p10, p01, PanelKind::Fuse, usize::MAX, None)
+                        } else {
+                            Panel::new([p00, p10, p11, p01], PanelKind::Fuse, usize::MAX, None)
+                        };
+                        if p.area < 1e-14 {
+                            continue;
+                        }
+                        // A blunt cap lies in the section-centre plane.
+                        // Orient it away from the interior of the body.
+                        let outward = if (p00.x-p10.x).abs() < 1e-12 && p.normal.x.abs() > 0.999999 {
+                            Vec3::X * (p.centre.x - 0.5 * (g[0][0].x + g.last().unwrap()[0].x))
+                        } else {
+                            p.centre - c
+                        };
+                        if p.normal.dot(outward) < 0.0 {
+                            let [a, b, cc, d] = p.nodes;
+                            p = if p.is_tri() { Panel::tri(a, cc, b, PanelKind::Fuse, usize::MAX, None) } else { Panel::new([d, cc, b, a], PanelKind::Fuse, usize::MAX, None) };
+                        }
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        _ => {
+            for t in f.world_triangles(0, 0) {
+                let p = Panel::tri(t[0], t[1], t[2], PanelKind::Fuse, usize::MAX, None);
+                if p.area > 1e-14 {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Move the inner nodes of a wing surface; the nodes outboard keep their
+/// fractions `rs` of the spanwise lines.
+fn move_root(g: &mut SurfGrid, rs: &[f64], left: bool, [low, mid, up]: &[Vec<Vec3>; 3]) {
+    let outer = if left { 0 } else { rs.len() - 1 };
+    for (grid, ends) in [(&mut g.low, low), (&mut g.mid, mid), (&mut g.up, up)] {
+        let far = grid[outer].clone();
+        for (row, &r) in grid.iter_mut().zip(rs) {
+            for (l, p) in row.iter_mut().enumerate() {
+                *p = ends[l].lerp(far[l], r);
+            }
+        }
+    }
+}
+
+/// See [`Strip::bound`]: strip `k`'s circulation in proportion to the thickness
+/// around the mid surface, so that none of it lies on the skin.
+fn bound_lines(g: &SurfGrid, k: usize) -> Vec<(Vec3, Vec3, f64)> {
+    let n = g.xi.len();
+    let share = |l: usize| {
+        let thickness = |k: usize| (g.up[k][l] - g.low[k][l]).norm();
+        (thickness(k) + thickness(k + 1)) * (g.xi[(l + 1).min(n - 1)] - g.xi[l.saturating_sub(1)])
+    };
+    let mut lines: Vec<_> = (0..n).map(|l| (g.mid[k][l], g.mid[k + 1][l], if l == 0 || l == n - 1 { 0.0 } else { share(l) })).collect();
+    let total: f64 = lines.iter().map(|l| l.2).sum();
+    if total <= 0.0 {
+        return vec![];
+    }
+    lines.iter_mut().for_each(|l| l.2 /= total);
+    lines
 }
 
 /// Build the mesh of a plane.
 pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, PlaneError> {
     plane.validate().map_err(PlaneError::Geometry)?;
-    let mut mesh = Mesh { panels: vec![], strips: vec![], wings: vec![], flaps: vec![], thick: opt.thick, n_wing_panels: 0, carry: vec![] };
+    let mut mesh = Mesh { panels: vec![], strips: vec![], wings: vec![], flaps: vec![], thick: opt.thick, n_wing_panels: 0, carry: vec![], through: vec![], loose_roots: vec![] };
     let shape = |name: &str| -> Result<Arc<FoilShape>, PlaneError> {
         match db.shape(name) {
             Some(s) => Ok(s),
@@ -108,6 +191,14 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
     let trim_bodies: Vec<(crate::geom::FuseSectionCache, (Vec3, Vec3))> =
         if opt.thick && opt.include_fuse { plane.fuses.iter().map(|f| (f.section_cache(), body_bbox(f))).collect() } else { vec![] };
     let mesh_bodies: &[Fuse] = if opt.include_fuse && (opt.thick || opt.fuse_in_thin) { &plane.fuses } else { &[] };
+    let mut bodies = mesh_bodies.iter().map(body_panels).collect::<Result<Vec<_>, _>>()?;
+    // wing roots that meet their body edge to edge (triangle meshes)
+    let mut roots: Vec<joint::Root> = Vec::new();
+    // `(wing, body)` where the wing swallows the end of the body
+    let mut swallowed: Vec<(usize, usize)> = Vec::new();
+    if opt.triangulate {
+        bodies = bodies.into_iter().map(|b| b.into_iter().flat_map(|p| split(p).into_iter().flatten()).collect()).collect();
+    }
 
     for (iw, wing0) in plane.wings.iter().enumerate() {
         let mut wing = wing0.clone();
@@ -159,12 +250,28 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                 }
             };
             let root = if wing.two_sided && !trim_bodies.is_empty() { trim_root(&live, |is| chordwise(is).1, |is, t, x| surface_point(is, t, x, 0), &trim_bodies) } else { None };
+            let joined = opt.triangulate && root.is_some();
             let start = root.as_ref().map_or(live.first().copied().unwrap_or(0), |r| r.surface);
             if root.is_some() {
                 root_strips[left as usize] = Some(start);
             }
+            // axis (a point, a direction) and angle of the deflected flap of a surface
+            let hinge_line = |is: usize, (xh, ya, yb): (f64, f64, f64)| {
+                let at = |s: usize, y: f64| frames[s].point(xh, shapes[s].lower_at(xh) + y * (shapes[s].upper_at(xh) - shapes[s].lower_at(xh)));
+                // hinge points ordered A (left) -> B (right)
+                if left { (at(is + 1, yb), at(is, ya)) } else { (at(is, ya), at(is + 1, yb)) }
+            };
             // surfaces from tip to root for the left side, root to tip for the right
             let order: Vec<usize> = if left { live.iter().rev().copied().collect() } else { live.clone() };
+            // deflections, by surface: the flaps are numbered in this order
+            let mut deflections = vec![None; nsurf];
+            let mut index = flap_counter;
+            for &is in &order {
+                if chordwise(is).2.is_some() {
+                    deflections[is] = opt.elevator.filter(|&(wing, _)| wing == iw).map(|(_, deg)| deg).or_else(|| opt.flaps.get(&(iw, index)).copied());
+                    index += 1;
+                }
+            }
             for &is in &order {
                 let s0 = &wing.sections[is];
                 let s1 = &wing.sections[is + 1];
@@ -175,8 +282,6 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                     continue;
                 }
                 let (fa_name, fb_name) = (wing.foil(is, left).to_string(), wing.foil(is + 1, left).to_string());
-                let (sha, shb) = (&shapes[is], &shapes[is + 1]);
-                let (fi, fo) = (&frames[is], &frames[is + 1]);
                 let point = |t: f64, x: f64, which: u8| surface_point(is, t, x, which);
                 // wing root trimmed on the surface of the body it intersects, node by node
                 let trim = root.as_ref().filter(|r| r.surface == is);
@@ -211,19 +316,16 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                 let mut flap_id = None;
                 let mut strip_flap = 0.0;
                 let mut normal_turn: Option<(Vec3, f64)> = None;
-                if let (Some((xh, ya, yb)), Some(_)) = (hinge, flap_from) {
-                    let ha = fi.point(xh, sha.lower_at(xh) + ya * (sha.upper_at(xh) - sha.lower_at(xh)));
-                    let hb = fo.point(xh, shb.lower_at(xh) + yb * (shb.upper_at(xh) - shb.lower_at(xh)));
-                    // hinge points ordered A (left) -> B (right)
-                    let (h_a, h_b) = if left { (hb, ha) } else { (ha, hb) };
+                if let (Some(h), Some(_)) = (hinge, flap_from) {
+                    let xh = h.0;
+                    let (h_a, h_b) = hinge_line(is, h);
                     let id = mesh.flaps.len();
                     let idx = flap_counter;
                     flap_counter += 1;
                     let side = if left { "left" } else { "right" };
                     mesh.flaps.push(FlapInfo { wing: iw, index: idx, name: format!("{} flap {} ({side})", wing.name, idx + 1), hinge_a: h_a, hinge_b: h_b, left, surf: is, xhinge: xh });
                     flap_id = Some(id);
-                    let deflection = opt.elevator.filter(|&(wing, _)| wing == iw).map(|(_, deg)| deg).or_else(|| opt.flaps.get(&(iw, idx)).copied());
-                    if let Some(d) = deflection {
+                    if let Some(d) = deflections[is] {
                         strip_flap = d;
                         if d.abs() > 1e-9 && opt.flap_normals && !opt.thick {
                             // vortex-lattice model: the sheet stays where it is and
@@ -233,15 +335,64 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                             let axis = (h_b - h_a).normalized();
                             let ang = d * DEG;
                             let ff = g.flap_from.unwrap();
-                            for k in 0..g.ts.len() {
+                            // The flap next to it, where the hinge line bends: at the
+                            // same angle the two would part or overlap at the section
+                            // between them, so both end half way.
+                            let beside = |k: usize| {
+                                let at_inner = (k == 0) != left;
+                                let live_at = live.iter().position(|&s| s == is)?;
+                                let next = if (1..g.ts.len() - 1).contains(&k) {
+                                    None
+                                } else if at_inner {
+                                    live_at.checked_sub(1).map(|i| live[i])
+                                } else {
+                                    live.get(live_at + 1).copied()
+                                }?;
+                                let (h, _, flap) = chordwise(next);
+                                let same = flap.is_some() && deflections[next].is_some_and(|e| (e - d).abs() < 1e-9) && h.is_some_and(|h| (h.0 - xh).abs() < 1e-9);
+                                same.then(|| hinge_line(next, h.unwrap()))
+                            };
+                            let beside: Vec<_> = (0..g.ts.len()).map(beside).collect();
+                            for (k, beside) in beside.into_iter().enumerate() {
                                 for l in ff + 1..g.xi.len() {
-                                    g.mid[k][l] = rotate_about(g.mid[k][l], h_a, axis, ang);
-                                    g.low[k][l] = rotate_about(g.low[k][l], h_a, axis, ang);
-                                    g.up[k][l] = rotate_about(g.up[k][l], h_a, axis, ang);
+                                    for grid in [&mut g.mid, &mut g.low, &mut g.up] {
+                                        let p = grid[k][l];
+                                        grid[k][l] = rotate_about(p, h_a, axis, ang);
+                                        if let Some((a, b)) = beside {
+                                            grid[k][l] = grid[k][l].lerp(rotate_about(p, a, (b - a).normalized(), ang), 0.5);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                // the inner end: on a body, or closed along the centre line
+                let (inner, outer) = if left { (g.ts.len() - 1, 0) } else { (0, g.ts.len() - 1) };
+                let to_centre = wing.two_sided && Some(&is) == live.first() && s0.y.abs() < 1e-9;
+                let mut fill = Vec::new();
+                if let (Some(r), true) = (trim, opt.triangulate) {
+                    let row = |k: usize| [&g.low[k][..], &g.mid[k][..], &g.up[k][..]];
+                    match joint::root_ends(&bodies[r.body], row(inner), row(outer), left, to_centre) {
+                        joint::Meeting::Cut(mut ends) => {
+                            move_root(&mut g, &rs_or, left, &ends.nodes);
+                            fill = std::mem::take(&mut ends.fill);
+                            if left {
+                                mesh.through.extend(ends.through.iter().map(|&(l, p)| (mesh.carry.len(), l, p)));
+                            }
+                            roots.push(ends.root(iw, r.body, left));
+                        }
+                        joint::Meeting::Swallowed(ends) => {
+                            move_root(&mut g, &rs_or, left, &ends);
+                            root_strips[left as usize] = None;
+                            swallowed.push((iw, r.body));
+                        }
+                        joint::Meeting::Unclear => mesh.loose_roots.push((iw, r.body)),
+                    }
+                } else if to_centre && strip_flap != 0.0 && normal_turn.is_none() {
+                    // a flap on a hinge with sweep or dihedral moves away from the centre line
+                    let ends = [&g.low, &g.mid, &g.up].map(|grid| grid[inner].iter().zip(&grid[outer]).map(|(&a, &b)| joint::on_centre(a, b).unwrap_or(a)).collect());
+                    move_root(&mut g, &rs_or, left, &ends);
                 }
                 let flap_from = g.flap_from;
                 let is_flap = move |l: usize| flap_from.map(|f| l >= f).unwrap_or(false);
@@ -290,6 +441,7 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         te_low2: None,
                         te_up2: None,
                         flap_deg: strip_flap,
+                        bound: if joined { bound_lines(&g, k) } else { vec![] },
                     };
                     let push = |mesh: &mut Mesh, nodes: [Vec3; 4], kind: PanelKind, lead: bool, trail: bool, flap: bool| -> usize {
                         let mut p = Panel::new(nodes, kind, iw, Some(strip_id));
@@ -309,6 +461,22 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         for l in 0..nl {
                             let nodes = [g.mid[k][l], g.mid[k][l + 1], g.mid[k + 1][l + 1], g.mid[k + 1][l]];
                             let id = push(&mut mesh, nodes, PanelKind::Mid, l == 0, l == nl - 1, is_flap(l));
+                            if opt.flap_normals {
+                                // Flow along the surface at the control point: the mean line's
+                                // slope there differs from the panel's mean slope.
+                                let (x0, x1) = (g.xi[l], g.xi[l + 1]);
+                                let turn = |s: &FoilShape| {
+                                    let slope = |a: f64, b: f64| ((s.camber_at(b) - s.camber_at(a)) / (b - a)).atan();
+                                    let (x, h) = (x0 + 0.75 * (x1 - x0), 0.1 * (x1 - x0));
+                                    slope(x - h, x + h) - slope(x0, x1)
+                                };
+                                let turn = (1.0 - tm) * turn(&shapes[is]) + tm * turn(&shapes[is + 1]);
+                                if turn != 0.0 {
+                                    let p = &mut mesh.panels[id];
+                                    p.normal = p.normal.rot_axis(p.m, -turn);
+                                    p.l = p.m.cross(p.normal);
+                                }
+                            }
                             st.panels.push(id);
                         }
                     } else {
@@ -322,6 +490,17 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                             let nodes = [g.up[k][l], g.up[k][l + 1], g.up[k + 1][l + 1], g.up[k + 1][l]];
                             let id = push(&mut mesh, nodes, PanelKind::Top, l == 0, l == nl - 1, is_flap(l));
                             st.panels.push(id);
+                        }
+                    }
+                    let inner_strip = k == if left { chord_normals.len() - 1 } else { 0 };
+                    for &(upper, [a, b, c]) in fill.iter().filter(|_| inner_strip) {
+                        let kind = if upper { PanelKind::Top } else { PanelKind::Bot };
+                        let mut p = Panel::tri(a, b, c, kind, iw, Some(strip_id));
+                        if p.normal.dot(st.normal) * if upper { 1.0 } else { -1.0 } < 0.0 {
+                            p = Panel::tri(a, c, b, kind, iw, Some(strip_id));
+                        }
+                        if p.area > 1e-14 {
+                            mesh.panels.push(p);
                         }
                     }
                     st.te_low = st.panels.first().copied().unwrap_or(0);
@@ -377,58 +556,39 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
     mesh.join_wings();
     mesh.n_wing_panels = mesh.panels.len();
 
+    let mut sections = Vec::new();
+    for r in &roots {
+        let f = &plane.fuses[r.body];
+        let axis: Vec<(f64, f64, f64)> = f.axis_stations(60).iter().map(|(p, _)| (p.x, p.y, p.z)).collect();
+        if let Some((body, section)) = joint::join(&bodies[r.body], r, &axis) {
+            bodies[r.body] = body;
+            sections.push((r.body, section));
+        } else {
+            mesh.loose_roots.push((r.wing, r.body));
+        }
+    }
+    for (w, wing) in mesh.wings.iter().enumerate() {
+        let lines = |i: usize| mesh.strips[i].bound.len();
+        if mesh.loose_roots.iter().chain(&swallowed).any(|r| r.0 == w) || mesh.carry.iter().any(|&(l, r)| wing.strips.contains(&l) && lines(l) != lines(r)) {
+            mesh.strips[wing.strips.clone()].iter_mut().for_each(|s| s.bound.clear());
+        }
+    }
+    mesh.loose_roots.dedup();
+    swallowed.dedup();
+    for (w, b) in swallowed {
+        let wing: Vec<Panel> = mesh.panels.iter().filter(|p| p.wing == w).cloned().collect();
+        let (tris, reach) = (panel_tris(&wing), 4.0 * wing.iter().chain(&bodies[b]).map(|p| p.centre.norm()).fold(0.0, f64::max));
+        bodies[b].retain(|p| !point_in_tris(p.centre, &tris, reach));
+    }
+    for (b, s) in sections {
+        bodies[b].extend(s);
+    }
     // fuselages: every body, panels tagged with its index
-    let mut body_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(mesh_bodies.len());
-    for (ib, f) in mesh_bodies.iter().enumerate() {
-        let body_start = mesh.panels.len();
-        f.validate().map_err(PlaneError::Geometry)?;
-        match (f.grid(f.nx, f.nh, false), f.grid(f.nx, f.nh, true)) {
-            (Some(gr), Some(gl)) => {
-                for g in [&gr, &gl] {
-                    for i in 0..g.len() - 1 {
-                        // section centre for the outward check
-                        let c: Vec3 = (gr[i].iter().chain(gl[i].iter()).fold(Vec3::ZERO, |a, p| a + *p) + gr[i + 1].iter().chain(gl[i + 1].iter()).fold(Vec3::ZERO, |a, p| a + *p)) / (2.0 * (gr[i].len() + gl[i].len()) as f64);
-                        for k in 0..g[i].len() - 1 {
-                            let (p00, p01, p10, p11) = (g[i][k], g[i][k + 1], g[i + 1][k], g[i + 1][k + 1]);
-                            let mut p = if (p00 - p01).norm() < 1e-12 {
-                                Panel::tri(p00, p10, p11, PanelKind::Fuse, usize::MAX, None)
-                            } else if (p10 - p11).norm() < 1e-12 {
-                                Panel::tri(p00, p10, p01, PanelKind::Fuse, usize::MAX, None)
-                            } else {
-                                Panel::new([p00, p10, p11, p01], PanelKind::Fuse, usize::MAX, None)
-                            };
-                            if p.area < 1e-14 {
-                                continue;
-                            }
-                            // A blunt cap lies in the section-centre plane.
-                            // Orient it away from the interior of the body.
-                            let outward = if (p00.x-p10.x).abs() < 1e-12 && p.normal.x.abs() > 0.999999 {
-                                Vec3::X * (p.centre.x - 0.5 * (g[0][0].x + g.last().unwrap()[0].x))
-                            } else {
-                                p.centre - c
-                            };
-                            if p.normal.dot(outward) < 0.0 {
-                                let [a, b, cc, d] = p.nodes;
-                                p = if p.is_tri() { Panel::tri(a, cc, b, PanelKind::Fuse, usize::MAX, None) } else { Panel::new([d, cc, b, a], PanelKind::Fuse, usize::MAX, None) };
-                            }
-                            mesh.panels.push(p);
-                        }
-                    }
-                }
-            }
-            _ => {
-                for t in f.world_triangles(0, 0) {
-                    let p = Panel::tri(t[0], t[1], t[2], PanelKind::Fuse, usize::MAX, None);
-                    if p.area > 1e-14 {
-                        mesh.panels.push(p);
-                    }
-                }
-            }
-        }
-        for p in &mut mesh.panels[body_start..] {
-            p.body_id = Some(ib);
-        }
-        body_ranges.push(body_start..mesh.panels.len());
+    let mut body_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(bodies.len());
+    for (ib, body) in bodies.into_iter().enumerate() {
+        let start = mesh.panels.len();
+        mesh.panels.extend(body.into_iter().map(|p| Panel { body_id: Some(ib), ..p }));
+        body_ranges.push(start..mesh.panels.len());
     }
     if opt.thick && body_ranges.len() >= 2 {
         check_bodies(&mesh.panels, &body_ranges, mesh_bodies)?;
@@ -444,45 +604,40 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
     Ok(mesh)
 }
 
-/// Split every quadrilateral into two triangles (LA,TA,TB) + (LA,TB,LB);
-/// the first one keeps the trailing-edge segment.
+/// Split a quadrilateral into two triangles, the one with the trailing-edge
+/// segment first.  Slivers are left out.
+fn split(p: Panel) -> [Option<Panel>; 2] {
+    if p.is_tri() {
+        return [Some(p), None];
+    }
+    // mirror-symmetric split (left/right and upper/lower): the diagonal
+    // goes through the node with the smallest |y| (ties: smallest x, then z)
+    let tol = 1e-9 * p.size.max(1e-12);
+    let key = |v: Vec3| ((v.y.abs() / tol).round() as i64, (v.x / tol).round() as i64, (v.z / tol).round() as i64);
+    let i0 = (0..4).min_by_key(|&i| key(p.nodes[i])).unwrap();
+    let n = |k: usize| p.nodes[(i0 + k) % 4];
+    let ta = Panel::tri(n(0), n(1), n(2), p.kind, p.wing, p.strip);
+    let tb = Panel::tri(n(0), n(2), n(3), p.kind, p.wing, p.strip);
+    // the trailing-edge segment joins nodes 1 and 2 of the quad
+    let has_te = |k0: usize, k1: usize, k2: usize| [k0, k1, k2].iter().filter(|&&k| (i0 + k) % 4 == 1 || (i0 + k) % 4 == 2).count() == 2;
+    let (mut t1, mut t2) = if has_te(0, 1, 2) { (ta, tb) } else { (tb, ta) };
+    for t in [&mut t1, &mut t2] {
+        t.flap = p.flap;
+        t.leading = p.leading;
+        t.body_id = p.body_id;
+    }
+    t1.trailing = p.trailing;
+    [t1, t2].map(|t| (t.area > 1e-14).then_some(t))
+}
+
+/// Split every quadrilateral into triangles.
 fn triangulate(mesh: &mut Mesh) {
     let old = std::mem::take(&mut mesh.panels);
     let mut map: Vec<(usize, Option<usize>)> = Vec::with_capacity(old.len());
     for p in old {
-        if p.is_tri() {
-            map.push((mesh.panels.len(), None));
-            mesh.panels.push(p);
-            continue;
-        }
-        // mirror-symmetric split (left/right and upper/lower): the diagonal
-        // goes through the node with the smallest |y| (ties: smallest x, then z)
-        let tol = 1e-9 * p.size.max(1e-12);
-        let key = |v: Vec3| ((v.y.abs() / tol).round() as i64, (v.x / tol).round() as i64, (v.z / tol).round() as i64);
-        let i0 = (0..4).min_by_key(|&i| key(p.nodes[i])).unwrap();
-        let n = |k: usize| p.nodes[(i0 + k) % 4];
-        let ta = Panel::tri(n(0), n(1), n(2), p.kind, p.wing, p.strip);
-        let tb = Panel::tri(n(0), n(2), n(3), p.kind, p.wing, p.strip);
-        // the first triangle keeps the trailing-edge segment (nodes 1-2 of the quad)
-        let has_te = |k0: usize, k1: usize, k2: usize| [k0, k1, k2].iter().filter(|&&k| (i0 + k) % 4 == 1 || (i0 + k) % 4 == 2).count() == 2;
-        let (mut t1, mut t2) = if has_te(0, 1, 2) { (ta, tb) } else { (tb, ta) };
-        for t in [&mut t1, &mut t2] {
-            t.flap = p.flap;
-            t.leading = p.leading;
-            t.body_id = p.body_id;
-        }
-        t1.trailing = p.trailing;
-        let i1 = mesh.panels.len();
-        let ok1 = t1.area > 1e-14;
-        let ok2 = t2.area > 1e-14;
-        if ok1 {
-            mesh.panels.push(t1);
-        }
-        let i2 = mesh.panels.len();
-        if ok2 {
-            mesh.panels.push(t2);
-        }
-        map.push((if ok1 { i1 } else { i2 }, if ok1 && ok2 { Some(i2) } else { None }));
+        let first = mesh.panels.len();
+        mesh.panels.extend(split(p).into_iter().flatten());
+        map.push((first, (mesh.panels.len() == first + 2).then_some(first + 1)));
     }
     for s in &mut mesh.strips {
         let mut np = Vec::with_capacity(s.panels.len() * 2);

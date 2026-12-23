@@ -107,6 +107,30 @@ fn static_margin_barely_changes_with_the_span_mesh() {
     assert!((panels / b - 1.0).abs() < 0.15, "PanelP1 {panels} vs VLM2 {b}");
 }
 
+/// The flow follows the mean line at the control points, so that a coarse mesh
+/// has the lift and moment of the camber.
+#[test]
+fn camber_does_not_depend_on_the_chordwise_mesh() {
+    let mut db = db();
+    for name in ["4412", "23012"] {
+        let naca = Foil::naca(name).unwrap();
+        db.add_foil(&naca);
+        let foil = naca.name;
+        for method in [Method::Vlm1, Method::Vlm2] {
+            let at = |nx| {
+                let p = plane(vec![wing(vec![sec(0.0, 1.0, &foil, nx, 10), sec(4.0, 1.0, &foil, nx, 10)])]);
+                let o = run_polar(&p, &db, &def(method, 0.0), &Progress::none(), &|_| {}).unwrap().points.remove(0);
+                (o.cl, o.cm)
+            };
+            let (coarse, fine) = (at(6), at(40));
+            println!("{foil} {method:?}: CL {:.4} {:.4}, Cm {:.4} {:.4}", coarse.0, fine.0, coarse.1, fine.1);
+            // with the mean slope of each panel CL was 16% and 10% low on 6 panels
+            assert!((coarse.0 / fine.0 - 1.0).abs() < 0.03, "{foil} {method:?}: CL {} with 6 panels, {} with 40", coarse.0, fine.0);
+            assert!((coarse.1 - fine.1).abs() < 0.006, "{foil} {method:?}: Cm {} with 6 panels, {} with 40", coarse.1, fine.1);
+        }
+    }
+}
+
 #[test]
 fn a_wing_entered_in_two_pieces_is_one_surface() {
     let s = |y| sec(y, 1.0, "0012", 4, 8);
@@ -178,11 +202,11 @@ fn a_body_adds_the_lift_of_the_cylinder_theory() {
             assert!((vlm - theory).abs() < 0.02, "radius {r}, {ny} strips: {vlm} vs {theory}");
         }
     }
-    // 0.95 and 0.96 when the two halves of the wing shed a root vortex each
-    for (r, ny) in [(0.28, 12), (0.28, 20)] {
-        let p1 = body_lift(Method::PanelP1, r, (6, ny), 8);
-        println!("PanelP1 radius {r}, {ny} strips: {p1:.4}");
-        assert!((0.99..1.09).contains(&p1), "radius {r}, {ny} strips: {p1}");
+    // 0.94 to 1.02 when the panels of wing and body did not share their edges
+    for (r, theory, ny, nh) in [(0.12, 1.025, 12, 8), (0.28, 1.056, 9, 8), (0.28, 1.056, 14, 6), (0.28, 1.056, 14, 10), (0.48, 1.087, 12, 8)] {
+        let p1 = body_lift(Method::PanelP1, r, (6, ny), nh);
+        println!("PanelP1 radius {r}, {ny} strips, {nh} panels around: {p1:.4} (theory {theory})");
+        assert!((p1 - theory).abs() < 0.03, "radius {r}, {ny} strips, {nh} panels around: {p1} vs {theory}");
     }
 }
 
@@ -221,7 +245,8 @@ fn a_section_break_inside_the_body_does_not_change_the_trimmed_wing() {
     // and one outside it leaves the root on the body
     let m = mesh(&[0.0, 0.25, 2.0]);
     let root = m.strips.iter().filter(|s| !s.left).map(|s| s.te_a.y).fold(f64::MAX, f64::min);
-    assert!((root - 0.2).abs() < 1e-3, "wing starts at y = {root}");
+    // (on a facet of it, so a little inside the circle)
+    assert!((0.198..0.2001).contains(&root), "wing starts at y = {root}");
 }
 
 #[test]

@@ -59,6 +59,9 @@ pub struct Panel {
     pub trailing: bool,
     pub leading: bool,
     pub flap: Option<usize>,
+    /// body panel inside a wing's root section: no air touches it
+    #[serde(default)]
+    pub covered: bool,
 }
 
 impl Panel {
@@ -76,7 +79,12 @@ impl Panel {
         let va = la + (ta - la) * 0.25;
         let vb = lb + (tb - lb) * 0.25;
         let ctrl = ((la + (ta - la) * 0.75) + (lb + (tb - lb) * 0.75)) * 0.5;
-        Panel { nodes, normal, area, centre, l, m, size, ctrl, va, vb, kind, wing, body_id: None, strip, trailing: false, leading: false, flap: None }
+        Panel { nodes, normal, area, centre, l, m, size, ctrl, va, vb, kind, wing, body_id: None, strip, trailing: false, leading: false, flap: None, covered: false }
+    }
+
+    /// A panel of a sheet that belongs to no surface.
+    pub(crate) fn quad(nodes: [Vec3; 4]) -> Panel {
+        Panel::new(nodes, PanelKind::Mid, usize::MAX, None)
     }
 
     /// A triangular panel (stored with the last node repeated).
@@ -89,7 +97,7 @@ impl Panel {
         m = (m - normal * normal.dot(m)).normalized();
         let l = m.cross(normal);
         let size = (b - a).norm().max((c - b).norm()).max((a - c).norm());
-        Panel { nodes: [a, b, c, c], normal, area, centre, l, m, size, ctrl: centre, va: a, vb: b, kind, wing, body_id: None, strip, trailing: false, leading: false, flap: None }
+        Panel { nodes: [a, b, c, c], normal, area, centre, l, m, size, ctrl: centre, va: a, vb: b, kind, wing, body_id: None, strip, trailing: false, leading: false, flap: None, covered: false }
     }
 
     /// Ends A and B of the line across the panel through `ctrl`.
@@ -154,6 +162,11 @@ pub struct Strip {
     /// flap), from `MeshOptions::flaps`
     #[serde(default)]
     pub flap_deg: f64,
+    /// Lines across the mid surface, from side A to side B, and the share of the
+    /// strip's circulation bound on each, as the other surfaces see it.  Empty
+    /// (all of it at the trailing edge) unless the wing is joined to a body.
+    #[serde(default)]
+    pub bound: Vec<(Vec3, Vec3, f64)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,6 +213,15 @@ pub struct Mesh {
     /// their circulation is carried across the fuselage in the Trefftz plane
     #[serde(default)]
     pub carry: Vec<(usize, usize)>,
+    /// `(index in carry, l, point)`: between lines `l` and `l + 1` of the root
+    /// strips' `bound`, the mid surface goes through the body's skin at the centre
+    /// line, because the wing passes over or under a part of the body
+    #[serde(default)]
+    pub through: Vec<(usize, usize, Vec3)>,
+    /// `(wing, body)` of trimmed roots that do not meet the body edge to edge in
+    /// a triangle mesh, because their section does not lie on it as a whole
+    #[serde(default)]
+    pub loose_roots: Vec<(usize, usize)>,
 }
 
 /// Options for mesh generation.
@@ -231,6 +253,7 @@ pub struct MeshOptions {
 
 mod build;
 mod bvh;
+mod joint;
 
 pub use build::build;
 
