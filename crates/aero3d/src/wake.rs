@@ -108,5 +108,6 @@ fn mesh_panel(nodes: [Vec3; 4], strip: usize) -> Panel {
         trailing: false,
         leading: false,
         flap: None,
+        covered: false,
     }
 }

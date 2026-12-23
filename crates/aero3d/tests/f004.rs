@@ -142,15 +142,18 @@ fn f004_single_body_bit_identical() {
     assert_eq!(quads.carry, vec![(18, 19), (44, 45)]);
     assert!(quads.panels.iter().all(|q| (q.kind == PanelKind::Fuse) == (q.body_id == Some(0))));
     let tris = build(&p, &db, &MeshOptions { triangulate: true, ..thick() }).unwrap();
-    check_hash(&tris, 0x18fdb53e9eb7d4d2, 0x4a00819c4465b19a);
+    // since wing roots are joined to the body
+    check_hash(&tris, 0xde1251af0542aa5c, 0x6f11584d5edf937b);
+    assert!(tris.loose_roots.is_empty());
     assert!(tris.panels.iter().all(|q| (q.kind == PanelKind::Fuse) == (q.body_id == Some(0))));
     let thin = build(&p, &db, &MeshOptions { include_fuse: true, fuse_in_thin: true, ..Default::default() }).unwrap();
     check_hash(&thin, 0x85615dbb11e7c717, 0xc3d39cacfeab2557);
     // Mesh hashes above verify bit-identical multi-body meshing against 10062ce.
-    // The retired constant-doublet panel solver gave CL ~ 0.37897, CDi ~ 0.00405, Cm ~ 0.18864;
-    // PanelP1 (Galerkin linear doublets) stays physically consistent and repeatable across runs.
+    // The pod is slim, so it hardly changes the lift (it was 0.38 when the wing
+    // and the body were not joined).
     let o = run1(&p, &db, &panel_def());
-    assert!((o.cl - 0.3789726).abs() < 0.02, "PanelP1 CL {} out of range", o.cl);
+    let alone = run1(&Plane { fuses: vec![], ..p.clone() }, &db, &panel_def());
+    assert!((o.cl / alone.cl - 1.0).abs() < 0.02, "PanelP1 CL {} with the pod, {} without", o.cl, alone.cl);
     assert!(o.cdi > 0.0 && o.cdi < 0.02, "PanelP1 CDi {} out of range", o.cdi);
     assert!(o.cm.is_finite(), "PanelP1 Cm non-finite");
     let again = run1(&p, &db, &panel_def());

@@ -165,6 +165,21 @@ fn oper_selects_cases_and_forgets_old_results() {
     }
 }
 
+/// AVL's scripts name the file on the line after the command.
+#[test]
+fn output_files_may_be_named_on_the_next_line() {
+    let dir = std::env::temp_dir().join(format!("foiley avl {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).display().to_string();
+    let mut s = session(1.0);
+    let out = script(&mut s, &format!("OPER\nX\nST {}\nST\n{}\nFT\nHM\n\nMODE\nS\n{}\n\n", path("a.st"), path("b.st"), path("b.sys")));
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let (a, b, sys) = (read("a.st"), read("b.st"), read("b.sys"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(a, b);
+    assert!(sys.contains("Control Matrix B") && !out.contains("not recognized"), "{out}");
+}
+
 /// The airspeed has no default: AVL refuses to guess it, too.
 #[test]
 fn modes_need_an_airspeed() {

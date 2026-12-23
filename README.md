@@ -327,15 +327,16 @@ body through its middle, compared with the wing alone:
 
 | Body diameter / span | VLM2 | `PanelP1` | Cylinder theory |
 |---:|---:|---:|---:|
-| 3% | +3% | −4 to −2% | +2.5% |
-| 7% | +7% | 0 to +2% | +5.6% |
+| 3% | +3% | +1% | +2.5% |
+| 7% | +7% | +3 to +4% | +5.6% |
+| 12% | +10% | +7% | +8.7% |
 
-The ranges of `PanelP1` are over its meshes: the panels of the wing and the body
-do not meet edge to edge, so the lift near the root depends on where the wing
-ends on the body's panels. Both methods leave out the boundary layer (see the
-wind tunnel comparison below). `PanelP1` cuts a wing at a body only at the root
-of a two-sided wing. It warns when a wing passes through a nacelle further out;
-VLM2 can take a wing through a body anywhere.
+`PanelP1` joins the wing's root to the body edge to edge, also where a high or
+low wing passes partly over or under the body, so its lift hardly depends on the
+mesh. Both methods leave out the boundary layer (see the wind tunnel comparison
+below). `PanelP1` cuts a wing at a body only at the root of a two-sided wing. It
+warns when a wing passes through a nacelle further out, or when a root does not
+meet the body in one closed curve; VLM2 can take a wing through a body anywhere.
 
 Viscous drag is interpolated between the 2D polars in log Re and log CD (skin
 friction and total drag are close to power laws of Re). Against withheld polars
@@ -396,7 +397,7 @@ per half-wing. [NACA Report 530, Figure 4 and Table VI](https://ntrs.nasa.gov/ci
 
 | Method | Max. absolute CL error | Max. absolute Cm error |
 |---|---:|---:|
-| VLM2 | 0.0162 | 0.0119 |
+| VLM2 | 0.0185 | 0.0076 |
 | `PanelP1` | 0.0616 | 0.0178 |
 
 The measured Cm values in this sample range from −0.008 to −0.005, with a
@@ -414,7 +415,7 @@ along the chord. Its shape between the ends is approximate here.
 |---|---:|---:|
 | Tunnel | 1.01 | 1.06 |
 | VLM2 | 1.08 | 1.09 |
-| `PanelP1` | 0.92 | 1.02 |
+| `PanelP1` | 1.02 | 1.05 |
 
 Run both comparisons with
 `cargo test --release -p foiley-aero3d --test wind_tunnel -- --nocapture`.
@@ -453,25 +454,31 @@ an AVL executable:
 python bench/compare_avl.py --foiley target/release/foiley.exe --avl path/to/avl352.exe
 ```
 
-The table compares the flapped aircraft fixture at Foiley's trim, 9.168° angle
-of attack and 5.678 m/s, with zero sideslip and zero elevator. AVL uses the
+The table compares the flapped aircraft fixture at Foiley's trim, 10.535° angle
+of attack and 5.322 m/s, with zero sideslip and zero elevator. AVL uses the
 exported geometry and mass properties. Both calculations are inviscid.
 
 | Stability-axis quantity | Foiley VLM1 | AVL 3.52 | Foiley's AVL port |
 |---|---:|---:|---:|
-| Pitching moment, Cm | 0 | −0.00758 | −0.00763 |
-| Roll damping, Clp | −0.58911 | −0.57809 | −0.57809 |
-| Pitch damping, Cmq | −13.53825 | −13.58881 | −13.58882 |
-| Yaw damping, Cnr | −0.04340 | −0.04215 | −0.04215 |
-| Yawing moment due to roll rate, Cnp | −0.09353 | −0.08848 | −0.08847 |
-| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.45014 | −0.41310 | −0.43490 |
+| Pitching moment, Cm | 0 | −0.01536 | −0.01540 |
+| Roll damping, Clp | −0.58366 | −0.57293 | −0.57293 |
+| Pitch damping, Cmq | −13.48454 | −13.53411 | −13.53412 |
+| Yaw damping, Cnr | −0.04601 | −0.04453 | −0.04453 |
+| Yawing moment due to roll rate, Cnp | −0.10640 | −0.09980 | −0.09980 |
+| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.39242 | −0.36030 | −0.37930 |
+
+The static margin of this aircraft is small, so the difference in Cm is worth
+about 2.7° of trim angle. AVL smooths the wing's vortices over a wider core
+where they pass the tail. Foiley's own trim angle still rises, from 10.5° to
+11.4° with twice the strips along the span and 11.8° with six times: refine the
+mesh when the trim of such an aircraft matters.
 
 All three count the air that moves with the surfaces: it adds to the mass and the
 moments of inertia, which matters for light aircraft. On this one it slows the
-roll mode from −13.6 to −11.0 per second. AVL takes the moments of that air about
+roll mode by 19%. AVL takes the moments of that air about
 the origin of the drawing instead of the centre of gravity, so its result changes
 when the same aircraft is drawn from another origin. With the centre of gravity
-at the origin AVL gives −0.4349 in the last row, as the port does for any origin.
+at the origin AVL gives −0.3793 in the last row, as the port does for any origin.
 The remaining 3.5% comes from the panels at the hinge: with twice as many along
 the chord VLM1 is 1.3% above AVL. AVL does not reduce gravity by the mass of the
 air; Foiley's T7 does, as the air has no weight of its own.
@@ -495,6 +502,9 @@ these numbers. Known differences:
 * The modes, by the origin described above: for `bd.avl` the port gives a short
   period of −11.11 ± 4.31i and a Dutch roll of −1.52 ± 3.20i, AVL
   −10.92 ± 4.19i and −1.51 ± 3.20i.
+* A command such as `ST` prints to the screen when the next line is not a file
+  name. AVL takes any next line as the name; the port only one with a dot or a
+  slash in its first word.
 * A missing foil file is an error in the port; AVL continues with a flat plate.
 
 The rates for these coefficient derivatives are normalized by b/(2V)

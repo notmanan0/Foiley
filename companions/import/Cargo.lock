@@ -422,7 +422,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "foiley-aero3d"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "foiley-core",
  "foiley-foil2d",
@@ -430,11 +430,12 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "spade",
 ]
 
 [[package]]
 name = "foiley-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "foiley-aero3d",
  "foiley-core",
@@ -446,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "blake3",
  "faer",
@@ -457,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-foil2d"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "foiley-core",
  "rayon",
@@ -466,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "foiley-import"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "clap",
  "foiley-aero3d",
