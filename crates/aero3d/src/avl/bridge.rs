@@ -31,7 +31,7 @@ pub fn plane_to_avl(plane: &Plane, db: &FoilDb, mach: f64, ground_height: Option
         cdp: 0.0,
         surfaces: Vec::new(),
         bodies: Vec::new(),
-        foil_files: std::collections::BTreeMap::new(),
+        ..Default::default()
     };
 
     // Export all wing foils into `ac.foil_files` (Selig TE->LE->TE order from FoilShape)
@@ -52,79 +52,74 @@ pub fn plane_to_avl(plane: &Plane, db: &FoilDb, mach: f64, ground_height: Option
         if wing.sections.len() < 2 {
             continue;
         }
-        let frames = wing.frames(false);
         let nx = wing.sections[0].nx.max(1);
         let cspace = spacing_to_avl(wing.sections[0].xdist);
-        let mut sections = Vec::with_capacity(wing.sections.len());
-        let mut ctrl_name_base = match wing.kind {
+        let mut control = match wing.kind {
             crate::WingKind::Elevator => "elevator",
             crate::WingKind::Fin => "rudder",
             crate::WingKind::Main => "aileron",
             crate::WingKind::Other => "flap",
         }
         .to_string();
-        if wi > 0 && ctrl_name_base == "flap" {
-            ctrl_name_base = format!("flap{wi}");
+        if wi > 0 && control == "flap" {
+            control = format!("flap{wi}");
         }
-        let sgn_dup = match wing.kind {
-            crate::WingKind::Main => -1.0,
-            _ => 1.0,
-        };
-
-        for (si, s) in wing.sections.iter().enumerate() {
-            let fr = &frames[si];
-            let le = fr.le();
-            let foil_name = wing.foil(si, false).to_string();
-            let foil = if ac.foil_files.contains_key(&foil_name) {
-                SectionFoil::File { path: foil_name.clone(), x1: 0.0, x2: 1.0 }
-            } else {
-                SectionFoil::Flat
-            };
-            let mut controls = Vec::new();
-            if let Some(sh) = db.shape(&foil_name) {
-                if let Some((xh, _)) = sh.hinge {
+        let sgn_dup = if wing.kind == crate::WingKind::Main { -1.0 } else { 1.0 };
+        // A mirrored wing is one duplicated surface, any other two-sided wing
+        // two surfaces of one component.
+        let mirrored = wing.halves_mirror();
+        let sides: &[bool] = if mirrored { &[false] } else { wing.sides() };
+        for &left in sides {
+            let frames = wing.frames(left);
+            let n = wing.sections.len();
+            let section = |si: usize| {
+                let s = &wing.sections[si];
+                // listed from left to right; the strips of an entry reach to the next one
+                let strips = if left { &wing.sections[si.saturating_sub(1)] } else { s };
+                let sspace = spacing_to_avl(strips.ydist);
+                let fr = &frames[si];
+                let le = fr.le();
+                let foil_name = wing.foil(si, left).to_string();
+                let mut controls = Vec::new();
+                if let Some((xh, _)) = db.shape(&foil_name).and_then(|sh| sh.hinge) {
                     if xh > 0.02 && xh < 0.98 {
-                        controls.push(ControlSpec {
-                            name: ctrl_name_base.clone(),
-                            gain: 1.0,
-                            x_hinge: xh,
-                            hinge_vec: Vec3::ZERO,
-                            sgn_dup,
-                        });
+                        let gain = if left && wing.two_sided { sgn_dup } else { 1.0 };
+                        controls.push(ControlSpec { name: control.clone(), gain, x_hinge: xh, hinge_vec: Vec3::ZERO, sgn_dup });
                     }
                 }
-            }
-            sections.push(AvlSection {
-                xle: le.x,
-                yle: le.y,
-                zle: le.z,
-                chord: s.chord,
-                ainc_deg: s.twist + wing.ry,
-                nspan: Some(s.ny.max(1)),
-                sspace: Some(spacing_to_avl(s.ydist)),
-                foil,
-                claf: 1.0,
+                AvlSection {
+                    xle: le.x,
+                    yle: le.y,
+                    zle: le.z,
+                    chord: s.chord,
+                    ainc_deg: wing.incidence(si, fr),
+                    nspan: Some(strips.ny.max(1)),
+                    // one-ended spacings run the other way on the left half
+                    sspace: Some(if left && sspace.abs() == 2.0 { -sspace } else { sspace }),
+                    foil: if ac.foil_files.contains_key(&foil_name) { SectionFoil::File { path: foil_name, x1: 0.0, x2: 1.0 } } else { SectionFoil::Flat },
+                    claf: 1.0,
+                    cdcl: None,
+                    controls,
+                    designs: Vec::new(),
+                }
+            };
+            let sections: Vec<AvlSection> = if left { (0..n).rev().map(section).collect() } else { (0..n).map(section).collect() };
+            ac.surfaces.push(AvlSurface {
+                name: wing.name.clone(),
+                nchord: nx,
+                cspace,
+                nspan: None,
+                sspace: None,
+                component: wi + 1,
+                y_duplicate: mirrored.then_some(wing.position.y),
+                transforms: Vec::new(),
+                no_wake: false,
+                no_albe: false,
+                no_load: false,
                 cdcl: None,
-                controls,
-                designs: Vec::new(),
+                sections,
             });
         }
-        let y_duplicate = if wing.two_sided { Some(wing.position.y) } else { None };
-        ac.surfaces.push(AvlSurface {
-            name: wing.name.clone(),
-            nchord: nx,
-            cspace,
-            nspan: None,
-            sspace: None,
-            component: wi + 1,
-            y_duplicate,
-            transforms: Vec::new(),
-            no_wake: false,
-            no_albe: false,
-            no_load: false,
-            cdcl: None,
-            sections,
-        });
     }
 
     for (fi, fuse) in plane.fuses.iter().enumerate() {
@@ -143,6 +138,7 @@ pub fn plane_to_avl(plane: &Plane, db: &FoilDb, mach: f64, ground_height: Option
             transforms: vec![SurfaceTransform::Translate(Vec3::new(0.0, axis.y, axis.z))],
             bfile: String::new(),
             profile,
+            camber: Vec::new(),
         });
     }
 

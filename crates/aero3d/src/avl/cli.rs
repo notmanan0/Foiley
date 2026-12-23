@@ -1,15 +1,16 @@
 //! Interactive & scriptable AVL 3.52 menu interpreter (`foiley avl`).
 //! Supports piped AVL scripts and interactive sessions:
 //! Top menu: `LOAD`, `MASS`, `CASE`, `MSET`, `OPER`, `MODE`, `TIME`, `QUIT`.
-//! OPER menu: `A`, `B`, `R`, `P`, `Y`, `D1..Dn`, `M`, `X`, `FT`, `FN`, `FS`, `FE`, `FB`, `ST`, `SB`, `HM`, `VM`, `+`, `-`, `S`.
-//! MODE menu: `N`, `S`, `W`, `EIG`, `SYS`.
+//! OPER menu: `A`, `B`, `R`, `P`, `Y`, `D1..Dn`, `M`, `X`, `FT`, `FN`, `FS`, `FE`, `FB`, `ST`, `SB`, `HM`, `VM`, `+`, `-`,
+//! and the number of a run case to select it.
+//! MODE menu: `N`, `S`, `EIG`, `SYS`, or the number of a run case.
 
 use crate::avl::dynamics::{build_dynamics, simulate_12state, AvlDynamics};
 use crate::avl::lattice::AvlLattice;
 use crate::avl::model::*;
 use crate::avl::oper::{compute_derivatives, solve_run_case, AvlDerivatives};
 use crate::avl::output::*;
-use crate::avl::parse::{parse_avl, parse_mass, parse_run};
+use crate::avl::parse::{parse_avl, parse_mass, parse_run_from};
 use crate::avl::solver::{AvlSolution, AvlState, AvlSystem};
 use foiley_core::Progress;
 use std::io::{BufRead, Write};
@@ -37,6 +38,8 @@ pub struct AvlSession {
     pub last_derivs: Option<AvlDerivatives>,
     pub last_dyn: Option<AvlDynamics>,
     pub base_dir: Option<PathBuf>,
+    /// What the files loaded so far contain that was not used
+    pub notes: Vec<String>,
     menu: Menu,
 }
 
@@ -53,6 +56,7 @@ impl Default for AvlSession {
             last_derivs: None,
             last_dyn: None,
             base_dir: None,
+            notes: Vec::new(),
             menu: Menu::Top,
         }
     }
@@ -67,14 +71,15 @@ impl AvlSession {
         Ok(())
     }
 
-    /// Analyse `ac` from now on; the current run case takes its Mach number,
-    /// profile drag and moment reference.
+    /// Analyse `ac` from now on; the run cases take its Mach number, profile
+    /// drag and moment reference.
     pub fn set_aircraft(&mut self, ac: AvlAircraft) {
-        if let Some(c) = self.cases.get_mut(self.cur_case) {
+        for c in &mut self.cases {
             c.mach = ac.mach;
             c.cdp = ac.cdp;
             c.cog = ac.ref_xyz;
         }
+        self.notes.extend(ac.warnings.iter().cloned());
         self.aircraft = Some(ac);
         self.system = None;
         self.forget_results();
@@ -90,6 +95,7 @@ impl AvlSession {
     pub fn load_mass_file(&mut self, path: &Path) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let m = parse_mass(&text)?;
+        self.notes.extend(m.warnings.iter().map(|w| format!("{}: {w}", path.display())));
         self.mass = Some(m);
         self.apply_mass_to_cases();
         Ok(())
@@ -97,26 +103,55 @@ impl AvlSession {
 
     pub fn load_run_file(&mut self, path: &Path) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let cases = parse_run(&text)?;
-        if !cases.is_empty() {
-            self.cases = cases;
-            self.cur_case = 0;
-            self.forget_results();
+        // a case starts from the geometry file's header and the mass file
+        let mut base = [RunCase::default()];
+        if let Some(ac) = &self.aircraft {
+            (base[0].mach, base[0].cdp, base[0].cog) = (ac.mach, ac.cdp, ac.ref_xyz);
         }
+        self.apply_mass(&mut base);
+        let (cases, warnings) = parse_run_from(&text, &base[0]);
+        if cases.is_empty() {
+            return Err(format!("{}: no run cases", path.display()));
+        }
+        self.notes.extend(warnings.iter().map(|w| format!("{}: {w}", path.display())));
+        self.cases = cases;
+        self.cur_case = 0;
+        self.forget_results();
         Ok(())
     }
 
     pub fn apply_mass_to_cases(&mut self) {
-        let Some(ref m) = self.mass else { return };
+        let mut cases = std::mem::take(&mut self.cases);
+        self.apply_mass(&mut cases);
+        self.cases = cases;
+        self.forget_results();
+    }
+
+    /// Mass properties of the `.mass` file; the centre of gravity goes into
+    /// the length unit of the geometry.
+    fn apply_mass(&self, cases: &mut [RunCase]) {
+        let Some(m) = &self.mass else { return };
         let l = m.lumped();
-        for c in &mut self.cases {
+        for c in cases {
+            c.lunit = if m.lunit > 0.0 { m.lunit } else { 1.0 };
             c.mass = l.mass;
-            c.cog = l.cog;
+            c.cog = l.cog / c.lunit;
             c.gravity = m.gravity;
             c.density = m.density;
             c.inertia = Some(l);
         }
-        self.forget_results();
+    }
+
+    /// Work with run case `n` (from 1) from now on.
+    pub fn select_case(&mut self, n: usize) -> Result<(), String> {
+        if n == 0 || n > self.cases.len() {
+            return Err(format!("run case {n} does not exist; there are {}", self.cases.len()));
+        }
+        if self.cur_case != n - 1 {
+            self.cur_case = n - 1;
+            self.forget_results();
+        }
+        Ok(())
     }
 
     fn ensure_system(&mut self) -> Result<(), String> {
@@ -164,7 +199,9 @@ impl AvlSession {
     /// Flight dynamics of the current run case, in `last_dyn`; needs its mass
     /// and moments of inertia.
     pub fn ensure_dynamics(&mut self) -> Result<(), String> {
-        self.ensure_derivs()?;
+        if self.last_state.is_none() {
+            self.execute_current()?;
+        }
         if self.last_dyn.is_none() {
             let sys = self.system.as_ref().unwrap();
             let case = &self.cases[self.cur_case];
@@ -172,9 +209,7 @@ impl AvlSession {
                 .inertia
                 .or_else(|| self.mass.as_ref().map(|m| m.lumped()))
                 .ok_or("MODE needs moments of inertia: load a .mass file, or a .run file with Ixx, Iyy and Izz")?;
-            let sol = self.last_sol.as_ref().unwrap();
-            let derivs = self.last_derivs.as_ref().unwrap();
-            self.last_dyn = Some(build_dynamics(sys, case, mass, sol, derivs)?);
+            self.last_dyn = Some(build_dynamics(sys, case, mass, self.last_state.as_ref().unwrap())?);
         }
         Ok(())
     }
@@ -185,7 +220,11 @@ impl AvlSession {
         let _ = writeln!(out, "  FOILEY AVL (AVL 3.52 compatible, Rust multithreaded)");
         let _ = writeln!(out, " ===================================================");
         let mut lines = reader.lines();
-        while let Some(Ok(raw)) = lines.next() {
+        loop {
+            for note in self.notes.drain(..) {
+                let _ = writeln!(out, " ** {note}");
+            }
+            let Some(Ok(raw)) = lines.next() else { break };
             let line = raw.trim();
             if line.is_empty() {
                 self.menu = if self.menu == Menu::Params { Menu::Oper } else { Menu::Top };
@@ -210,16 +249,17 @@ impl AvlSession {
                 }
                 Ok(())
             };
-            let apply_constraint = |case: &mut RunCase, var: TrimVar, rest: &[&str]| {
-                if rest.len() >= 2 {
-                    if let Ok(val) = rest[1].parse::<f64>() {
-                        if let Some(con) = parse_constraint_code(&rest[0].to_ascii_uppercase(), val) {
-                            case.constraints.retain(|(v, _)| v != &var);
-                            case.constraints.push((var, con));
-                        }
-                    }
+            // a number selects a run case; at the top it answers a prompt of AVL's
+            if self.menu != Menu::Top {
+                if let Ok(n) = cmd.parse::<usize>() {
+                    let said = match self.select_case(n) {
+                        Ok(()) => format!("Run case {n}: {}", self.cases[self.cur_case].name),
+                        Err(e) => e,
+                    };
+                    let _ = writeln!(out, " {said}");
+                    continue;
                 }
-            };
+            }
 
             match self.menu {
                 Menu::Top => match cmd.as_str() {
@@ -271,33 +311,32 @@ impl AvlSession {
                         };
                         emit(&mut out, &rest, Some(&cmd), &txt)?;
                     }
-                    "A" | "B" | "R" | "P" | "Y" => {
-                        let var = match cmd.as_str() {
-                            "A" => TrimVar::Alpha,
-                            "B" => TrimVar::Beta,
-                            "R" => TrimVar::Pb2V,
-                            "P" => TrimVar::Qc2V,
-                            _ => TrimVar::Rb2V,
-                        };
-                        apply_constraint(&mut self.cases[self.cur_case], var, &rest);
-                    }
                     "M" if rest.is_empty() => self.menu = Menu::Params,
-                    "M" => set_parameter(&mut self.cases[self.cur_case], &rest),
+                    "M" => self.set_parameter(&rest, &mut out),
                     "+" => {
                         let c = self.cases[self.cur_case].clone();
                         self.cases.push(c);
                         self.cur_case = self.cases.len() - 1;
+                        self.forget_results();
                     }
-                    other if other.starts_with('D') && other[1..].parse::<usize>().is_ok() => {
-                        let idx = other[1..].parse::<usize>().unwrap().saturating_sub(1);
-                        self.ensure_system()?;
-                        if let Some(cname) = self.system.as_ref().unwrap().lat.control_names.get(idx).cloned() {
-                            apply_constraint(&mut self.cases[self.cur_case], TrimVar::Control(cname), &rest);
+                    "-" if self.cases.len() > 1 => {
+                        self.cases.remove(self.cur_case);
+                        self.cur_case = self.cur_case.min(self.cases.len() - 1);
+                        self.forget_results();
+                    }
+                    "-" => {
+                        let _ = writeln!(out, " The only run case cannot be deleted.");
+                    }
+                    other if constraint_variable(other).is_some() => {
+                        let variable = constraint_variable(other).unwrap();
+                        let words = next_arg(&rest, &mut lines).unwrap_or_default();
+                        if let Err(e) = self.set_constraint(variable, &words) {
+                            let _ = writeln!(out, " {line}: {e}");
                         }
                     }
                     _ => unknown(&mut out, &cmd),
                 },
-                Menu::Params => set_parameter(&mut self.cases[self.cur_case], &line.split_whitespace().collect::<Vec<_>>()),
+                Menu::Params => self.set_parameter(&line.split_whitespace().collect::<Vec<_>>(), &mut out),
                 Menu::Mode => match cmd.as_str() {
                     "Q" | "QUIT" => self.menu = Menu::Top,
                     "N" | "EIG" => {
@@ -330,6 +369,71 @@ impl AvlSession {
         }
         Ok(())
     }
+
+    /// `constraint value` for a variable of OPER.
+    fn set_constraint(&mut self, variable: Variable, words: &str) -> Result<(), String> {
+        let mut words = words.split_whitespace();
+        let code = words.next().unwrap_or("").to_ascii_uppercase();
+        let value = words.next().and_then(|w| w.parse::<f64>().ok()).ok_or("a constraint and its value are needed")?;
+        let (var, own) = match variable {
+            Variable::Flow(v) => (v, 0),
+            Variable::Control(n) => {
+                self.ensure_system()?;
+                let names = &self.system.as_ref().unwrap().lat.control_names;
+                let name = names.get(n.wrapping_sub(1)).ok_or_else(|| format!("there is no control {n}; the aircraft has {}", names.len()))?;
+                (TrimVar::Control(name.clone()), n)
+            }
+        };
+        let con = match constraint_variable(&code) {
+            Some(Variable::Control(n)) if own > 0 && n == own => TrimConstraint::ControlDeg(value),
+            Some(Variable::Control(_)) => return Err("a control can only be given its own deflection".into()),
+            // the D of AVL's older versions stands for the control itself
+            _ if code == "D" && own > 0 => TrimConstraint::ControlDeg(value),
+            _ => parse_constraint_code(&code, value).ok_or_else(|| format!("unknown constraint {code}"))?,
+        };
+        let case = &mut self.cases[self.cur_case];
+        case.constraints.retain(|(v, _)| v != &var);
+        case.constraints.push((var, con));
+        self.forget_results();
+        Ok(())
+    }
+
+    /// `name value` of OPER's `M` menu.  A name typed twice (`VV`) sets every
+    /// run case.
+    fn set_parameter(&mut self, words: &[&str], out: &mut impl Write) {
+        let mut set = || -> Result<(), String> {
+            let [name, value, ..] = words else { return Err("a name and a value are needed".into()) };
+            let value: f64 = value.parse().map_err(|_| format!("{value} is not a number"))?;
+            let name = name.to_ascii_uppercase();
+            let half = name.len() / 2;
+            let every = name.is_ascii() && name.len() == 2 * half && name[..half] == name[half..];
+            let (name, cases) = if every { (&name[..half], &mut self.cases[..]) } else { (&name[..], std::slice::from_mut(&mut self.cases[self.cur_case])) };
+            cases.iter_mut().try_for_each(|c| set_case_parameter(c, name, value))
+        };
+        match set() {
+            Ok(()) => self.forget_results(),
+            Err(e) => {
+                let _ = writeln!(out, " {}: {e}", words.join(" "));
+            }
+        }
+    }
+}
+
+/// A variable of OPER: alpha, beta and the rates, or control `n` (from 1).
+enum Variable {
+    Flow(TrimVar),
+    Control(usize),
+}
+
+fn constraint_variable(command: &str) -> Option<Variable> {
+    Some(match command {
+        "A" => Variable::Flow(TrimVar::Alpha),
+        "B" => Variable::Flow(TrimVar::Beta),
+        "R" => Variable::Flow(TrimVar::Pb2V),
+        "P" => Variable::Flow(TrimVar::Qc2V),
+        "Y" => Variable::Flow(TrimVar::Rb2V),
+        _ => Variable::Control(command.strip_prefix('D')?.parse().ok()?),
+    })
 }
 
 /// AVL ignores a command it does not know, but says so.  Bare numbers are
@@ -340,21 +444,41 @@ fn unknown(out: &mut impl Write, cmd: &str) {
     }
 }
 
-/// `name value` of OPER's `M` menu.
-fn set_parameter(c: &mut RunCase, words: &[&str]) {
-    let [name, value, ..] = words else { return };
-    let Ok(val) = value.parse::<f64>() else { return };
-    match name.to_ascii_uppercase().as_str() {
-        "MN" | "MACH" => c.mach = val,
-        "V" | "VEL" => c.velocity = val,
-        "D" | "RHO" => c.density = val,
-        "G" => c.gravity = val,
-        "M" | "MASS" => c.mass = val,
-        "B" | "BANK" => c.bank_deg = val,
-        "E" | "ELEV" => c.elevation_deg = val,
-        "CD" | "CDP" => c.cdp = val,
-        _ => {}
+/// Set one parameter of a run case by its name in OPER's `M` menu.
+fn set_case_parameter(c: &mut RunCase, name: &str, value: f64) -> Result<(), String> {
+    let positive = || if value > 0.0 { Ok(value) } else { Err(String::from("must be positive")) };
+    let old = c.inertia.unwrap_or(LumpedMass { mass: c.mass, cog: c.cog, ..Default::default() });
+    match name {
+        "MN" | "MACH" if (0.0..1.0).contains(&value) => c.mach = value,
+        "MN" | "MACH" => return Err("must be at least 0 and below 1".into()),
+        "V" | "VEL" => c.velocity = positive()?,
+        "D" | "RHO" => c.density = positive()?,
+        "G" => c.gravity = value,
+        "M" | "MASS" => {
+            c.mass = positive()?;
+            c.inertia = c.inertia.map(|i| LumpedMass { mass: value, ..i });
+        }
+        "IXX" => c.inertia = Some(LumpedMass { ixx: positive()?, ..old }),
+        "IYY" => c.inertia = Some(LumpedMass { iyy: positive()?, ..old }),
+        "IZZ" => c.inertia = Some(LumpedMass { izz: positive()?, ..old }),
+        // elements of the inertia tensor, minus the products
+        "IXY" => c.inertia = Some(LumpedMass { ixy: -value, ..old }),
+        "IYZ" => c.inertia = Some(LumpedMass { iyz: -value, ..old }),
+        "IZX" => c.inertia = Some(LumpedMass { ixz: -value, ..old }),
+        "X" => c.cog.x = value,
+        "Y" => c.cog.y = value,
+        "Z" => c.cog.z = value,
+        "B" | "BANK" if value.abs() < 90.0 => c.bank_deg = value,
+        "E" | "ELEV" if value.abs() < 90.0 => c.elevation_deg = Some(value),
+        "B" | "BANK" | "E" | "ELEV" => return Err("must be between -90 and 90".into()),
+        "CD" | "CDP" => c.cdp = value,
+        "LA" => c.visc[0] = value,
+        "LU" => c.visc[1] = value,
+        "MA" => c.visc[2] = value,
+        "MU" => c.visc[3] = value,
+        _ => return Err("unknown parameter".into()),
     }
+    Ok(())
 }
 
 fn parse_constraint_code(code: &str, val: f64) -> Option<TrimConstraint> {
@@ -369,7 +493,6 @@ fn parse_constraint_code(code: &str, val: f64) -> Option<TrimConstraint> {
         "RM" | "CLM" => Some(TrimConstraint::Crm(val)),
         "PM" | "CM" => Some(TrimConstraint::Cm(val)),
         "YM" | "CN" => Some(TrimConstraint::Cn(val)),
-        "D" | "D1" | "D2" | "D3" | "D4" | "D5" => Some(TrimConstraint::ControlDeg(val)),
         _ => None,
     }
 }
