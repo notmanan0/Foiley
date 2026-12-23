@@ -29,10 +29,44 @@ pub(crate) fn combine_unit(unit: &[Vec<f64>; 6], vinf: Vec3, omega: Vec3) -> Vec
     mu
 }
 
-pub(crate) fn build_wake(mesh: &Mesh, length: f64, n: usize, ratio: f64) -> Vec<WakeColumn> {
+/// The wake that closes a wing across the fuselage between its trimmed roots
+/// (`Mesh::carry`).  The circulation goes on through the body: without this
+/// sheet the two halves would each shed a root vortex, as if the wing had a gap.
+pub(crate) struct CarryWake {
+    /// strips left and right of the body
+    pub strips: (usize, usize),
+    pub panels: Vec<Panel>,
+}
+
+pub(crate) fn build_carry_wake(mesh: &Mesh, length: f64, n: usize, ratio: f64) -> Vec<CarryWake> {
+    let xend = wake_end(mesh, length);
+    mesh.carry.iter().map(|&(l, r)| CarryWake { strips: (l, r), panels: shed(mesh.strips[l].te_b, mesh.strips[r].te_a, xend, n, ratio, l) }).collect()
+}
+
+fn wake_end(mesh: &Mesh, length: f64) -> f64 {
+    mesh.strips.iter().map(|s| s.te_a.x.max(s.te_b.x)).fold(f64::MIN, f64::max) + length
+}
+
+/// `n` wake panels from the edge `a`-`b` to x = `xend`, each `ratio` longer than
+/// the one before.
+fn shed(mut a: Vec3, mut b: Vec3, xend: f64, n: usize, ratio: f64, strip: usize) -> Vec<Panel> {
     let n = n.max(1);
     let series: f64 = (0..n).map(|k| ratio.powi(k as i32)).sum();
-    let xend = mesh.strips.iter().map(|s| s.te_a.x.max(s.te_b.x)).fold(f64::MIN, f64::max) + length;
+    let (mut la, mut lb) = ((xend - a.x) / series, (xend - b.x) / series);
+    (0..n)
+        .map(|_| {
+            let (a2, b2) = (a + Vec3::X * la, b + Vec3::X * lb);
+            let p = mesh_panel([a, a2, b2, b], strip);
+            (a, b) = (a2, b2);
+            la *= ratio;
+            lb *= ratio;
+            p
+        })
+        .collect()
+}
+
+pub(crate) fn build_wake(mesh: &Mesh, length: f64, n: usize, ratio: f64) -> Vec<WakeColumn> {
+    let xend = wake_end(mesh, length);
     mesh.strips
         .iter()
         .enumerate()
@@ -42,20 +76,7 @@ pub(crate) fn build_wake(mesh: &Mesh, length: f64, n: usize, ratio: f64) -> Vec<
             lower_te.extend(s.te_low2);
             let mut upper_te = vec![s.te_up];
             upper_te.extend(s.te_up2);
-            let mut panels = Vec::with_capacity(n);
-            let (mut a, mut b) = (s.te_a, s.te_b);
-            let (mut la, mut lb) = ((xend - a.x) / series, (xend - b.x) / series);
-            for _ in 0..n {
-                let (a2, b2) = (a + Vec3::X * la, b + Vec3::X * lb);
-                let mut p = mesh_panel([a, a2, b2, b], is);
-                p.kind = PanelKind::Mid;
-                panels.push(p);
-                a = a2;
-                b = b2;
-                la *= ratio;
-                lb *= ratio;
-            }
-            WakeColumn { strip: is, upper_te, lower_te, panels }
+            WakeColumn { strip: is, upper_te, lower_te, panels: shed(s.te_a, s.te_b, xend, n, ratio, is) }
         })
         .collect()
 }

@@ -4,6 +4,7 @@
 //! full eigenmode decomposition, multi-case root locus, and coupled 12-state
 //! RK4 linear time-domain simulation with multi-control input schedules.
 
+use crate::air_mass::{inverse, rotated, with_air, AirMass};
 use crate::avl::lattice::AvlLattice;
 use crate::avl::model::{LumpedMass, RunCase, SymFlag};
 use crate::avl::solver::{AvlState, AvlSystem};
@@ -70,11 +71,9 @@ impl<'a> RigidBody<'a> {
         let axes = [Vec3::new(-ca, 0.0, -sa), Vec3::Y, Vec3::new(sa, 0.0, -ca)];
         // moments of inertia and minus the products, in geometry axes
         let tensor = [[m.ixx, -m.ixy, -m.ixz], [-m.ixy, m.iyy, -m.iyz], [-m.ixz, -m.iyz, m.izz]];
-        let (air_mass, air_inertia) = apparent_mass(&sys.lat, case.lunit);
-        let sum = |own: [[f64; 3]; 3], air: Mat3| Mat3(std::array::from_fn(|r| std::array::from_fn(|c| own[r][c] + case.density * air.0[r][c])));
-        let mass = rotated(&sum([[m.mass, 0.0, 0.0], [0.0, m.mass, 0.0], [0.0, 0.0, m.mass]], air_mass), &axes);
-        let inertia = rotated(&sum(tensor, air_inertia), &axes);
-        let l = case.lunit;
+        let (air, l) = (apparent_mass(&sys.lat), case.lunit);
+        let mass = rotated(&with_air([[m.mass, 0.0, 0.0], [0.0, m.mass, 0.0], [0.0, 0.0, m.mass]], &air.mass, case.density * l.powi(3)), &axes);
+        let inertia = rotated(&with_air(tensor, &air.inertia, case.density * l.powi(5)), &axes);
         Ok(RigidBody {
             sys,
             case,
@@ -138,58 +137,22 @@ impl<'a> RigidBody<'a> {
     }
 }
 
-/// Mass and moments of inertia (about the centre of gravity) of the air that
-/// the surfaces move with them, per unit density: for each strip a cylinder of
-/// air on its chord, felt normal to the strip.  AVL takes the moments about
-/// the origin of the geometry instead of the centre of gravity.
-fn apparent_mass(lat: &AvlLattice, lunit: f64) -> (Mat3, Mat3) {
-    let (mut mass, mut inertia) = (Mat3::zero(), Mat3::zero());
-    let add = |m: &mut Mat3, v: Vec3, k: f64| {
-        let v = [v.x, v.y, v.z];
-        for (row, a) in m.0.iter_mut().zip(v) {
-            for (cell, b) in row.iter_mut().zip(v) {
-                *cell += k * a * b;
-            }
-        }
-    };
+/// The air that the surfaces of the lattice move, in the lengths of its geometry.
+/// AVL takes the moments about the origin of the geometry instead of the centre
+/// of gravity.
+fn apparent_mass(lat: &AvlLattice) -> AirMass {
+    let mut air = AirMass::default();
     let mirror = |v: Vec3| Vec3::new(v.x, -v.y, v.z);
     for s in lat.strips.iter().filter(|s| !s.no_load) {
-        let normal = Vec3::new(0.0, s.normal.y, s.normal.z).normalized();
-        let half = |le: Vec3, te: Vec3| (le + te) * 0.5;
-        let along = (half(s.le_b, s.te_b) - half(s.le_a, s.te_a)).normalized();
+        let (a, b) = ([s.le_a, s.te_a], [s.le_b, s.te_b]);
+        // at the control station of the strip, which is not always its middle
         let middle = s.c4.lerp(s.te, 1.0 / 3.0);
-        let chord = s.chord * (along.y * normal.z - along.z * normal.y).abs();
-        let width = (s.le_b.y - s.le_a.y).hypot(s.le_b.z - s.le_a.z);
-        let m = 0.25 * PI * s.chord * width * chord;
-        let twist = m * chord * chord / 64.0;
-        let mut one = |normal: Vec3, along: Vec3, middle: Vec3| {
-            add(&mut mass, normal, m * lunit.powi(3));
-            add(&mut inertia, (middle - lat.ref_xyz).cross(normal), m * lunit.powi(5));
-            add(&mut inertia, along, twist * lunit.powi(5));
-        };
-        one(normal, along, middle);
+        air.add_strip(a, b, s.normal, s.chord, middle - lat.ref_xyz);
         if lat.iysym == SymFlag::Symmetric {
-            one(mirror(normal), mirror(along), mirror(middle));
+            air.add_strip(a.map(mirror), b.map(mirror), mirror(s.normal), s.chord, mirror(middle) - lat.ref_xyz);
         }
     }
-    (mass, inertia)
-}
-
-/// The tensor `t` in the axes `to`, given in its own axes.
-fn rotated(t: &Mat3, to: &[Vec3; 3]) -> Mat3 {
-    Mat3(std::array::from_fn(|r| std::array::from_fn(|c| to[r].dot(t.mul_vec(to[c])))))
-}
-
-/// Inverse of a positive definite matrix; `None` for any other.
-fn inverse(m: &Mat3) -> Option<Mat3> {
-    let a = &m.0;
-    let minor = |r: usize, c: usize| {
-        let (r1, r2, c1, c2) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
-        a[r1][c1] * a[r2][c2] - a[r1][c2] * a[r2][c1]
-    };
-    let det: f64 = (0..3).map(|c| a[0][c] * minor(0, c)).sum();
-    let positive = a[0][0] > 0.0 && minor(2, 2) > 0.0 && det > 0.0;
-    positive.then(|| Mat3(std::array::from_fn(|r| std::array::from_fn(|c| minor(c, r) / det))))
+    air
 }
 
 /// The state vector in the order of [`AvlDynamics::a_12`].

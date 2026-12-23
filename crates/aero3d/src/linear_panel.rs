@@ -21,7 +21,7 @@
 
 use crate::analysis::{trefftz_force, RawLoads};
 use crate::mesh::{Mesh, Panel, PanelKind};
-use crate::wake::{build_wake, combine_unit};
+use crate::wake::{build_carry_wake, build_wake, combine_unit};
 use crate::PlaneError;
 use foiley_core::linalg::{diagnose, DenseMatrix, Diagnostics, FnRows, Lu, MixedLu, SolveReport};
 use foiley_core::{Progress, Vec3};
@@ -202,7 +202,8 @@ fn quadrature(t: &Triangle, depth: usize) -> Vec<Sample> {
 }
 
 struct LinearWake {
-    strip: usize,
+    /// the strip that sheds it; none for the wake that crosses a body
+    strip: Option<usize>,
     wing: usize,
     /// trailing-edge ends A and B, Prandtl-Glauert coordinates
     te: [Vec3; 2],
@@ -358,13 +359,9 @@ impl<'a> LinearPanelSystem<'a> {
             triangles.clone()
         };
         mesh.check_above_ground(ground)?;
-        let mut wake = Vec::new();
-        for w in build_wake(mesh, wake_length, wake_panels, wake_ratio) {
-            let s = &mesh.strips[w.strip];
-            let upper = trace_dofs(mesh, &w.upper_te, s.te_a, s.te_b)?;
-            let lower = trace_dofs(mesh, &w.lower_te, s.te_a, s.te_b)?;
+        let triangulated = |wake: Vec<Panel>| {
             let mut panels = Vec::new();
-            for p in w.panels {
+            for p in wake {
                 let [a, a2, b2, b] = p.nodes;
                 // Mirror the quad diagonal across y = 0 so regularized cross-surface
                 // wake influences preserve exact left-right symmetry.
@@ -374,15 +371,32 @@ impl<'a> LinearPanelSystem<'a> {
                     [([a, a2, b2], [0, 0, 1]), ([a, b2, b], [0, 1, 1])]
                 };
                 for ([p0, p1, p2], side) in split {
-                    let tp = pg_scale(&Panel::tri(p0, p1, p2, PanelKind::Mid, s.wing, Some(w.strip)));
+                    let tp = pg_scale(&Panel::tri(p0, p1, p2, PanelKind::Mid, p.wing, p.strip));
                     // A collapsed wake triangle carries no doublet; skip it.
                     if let Ok(t) = Triangle::new(&tp) {
                         panels.push((t, side));
                     }
                 }
             }
-            let te = [s.te_a, s.te_b].map(|v| Vec3::new(v.x * inv_b, v.y, v.z));
-            wake.push(LinearWake { strip: w.strip, wing: s.wing, te, upper, lower, panels });
+            panels
+        };
+        let edge = |a: Vec3, b: Vec3| [a, b].map(|v| Vec3::new(v.x * inv_b, v.y, v.z));
+        let mut wake = Vec::new();
+        for w in build_wake(mesh, wake_length, wake_panels, wake_ratio) {
+            let s = &mesh.strips[w.strip];
+            let upper = trace_dofs(mesh, &w.upper_te, s.te_a, s.te_b)?;
+            let lower = trace_dofs(mesh, &w.lower_te, s.te_a, s.te_b)?;
+            wake.push(LinearWake { strip: Some(w.strip), wing: s.wing, te: edge(s.te_a, s.te_b), upper, lower, panels: triangulated(w.panels) });
+        }
+        for w in build_carry_wake(mesh, wake_length, wake_panels, wake_ratio) {
+            let shed_by = |strip: usize| wake.iter().find(|w: &&LinearWake| w.strip == Some(strip));
+            if let (Some(l), Some(r)) = (shed_by(w.strips.0), shed_by(w.strips.1)) {
+                // from side B of the left root to side A of the right one
+                let (upper, lower) = ([l.upper[1], r.upper[0]], [l.lower[1], r.lower[0]]);
+                let te = [l.te[1], r.te[0]];
+                let wing = l.wing;
+                wake.push(LinearWake { strip: None, wing, te, upper, lower, panels: triangulated(w.panels) });
+            }
         }
         let nt = triangles.len();
         let n = 3 * nt;
@@ -640,14 +654,18 @@ impl<'a> LinearPanelSystem<'a> {
         let mut cp = Vec::with_capacity(self.triangles.len());
         let mut moment = Vec3::ZERO;
         let mut ends = vec![[0.0; 2]; self.mesh.strips.len()];
-        for w in &self.wake {
-            ends[w.strip] = std::array::from_fn(|k| mu[w.upper[k]] - mu[w.lower[k]]);
+        // circulation at the ends of each wake
+        let shed: Vec<[f64; 2]> = self.wake.iter().map(|w| std::array::from_fn(|k| mu[w.upper[k]] - mu[w.lower[k]])).collect();
+        for (w, g) in self.wake.iter().zip(&shed) {
+            if let Some(s) = w.strip {
+                ends[s] = *g;
+            }
         }
         let wakes: Vec<Vec3> = self
             .onset
             .par_iter()
             .map(|v| {
-                let u = v.iter().zip(&self.wake).fold(Vec3::ZERO, |s, (v, w)| s + v[0] * ends[w.strip][0] + v[1] * ends[w.strip][1]);
+                let u = v.iter().zip(&shed).fold(Vec3::ZERO, |s, (v, g)| s + v[0] * g[0] + v[1] * g[1]);
                 Vec3::new(u.x / self.beta, u.y, u.z)
             })
             .collect();
@@ -885,7 +903,7 @@ mod tests {
         // Only actual TE trace values enter the wake, never the opposite vertex.
         let sys = LinearPanelSystem::build(&m, Vec3::ZERO, 100.0, 5, 1.1, None, &Progress::none()).unwrap();
         for w in &sys.wake {
-            let s = &m.strips[w.strip];
+            let s = &m.strips[w.strip.unwrap()];
             for (k, endpoint) in [s.te_a, s.te_b].into_iter().enumerate() {
                 for id in [w.upper[k], w.lower[k]] {
                     assert!((m.panels[id / 3].nodes[id % 3] - endpoint).norm() < 1e-10);

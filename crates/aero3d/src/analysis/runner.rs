@@ -171,7 +171,7 @@ fn uncut_wings(plane: &Plane, db: &FoilDb, def: &PlanePolarDef) -> Result<Option
     }
     let pairs = build(plane, db, &mesh_options(def, &HashMap::new(), &HashMap::new()))?.wings_in_bodies(plane);
     let list: Vec<String> = pairs.iter().map(|&(w, b)| format!("'{}' through '{}'", plane.wings[w].name, plane.fuses[b].name)).collect();
-    Ok((!list.is_empty()).then(|| format!("PanelP1 cuts a wing at a body only at the root of a two-sided wing, not {}: the load there is wrong; use VLM2", list.join(", "))))
+    Ok((!list.is_empty()).then(|| format!("PanelP1 cuts a wing at a body only at the root of a two-sided wing, not {}: the load there and the total lift are wrong. VLM2 can take a wing through a body", list.join(", "))))
 }
 
 /// Run a 3D polar.  Points are streamed to `on_point` as they are computed.

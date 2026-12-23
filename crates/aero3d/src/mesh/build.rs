@@ -276,6 +276,8 @@ pub fn build(plane: &Plane, db: &FoilDb, opt: &MeshOptions) -> Result<Mesh, Plan
                         width,
                         c4: le.lerp(te, 0.25),
                         le,
+                        le_a: g.mid[k][0],
+                        le_b: g.mid[k + 1][0],
                         te_a,
                         te_b,
                         normal: strip_normal(&g.mid, k),

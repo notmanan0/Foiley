@@ -61,6 +61,18 @@ pub fn run1(p: &Plane, db: &FoilDb, d: &PlanePolarDef) -> PlaneOpp {
     run_polar1(p, db, d).points.remove(0)
 }
 
+/// `x` with `m x = rhs`, by Cramer.
+pub fn solve3(m: [[f64; 3]; 3], rhs: [f64; 3]) -> [f64; 3] {
+    let det = |m: [[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    std::array::from_fn(|k| {
+        let mut n = m;
+        for r in 0..3 {
+            n[r][k] = rhs[r];
+        }
+        det(n) / det(m)
+    })
+}
+
 /// Synthetic linear polar: cl = 0.1 alpha, constant cd.
 pub fn synth_polar(foil: &str, name: &str, re: f64, ncrit: f64, cd: f64) -> FoilPolar {
     FoilPolar {

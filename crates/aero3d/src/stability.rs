@@ -4,12 +4,16 @@
 //! coupled 8x8 [u w q theta v p r phi]; the 4x4 longitudinal and lateral
 //! matrices are its diagonal blocks, and the modes are sorted into the two
 //! sets by eigenvector energy.  The reference state may have sideslip: the
-//! stability axes follow `wind_dir(alpha, beta)`.
+//! stability axes follow `wind_dir(alpha, beta)`.  The air that the surfaces
+//! move adds to the mass and the moments of inertia.
 
+use crate::air_mass::{inverse, rotated, with_air, AirMass};
 use crate::analysis::{wind_dir, wind_normal, wind_side, Ctx, G};
 use crate::evaluator::Evaluator;
+use crate::mesh::Mesh;
 use crate::PlaneError;
 use foiley_core::linalg::{eigen, Complex};
+use foiley_core::vec3::Mat3;
 use foiley_core::{Progress, Vec3, DEG};
 use serde::{Deserialize, Serialize};
 
@@ -232,6 +236,12 @@ pub struct StabilityResult {
     pub modes: Vec<Mode>,
     /// moments of inertia in stability axes (Ixx, Iyy, Izz, Izx)
     pub inertia_s: [f64; 4],
+    /// mass and moments of inertia of the air the surfaces move, stability
+    /// axes, kg and kg m2: `a` and `b` include them, `inertia_s` does not
+    #[serde(default)]
+    pub air_mass: [[f64; 3]; 3],
+    #[serde(default)]
+    pub air_inertia: [[f64; 3]; 3],
     /// control derivatives per unit of the control parameter:
     /// (X, Y, Z, L, M, N) in stability axes
     #[serde(default)]
@@ -272,32 +282,51 @@ pub fn axes(alpha: f64, beta: f64) -> (Vec3, Vec3, Vec3) {
     (-wind_dir(alpha, beta), wind_side(alpha, beta), -wind_normal(alpha))
 }
 
-/// The inertia tensor in the axes (is, js, ks) and its inverse.
-fn inertia_axes(ctx: &Ctx, is: Vec3, js: Vec3, ks: Vec3) -> ([[f64; 3]; 3], [[f64; 3]; 3]) {
-    let i = &ctx.inertia;
-    // the inertia tensor (products with minus signs)
-    let jm = [[i.ixx, -i.ixy, -i.ixz], [-i.ixy, i.iyy, -i.iyz], [-i.ixz, -i.iyz, i.izz]];
-    let e = [is, js, ks];
-    let j: [[f64; 3]; 3] = std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            let (a, b) = ([e[r].x, e[r].y, e[r].z], [e[c].x, e[c].y, e[c].z]);
-            let mut s = 0.0;
-            for p in 0..3 {
-                for q in 0..3 {
-                    s += a[p] * jm[p][q] * b[q];
-                }
-            }
-            s
+/// The aircraft as a rigid body in the stability axes, with the air its
+/// surfaces move (see [`crate::air_mass`]).
+struct RigidBody {
+    /// moments of inertia of the aircraft alone
+    inertia: Mat3,
+    /// mass and moments of inertia of the air
+    air_mass: Mat3,
+    air_inertia: Mat3,
+    /// inverses of the sums
+    mass_inv: Mat3,
+    inertia_inv: Mat3,
+}
+
+impl RigidBody {
+    fn new(ctx: &Ctx, mesh: &Mesh, cog: Vec3, axes: (Vec3, Vec3, Vec3)) -> Result<Self, PlaneError> {
+        let (i, m) = (&ctx.inertia, ctx.inertia.mass);
+        if m <= 0.0 {
+            return Err(PlaneError::Input("mass is zero".into()));
+        }
+        let axes = [axes.0, axes.1, axes.2];
+        // the inertia tensor (products with minus signs)
+        let own = Mat3([[i.ixx, -i.ixy, -i.ixz], [-i.ixy, i.iyy, -i.iyz], [-i.ixz, -i.iyz, i.izz]]);
+        let inertia = rotated(&own, &axes);
+        if (0..3).any(|k| inertia.0[k][k].is_nan() || inertia.0[k][k] <= 0.0) {
+            return Err(PlaneError::Input("moments of inertia must be positive (add structural or point masses)".into()));
+        }
+        let air = AirMass::of_mesh(mesh, cog);
+        let of_air = |t: &Mat3| rotated(&with_air(Mat3::zero().0, t, ctx.def.fluid.rho), &axes);
+        let (air_mass, air_inertia) = (of_air(&air.mass), of_air(&air.inertia));
+        let total = |own: [[f64; 3]; 3], air: &Mat3| inverse(&with_air(own, air, 1.0)).ok_or_else(|| PlaneError::Input("the moments and products of inertia do not belong to a solid body".into()));
+        Ok(RigidBody {
+            mass_inv: total([[m, 0.0, 0.0], [0.0, m, 0.0], [0.0, 0.0, m]], &air_mass)?,
+            inertia_inv: total(inertia.0, &air_inertia)?,
+            inertia,
+            air_mass,
+            air_inertia,
         })
-    });
-    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
-    let cof = |r: usize, c: usize| {
-        let (r1, r2) = ((r + 1) % 3, (r + 2) % 3);
-        let (c1, c2) = ((c + 1) % 3, (c + 2) % 3);
-        j[r1][c1] * j[r2][c2] - j[r1][c2] * j[r2][c1]
-    };
-    let inv = std::array::from_fn(|r| std::array::from_fn(|c| cof(c, r) / det));
-    (j, inv)
+    }
+
+    /// Rates of the states [u w q theta v p r phi] that a force and a moment give.
+    fn rates(&self, [x, y, z, l, m, n]: [f64; 6]) -> [f64; 8] {
+        let v = self.mass_inv.mul_vec(Vec3::new(x, y, z));
+        let w = self.inertia_inv.mul_vec(Vec3::new(l, m, n));
+        [v.x, v.z, w.y, 0.0, v.y, w.x, w.z, 0.0]
+    }
 }
 
 /// Stability derivatives, the coupled state matrix and modes at a trimmed
@@ -311,9 +340,7 @@ pub fn analyse(ctx: &Ctx, ev: &Evaluator, _cog: Vec3, alpha: f64, beta: f64, u0:
     let du = 1e-3 * u0.max(1.0);
     let dw = 1e-3 * u0.max(1.0) / ctx.c_ref.max(1e-6);
     let m = ctx.inertia.mass;
-    if m <= 0.0 {
-        return Err(PlaneError::Input("mass is zero".into()));
-    }
+    let body = RigidBody::new(ctx, ev.mesh(), ev.sys.cog(), (is, js, ks))?;
     let frozen = ev.derivative_evaluator(-is, u0, prog)?;
     let ev = frozen.as_ref().unwrap_or(ev);
     // translations: the air velocity is V0 - e*delta when the aircraft speeds up along e
@@ -344,34 +371,28 @@ pub fn analyse(ctx: &Ctx, ev: &Evaluator, _cog: Vec3, alpha: f64, beta: f64, u0:
     let d = Derivatives { xu, xw, xq, zu, zw, zq, mu, mw, mq, yv, yp, yr, lv, lp, lr, nv, np, nr, xv, xp, xr, zv, zp, zr, mv, mp, mr, yu, yw, yq, lu, lw, lq, nu, nw, nq };
 
     // inertia in stability axes
-    let (j, ji) = inertia_axes(ctx, is, js, ks);
+    let j = &body.inertia.0;
     let (ixx, iyy, izz, izx) = (j[0][0], j[1][1], j[2][2], -j[0][2]);
-    if !(ixx > 0.0 && iyy > 0.0 && izz > 0.0) {
-        return Err(PlaneError::Input("moments of inertia must be positive (add structural or point masses)".into()));
-    }
     let g = G;
-    // angular accelerations: J^-1 (L, M, N) for each state [u w q v p r]
-    let mom = [[lu, lw, lq, lv, lp, lr], [mu, mw, mq, mv, mp, mr], [nu, nw, nq, nv, np, nr]];
-    let ang = |axis: usize, s: usize| (0..3).map(|k| ji[axis][k] * mom[k][s]).sum::<f64>();
-    // [u w q v p r] -> column of the 8-state vector [u w q theta v p r phi]
-    let col = [0usize, 1, 2, 4, 5, 6];
+    // each state's force and moment (X, Y, Z, L, M, N), in the axes that turn
+    // with the aircraft (Etkin: Xq neglected), and gravity along x and y
+    let columns = [
+        (0, [xu, yu, zu, lu, mu, nu]),
+        (1, [xw, yw, zw, lw, mw, nw]),
+        (2, [0.0, yq, zq + m * u0, lq, mq, nq]),
+        (3, [-m * g, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        (4, [xv, yv, zv, lv, mv, nv]),
+        (5, [xp, yp, zp, lp, mp, np]),
+        (6, [xr, yr - m * u0, zr, lr, mr, nr]),
+        (7, [0.0, m * g, 0.0, 0.0, 0.0, 0.0]),
+    ];
     let mut a = [[0.0; 8]; 8];
-    // longitudinal rows (Etkin: Xq neglected)
-    let xs = [d.xu, d.xw, 0.0, d.xv, d.xp, d.xr];
-    let zs = [d.zu, d.zw, d.zq + m * u0, d.zv, d.zp, d.zr];
-    let ys = [d.yu, d.yw, d.yq, d.yv, d.yp, d.yr];
-    for (k, &c) in col.iter().enumerate() {
-        a[0][c] = xs[k] / m;
-        a[1][c] = zs[k] / m;
-        a[2][c] = ang(1, k);
-        a[4][c] = ys[k] / m;
-        a[5][c] = ang(0, k);
-        a[6][c] = ang(2, k);
+    for (c, load) in columns {
+        for (row, rate) in a.iter_mut().zip(body.rates(load)) {
+            row[c] = rate;
+        }
     }
-    a[0][3] = -g;
     a[3][2] = 1.0;
-    a[4][6] = d.yr / m - u0;
-    a[4][7] = g;
     a[7][5] = 1.0;
     let a_long = std::array::from_fn(|r| std::array::from_fn(|c| a[r][c]));
     let a_lat = std::array::from_fn(|r| std::array::from_fn(|c| a[4 + r][4 + c]));
@@ -404,7 +425,7 @@ pub fn analyse(ctx: &Ctx, ev: &Evaluator, _cog: Vec3, alpha: f64, beta: f64, u0:
     let x_np = if nd.cza.abs() > 1e-12 { ctx.inertia.cog.x + nd.cma / nd.cza * c } else { f64::NAN };
     let static_margin = (x_np - ctx.inertia.cog.x) / c;
     let modes = classify(&a, u0)?;
-    Ok(StabilityResult { alpha, beta, u0, dim: d, nondim: nd, x_np, static_margin, a, a_long, a_lat, modes, inertia_s: [ixx, iyy, izz, izx], control: None, b: [0.0; 8], b_long: [0.0; 4], b_lat: [0.0; 4] })
+    Ok(StabilityResult { alpha, beta, u0, dim: d, nondim: nd, x_np, static_margin, a, a_long, a_lat, modes, inertia_s: [ixx, iyy, izz, izx], air_mass: body.air_mass.0, air_inertia: body.air_inertia.0, control: None, b: [0.0; 8], b_long: [0.0; 4], b_lat: [0.0; 4] })
 }
 
 /// Control derivatives from a second system built with the control
@@ -417,10 +438,7 @@ pub fn add_control_derivatives(ctx: &Ctx, base: &Evaluator, plus: &Evaluator, re
     let (f1, m1) = forces(ctx, plus, v0, Vec3::ZERO, prog)?;
     let (df, dm) = ((f1 - f0) / dt, (m1 - m0) / dt);
     let c = [df.dot(is), df.dot(js), df.dot(ks), dm.dot(is), dm.dot(js), dm.dot(ks)];
-    let m = ctx.inertia.mass;
-    let (_, ji) = inertia_axes(ctx, is, js, ks);
-    let ang = |axis: usize| (0..3).map(|k| ji[axis][k] * c[3 + k]).sum::<f64>();
-    res.b = [c[0] / m, c[2] / m, ang(1), 0.0, c[1] / m, ang(0), ang(2), 0.0];
+    res.b = RigidBody::new(ctx, base.mesh(), base.sys.cog(), (is, js, ks))?.rates(c);
     res.b_long = std::array::from_fn(|k| res.b[k]);
     res.b_lat = std::array::from_fn(|k| res.b[4 + k]);
     res.control = Some(c);

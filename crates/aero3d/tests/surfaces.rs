@@ -150,6 +150,42 @@ fn bodies_beside_the_centreline_keep_their_radius() {
     }
 }
 
+/// A round body of radius `r` on the axis, with four chords of cylinder.
+fn long_body(r: f64, nh: usize) -> Fuse {
+    let part = |k: i32| k as f64 / 6.0;
+    let nose = (0..=6).map(part).map(|t| (1.2 * t, r * (1.0 - (1.0 - t).powi(2)).sqrt().max(0.02)));
+    let tail = (0..=6).map(part).map(|t| (4.0 + 2.5 * t, r * (1.0 - t * t).max(0.02)));
+    let frames = nose.chain([(2.0, r), (2.7, r), (3.4, r)]).chain(tail).map(|(x, r)| FuseFrame { x, z: 0.0, half_width: r, half_height: r }).collect();
+    Fuse { position: Vec3::new(-2.0, 0.0, 0.0), frames, nx: 30, nh, mass: 0.0, ..Fuse::default_pod() }
+}
+
+/// Lift of a wing of span 8 and chord 1 with a body, over that of the wing alone.
+fn body_lift(method: Method, r: f64, (nx, ny): (usize, usize), nh: usize) -> f64 {
+    let mut p = plane(vec![wing(vec![sec(0.0, 1.0, "0012", nx, ny), sec(4.0, 1.0, "0012", nx, ny)])]);
+    let alone = point(&p, &def(method, 2.0)).cl;
+    p.fuses.push(long_body(r, nh));
+    point(&p, &def(method, 2.0)).cl / alone
+}
+
+/// Against a lifting line with the image of its vortices in an infinite cylinder.
+#[test]
+fn a_body_adds_the_lift_of_the_cylinder_theory() {
+    for (r, theory) in [(0.12, 1.025), (0.28, 1.056), (0.48, 1.087)] {
+        // it was 1.07, 1.15 and 1.24, and moved with the strips' position on the body
+        for ny in [9, 11, 16, 24] {
+            let vlm = body_lift(Method::Vlm2, r, (4, ny), 8);
+            println!("VLM2 radius {r}, {ny} strips: {vlm:.4} (theory {theory})");
+            assert!((vlm - theory).abs() < 0.02, "radius {r}, {ny} strips: {vlm} vs {theory}");
+        }
+    }
+    // 0.95 and 0.96 when the two halves of the wing shed a root vortex each
+    for (r, ny) in [(0.28, 12), (0.28, 20)] {
+        let p1 = body_lift(Method::PanelP1, r, (6, ny), 8);
+        println!("PanelP1 radius {r}, {ny} strips: {p1:.4}");
+        assert!((0.99..1.09).contains(&p1), "radius {r}, {ny} strips: {p1}");
+    }
+}
+
 /// `PanelP1` cuts the wing at a body on the centre line but not at a nacelle.
 #[test]
 fn panels_inside_a_nacelle_are_reported() {

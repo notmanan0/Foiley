@@ -14,6 +14,7 @@
 //! * [`stability`]: stability derivatives, state matrices, modes, time response.
 //! * [`xml`]: import of xflr5 / flow5 plane XML files.
 
+pub mod air_mass;
 pub mod analysis;
 pub mod avl;
 pub mod cad;

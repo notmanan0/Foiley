@@ -81,7 +81,10 @@ fn main() {
             }
             (f * rho, m * rho)
         };
+        // with the air the surfaces move, as in the state matrix
         let [ix, _, iz, ixz] = s.inertia_s;
+        let (ix, iz, ixz) = (ix + s.air_inertia[0][0], iz + s.air_inertia[2][2], ixz - s.air_inertia[0][2]);
+        let mass = inertia.mass + s.air_mass[1][1];
         let det = ix * iz - ixz * ixz;
         let mut a = s.a_lat;
         for (col, (dv, omega)) in [(-ey, Vec3::ZERO), (Vec3::ZERO, ex), (Vec3::ZERO, ez)]
@@ -93,11 +96,11 @@ fn main() {
             let (fm, mm) = loads(v0 - dv * step, -omega * step);
             let m = (mp - mm) / (2.0 * step);
             let (l, yaw) = (m.dot(ex), m.dot(ez));
-            a[0][col] = (fp - fm).dot(ey) / (2.0 * step * inertia.mass);
+            a[0][col] = (fp - fm).dot(ey) / (2.0 * step * mass);
             a[1][col] = (iz * l + ixz * yaw) / det;
             a[2][col] = (ixz * l + ix * yaw) / det;
         }
-        a[0][2] -= s.u0;
+        a[0][2] -= s.u0 * inertia.mass / mass;
         if case == "off" {
             for (row, expected) in a.iter().zip(s.a_lat) {
                 for (v, e) in row.iter().zip(expected) {
