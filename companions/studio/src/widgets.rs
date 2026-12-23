@@ -48,6 +48,33 @@ pub fn int(ui: &mut Ui, label: &str, v: &mut usize, range: RangeInclusive<usize>
     grid_drag(ui, true, label, v, 1.0, range, "", false, help)
 }
 
+/// A one-line box for the name of something: the typed text is kept while the
+/// box has the focus, and the new name is returned once, when the edit ends
+/// (Enter, Tab or a click elsewhere; Escape drops it).  Half-typed names
+/// never take effect.  `salt` must tell the named things apart.
+pub fn name_edit(ui: &mut Ui, salt: impl std::hash::Hash, name: &str, width: Option<f32>) -> (egui::Response, Option<String>) {
+    let id = ui.make_persistent_id(salt);
+    let buffer = id.with("typed");
+    let frame = ui.ctx().cumulative_pass_nr();
+    // text left by a box that was not drawn in the last frame is an edit given up
+    let typed = ui.data_mut(|d| d.remove_temp::<(String, u64)>(buffer)).filter(|(_, last)| last + 1 >= frame).map(|(text, _)| text);
+    let editing = typed.is_some();
+    let mut text = typed.unwrap_or_else(|| name.to_owned());
+    let mut field = egui::TextEdit::singleline(&mut text).id(id);
+    if let Some(width) = width {
+        field = field.desired_width(width);
+    }
+    let response = ui.add(field);
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(buffer, (text, frame)));
+        return (response, None);
+    }
+    let dropped = !editing || ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let new = text.trim();
+    let renamed = (!dropped && !new.is_empty() && new != name).then(|| new.to_owned());
+    (response, renamed)
+}
+
 /// Three drag fields for x, y, z on one line.
 pub fn vec3_drag(ui: &mut Ui, v: &mut foiley_core::Vec3, speed: f64) -> bool {
     ui.horizontal(|ui| [&mut v.x, &mut v.y, &mut v.z].into_iter().fold(false, |c, x| ui.add(egui::DragValue::new(x).speed(speed)).changed() | c)).inner

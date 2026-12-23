@@ -25,6 +25,33 @@ impl App {
         self.submit(format!("import {file}"), JobKind::CadImport(req), Pending::CadImport { plane: plane_name });
     }
 
+    /// Write an .avl file and the foil files it names beside it.  A foil file
+    /// that is already there with other coordinates is replaced only on request.
+    fn export_avl(&mut self, path: &std::path::Path, geometry: &str, foils: &[(String, String)]) {
+        let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        let changed: Vec<&str> = foils.iter().filter(|(name, text)| std::fs::read(dir.join(name)).is_ok_and(|old| old != text.as_bytes())).map(|(name, _)| name.as_str()).collect();
+        if !changed.is_empty() {
+            let replace = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("AVL export")
+                .set_description(format!("{} in {} already exist with other coordinates. Replace them?", changed.join(", "), dir.display()))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if replace != rfd::MessageDialogResult::Yes {
+                self.notify("AVL export cancelled: nothing was written", false);
+                return;
+            }
+        }
+        let files = std::iter::once((path.to_path_buf(), geometry)).chain(foils.iter().map(|(name, text)| (dir.join(name), text.as_str())));
+        for (file, text) in files {
+            if let Err(e) = std::fs::write(&file, text) {
+                self.notify(format!("AVL export stopped at {}: {e}", file.display()), true);
+                return;
+            }
+        }
+        self.notify(format!("wrote {} and {} foil file(s)", path.display(), foils.len()), false);
+    }
+
     pub fn plane_design(&mut self, ui: &mut egui::Ui) {
         if self.project.planes.is_empty() {
             ui.label("No plane in the project. Use '+ New plane' in the explorer or import an xflr5/flow5 .xml file.");
@@ -41,7 +68,11 @@ impl App {
                 let p = &mut edited;
                 ui.horizontal(|ui| {
                     let label = ui.label("Plane");
-                    ui.text_edit_singleline(&mut p.name).labelled_by(label.id);
+                    let (field, renamed) = widgets::name_edit(ui, ("plane name", self.sel_plane), &p.name, None);
+                    field.labelled_by(label.id);
+                    if let Some(name) = renamed {
+                        p.name = name;
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.pui.design_tab, 0, "Wings");
@@ -70,12 +101,10 @@ impl App {
                     let plane_now = self.project.planes[self.sel_plane].clone();
                     if ui.button("AVL geometry (.avl + foil files)").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.avl", plane_now.name)).save_file()) {
-                            let mut ok = std::fs::write(&path, foiley_aero3d::export::avl(&plane_now, &db, 0.0)).is_ok();
-                            let dir = path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                            for (n, t) in foiley_aero3d::export::avl_foil_files(&plane_now, &self.project.foils) {
-                                ok &= std::fs::write(dir.join(n), t).is_ok();
-                            }
-                            self.notify(if ok { format!("wrote {}", path.display()) } else { "export failed".into() }, !ok);
+                            let geometry = foiley_aero3d::export::avl(&plane_now, &db, 0.0);
+                            let foils = foiley_aero3d::export::avl_foil_files(&plane_now, &self.project.foils);
+                            self.export_avl(&path, &geometry, &foils);
+                            self.export_notes(&foiley_aero3d::export::avl_omissions(&plane_now));
                         }
                         ui.close();
                     }
@@ -96,7 +125,9 @@ impl App {
                     }
                     if ui.button("xflr5 plane XML").clicked() {
                         if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.xml", plane_now.name)).save_file()) {
-                            self.export(&path, foiley_aero3d::xml::write_plane(&plane_now));
+                            let (text, notes) = foiley_aero3d::xml::write_plane_notes(&plane_now);
+                            self.export(&path, text);
+                            self.export_notes(&notes);
                         }
                         ui.close();
                     }
@@ -220,12 +251,21 @@ pub(crate) fn wings_editor(ui: &mut egui::Ui, p: &mut Plane, sel: &mut usize, fo
         ui.label("tilt (deg)").on_hover_text("incidence about y; + = nose up");
         ui.add(egui::DragValue::new(&mut w.ry).speed(0.1));
         ui.end_row();
-        ui.label("rotation about x (deg)").on_hover_text("90 turns a one-sided wing into a vertical fin");
-        ui.add(egui::DragValue::new(&mut w.rx).speed(1.0));
+        ui.label("rotation about x (deg)").on_hover_text("90 turns a one-sided wing into a vertical fin (-90 for a left half)");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut w.rx).speed(1.0));
+            ui.label("about z").on_hover_text("applied last; sets the toe angle of a fin");
+            ui.add(egui::DragValue::new(&mut w.rz).speed(0.1));
+        });
         ui.label("structural mass (kg)").on_hover_text("distributed over the wing volume for inertia");
         ui.add(egui::DragValue::new(&mut w.mass).speed(0.01).range(0.0..=1e6));
         ui.end_row();
-        ui.checkbox(&mut w.two_sided, "two-sided").on_hover_text("build both halves (unchecked: single surface, e.g. fin)");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut w.two_sided, "two-sided").on_hover_text("build both halves (unchecked: single surface, e.g. fin)");
+            if !w.two_sided {
+                ui.checkbox(&mut w.left_half, "left half").on_hover_text("build the half on the left (-y) from the left foils, as flow5 and xflr5 do for fins");
+            }
+        });
         ui.checkbox(&mut w.symmetric, "symmetric foils").on_hover_text("left foils follow the right foils");
         ui.checkbox(&mut w.close_inner, "close root").on_hover_text("close the root side (panel method)");
         ui.end_row();

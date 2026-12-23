@@ -13,6 +13,13 @@ impl App {
         self.dirty = dirty;
         self.undo.clear();
         self.redo.clear();
+        self.undo_gesture = None;
+        self.opening = None;
+        self.file_stamp = None;
+        self.recovered_from = None;
+        if let Some(slot) = &self.autosave {
+            slot.clear();
+        }
         self.sel_foil = self.project.foils.first().map(|f| f.name.clone());
         self.sel_plane = 0;
         self.fui = Default::default();
@@ -30,11 +37,74 @@ impl App {
     pub(crate) fn open_dialog(&mut self) {
         if self.headless { return; }
         if let Some(p) = rfd::FileDialog::new().add_filter("Foiley project", &["foiley", "json"]).pick_file() {
-            self.load_async(p);
+            self.leave(Leave::Open(p));
+        }
+    }
+
+    /// End the open project for `next`; ask first when it has unsaved changes.
+    pub(crate) fn leave(&mut self, next: Leave) {
+        if self.dirty {
+            self.leaving = Some(next);
+        } else {
+            self.leave_now(next);
+        }
+    }
+
+    fn leave_now(&mut self, next: Leave) {
+        self.leaving = None;
+        match next {
+            Leave::New => self.replace_project(Project::starter(), None, false),
+            Leave::Open(path) => self.load_async(path),
+            Leave::Recover(recovery) => self.load_async(recovery.file),
+            Leave::Close => self.closing = true,
+        }
+    }
+
+    /// The "save the changes?" question.
+    fn leave_dialog(&mut self, ctx: &egui::Context) {
+        // "Save" ends here once the file is written, whoever asked for it
+        if !self.dirty {
+            if let Some(next) = self.leaving.take() {
+                self.leave_now(next);
+            }
+        }
+        let Some(next) = self.leaving.clone() else { return };
+        let action = match &next {
+            Leave::New => "starting a new project".to_owned(),
+            Leave::Open(path) => format!("opening {}", path.file_name().unwrap_or_default().to_string_lossy()),
+            Leave::Recover(recovery) => format!("recovering {}", recovery.label()),
+            Leave::Close => "closing Foiley Studio".to_owned(),
+        };
+        let (mut save, mut discard, mut cancel) = (false, false, false);
+        let modal = egui::Modal::new(egui::Id::new("unsaved changes")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading("Unsaved changes");
+            ui.label(format!("Save the changes to '{}' before {action}?", self.project.name));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!self.io_busy, |ui| save = ui.button(RichText::new("Save").strong()).clicked());
+                discard = ui.button("Discard").clicked();
+                cancel = ui.button("Cancel").clicked();
+                if self.io_busy {
+                    ui.spinner();
+                }
+            });
+        });
+        if save {
+            self.save(false);
+        } else if discard {
+            // the project stays marked until the next one has really been read
+            if next == Leave::Close {
+                self.dirty = false;
+            }
+            self.leave_now(next);
+        } else if cancel || modal.should_close() {
+            self.leaving = None;
         }
     }
 
     pub(crate) fn load_async(&mut self, p: PathBuf) {
+        self.opening = Some(self.version.revision);
         self.queued_io.push_back(IoTask::Load { owner: self.version.project, path: p });
         self.start_next_io();
     }
@@ -49,7 +119,33 @@ impl App {
         } else {
             self.path.clone().unwrap()
         };
+        if self.changed_on_disk(&path) {
+            let overwrite = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Foiley Studio")
+                .set_description(format!("{} was changed by another program since it was opened here. Overwrite it?", path.display()))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if overwrite != rfd::MessageDialogResult::Yes {
+                return;
+            }
+        }
         self.save_to(path, false);
+    }
+
+    /// Whether the project file was written by someone else since Studio last
+    /// read or wrote it.
+    pub(crate) fn changed_on_disk(&self, path: &Path) -> bool {
+        let Some((known, stamp)) = self.file_stamp.as_ref().filter(|(known, _)| known == path) else { return false };
+        std::fs::metadata(known).and_then(|m| m.modified()).is_ok_and(|now| now != *stamp)
+    }
+
+    fn autosave_now(&mut self) {
+        self.autosave_at = Instant::now();
+        let Some(slot) = &self.autosave else { return };
+        slot.note_origin(self.path.as_deref());
+        let file = slot.file.clone();
+        self.save_to(file, true);
     }
 
     pub(crate) fn save_to(&mut self, path: PathBuf, autosave: bool) {
@@ -86,19 +182,45 @@ impl App {
         self.io_busy = false;
         match message {
             IoMsg::Loaded { project, result } if project == self.version.project => match result {
-                Ok((project, path)) => {
-                    self.replace_project(project, Some(path.clone()), false);
-                    self.notify(format!("opened {}", path.display()), false);
+                Ok((_, path)) if self.dirty && self.opening.is_some_and(|revision| revision != self.version.revision) => {
+                    self.notify(format!("{} not opened: the project was changed while it was read", path.display()), true);
                 }
+                Ok((project, path)) => match self.recoveries.iter().position(|r| r.file == path) {
+                    // recovered work has never been saved: it goes back to the
+                    // file it came from, or to a new one, not to the autosave
+                    Some(i) => {
+                        let recovery = self.recoveries.remove(i);
+                        self.replace_project(project, recovery.origin.clone(), true);
+                        self.recovered_from = Some(recovery.file);
+                        let target = recovery.origin.map_or_else(|| "a file".into(), |p| p.display().to_string());
+                        self.notify(format!("recovered the autosaved project; save it to {target} to keep it"), false);
+                    }
+                    None => {
+                        self.replace_project(project, Some(path.clone()), false);
+                        self.stamp_file(&path);
+                        self.notify(format!("opened {}", path.display()), false);
+                    }
+                },
                 Err(e) => self.notify(e, true),
             },
-            IoMsg::Saved { version, autosave, result } if version.project == self.version.project => match result {
-                Ok(path) if !autosave => {
+            IoMsg::Saved { version, autosave, result } => match result {
+                Ok(path) if !autosave && version.project == self.version.project => {
                     self.path = Some(path.clone());
-                    if version == self.version { self.dirty = false; }
+                    self.stamp_file(&path);
+                    if version == self.version {
+                        self.dirty = false;
+                        // nothing is left that only an autosave holds
+                        if let Some(slot) = &self.autosave {
+                            slot.clear();
+                        }
+                    }
+                    if let Some(recovered) = self.recovered_from.take() {
+                        autosave::remove(&recovered);
+                    }
                     self.notify(format!("saved {}", path.display()), false);
                 }
-                Err(e) => self.notify(format!("save failed: {e}"), true),
+                // also when another project has been opened since: that work is not on disk
+                Err(e) => self.notify(format!("{} failed: {e}", if autosave { "autosave" } else { "save" }), true),
                 _ => {}
             },
             _ => {}
@@ -198,7 +320,7 @@ impl App {
                     r.context_menu(|ui| {
                         if ui.button("Duplicate").clicked() {
                             let mut p = self.project.planes[i].clone();
-                            p.name = format!("{} copy", p.name);
+                            p.name = self.project.unique_plane_name(&format!("{} copy", p.name));
                             self.snapshot();
                             self.project.planes.push(p);
                             ui.close();
@@ -229,7 +351,7 @@ impl App {
                     let wf = self.project.foils.first().map(|f| f.name.clone()).unwrap_or_else(|| "NACA 2412".into());
                     let tf = self.project.foils.get(1).map(|f| f.name.clone()).unwrap_or_else(|| wf.clone());
                     let mut p = Plane::default_plane(&wf, &tf);
-                    p.name = format!("Plane {}", self.project.planes.len() + 1);
+                    p.name = (self.project.planes.len() + 1..).map(|n| format!("Plane {n}")).find(|n| self.project.planes.iter().all(|q| &q.name != n)).unwrap();
                     self.project.planes.push(p);
                     self.sel_plane = self.project.planes.len() - 1;
                     self.module = Module::PlaneDesign;
@@ -251,8 +373,12 @@ impl eframe::App for App {
         self.process_jobs();
         // crash safety: autosave every 3 minutes when modified
         if !self.headless && self.dirty && self.autosave_at.elapsed() > Duration::from_secs(180) && !self.io_busy {
-            self.autosave_at = Instant::now();
-            self.save_to(std::env::temp_dir().join("foiley_autosave.foiley"), true);
+            self.autosave_now();
+        }
+        self.track_gesture(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.dirty {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leave(Leave::Close);
         }
         // keyboard shortcuts
         let (s, o, z, y) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::S), i.modifiers.command && i.key_pressed(egui::Key::O), i.modifiers.command && i.key_pressed(egui::Key::Z), i.modifiers.command && i.key_pressed(egui::Key::Y)));
@@ -280,7 +406,7 @@ impl eframe::App for App {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("New project").clicked() {
-                        self.replace_project(Project::starter(), None, false);
+                        self.leave(Leave::New);
                         ui.close();
                     }
                     if ui.button("Open...        Ctrl+O").clicked() {
@@ -300,10 +426,22 @@ impl eframe::App for App {
                         ui.close();
                         self.import_dialog();
                     }
-                    let recovery = std::env::temp_dir().join("foiley_autosave.foiley");
-                    if !self.headless && recovery.exists() && ui.button("Recover autosave").clicked() {
-                        ui.close();
-                        self.load_async(recovery);
+                    if !self.recoveries.is_empty() {
+                        ui.menu_button("Recover autosave", |ui| {
+                            for recovery in self.recoveries.clone() {
+                                if ui.button(recovery.label()).clicked() {
+                                    ui.close();
+                                    self.leave(Leave::Recover(recovery));
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Delete these autosaves").clicked() {
+                                ui.close();
+                                for recovery in self.recoveries.drain(..) {
+                                    autosave::remove(&recovery.file);
+                                }
+                            }
+                        });
                     }
                 });
                 ui.menu_button("Edit", |ui| {
@@ -364,6 +502,10 @@ impl eframe::App for App {
             Module::PlaneAnalysis => self.plane_analysis(ui),
             Module::Stability => self.stability(ui),
         });
+        self.leave_dialog(ctx);
+        if self.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.jobs.running() > 0 || self.io_busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -379,6 +521,24 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.jobs.cancel_all();
+        // Files being written, or waiting to be, are finished first.
+        self.queued_io.retain(|task| matches!(task, IoTask::Save { .. }));
+        if self.dirty && !self.headless {
+            // closed without the question (a log-off, say): keep the work
+            self.autosave_now();
+        }
+        while self.io_busy {
+            let Ok(message) = self.io_rx.recv_timeout(Duration::from_secs(60)) else { break };
+            if matches!(message, IoMsg::Loaded { .. }) {
+                self.io_busy = false;
+                self.start_next_io();
+            } else {
+                self.process_io(message);
+            }
+        }
+        if let Some(slot) = self.autosave.take() {
+            slot.close(self.dirty);
+        }
         if let Some(gl) = gl {
             if let Ok(mut renderer) = self.view3d_gl.lock() {
                 renderer.destroy(gl);

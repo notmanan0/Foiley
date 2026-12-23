@@ -419,11 +419,16 @@ impl App {
                             }
                         }
                     }
-                    let mut name = foil.name.clone();
-                    if ui.add(egui::TextEdit::singleline(&mut name).desired_width(120.0)).on_hover_text("rename (updates polars and wings using it)").lost_focus() && name != foil.name && !name.trim().is_empty() && self.project.foil(&name).is_none() {
-                        self.snapshot_foil_geometry();
-                        self.rename_foil(&foil.name, &name);
-                        self.sel_foil = Some(name);
+                    let (field, renamed) = widgets::name_edit(ui, ("foil name", &foil.name), &foil.name, Some(120.0));
+                    field.on_hover_text("rename (updates polars and wings using it)");
+                    if let Some(name) = renamed {
+                        if self.project.foil(&name).is_some() {
+                            self.notify(format!("not renamed: there is already a foil named '{name}'"), true);
+                        } else {
+                            self.snapshot_foil_geometry();
+                            self.rename_foil(&foil.name, &name);
+                            self.sel_foil = Some(name);
+                        }
                     }
                 });
             });

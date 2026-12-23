@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// The numbers of a batch list, separated by `;`, `,` or spaces; an entry
+/// that is not a number in `range` is reported, never dropped.
+fn parse_list(what: &str, text: &str, range: std::ops::RangeInclusive<f64>) -> Result<Vec<f64>, String> {
+    text.split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.parse().ok().filter(|v| range.contains(v)).ok_or_else(|| format!("{what} list: '{entry}' is not a number from {} to {}", range.start(), range.end())))
+        .collect()
+}
+
+#[test]
+fn batch_lists_take_semicolons_and_report_bad_entries() {
+    assert_eq!(parse_list("Ncrit", "9; 11,7", 0.1..=20.0), Ok(vec![9.0, 11.0, 7.0]));
+    assert_eq!(parse_list("Ncrit", " ", 0.1..=20.0), Ok(vec![]));
+    for bad in ["9; x", "nan", "9; 200"] {
+        assert!(parse_list("Ncrit", bad, 0.1..=20.0).is_err(), "{bad}");
+    }
+}
+
 impl App {
     pub fn foil_analysis(&mut self, ui: &mut egui::Ui) {
         let mut labels = polar_labels(&self.project.foil_polars);
@@ -139,10 +158,10 @@ impl App {
                         num(ui, "Re to", &mut self.fui.batch_re[1], 1e4, 1e3..=1e9, "highest Reynolds number");
                         int(ui, "count (geometric)", &mut self.fui.batch_count, 1..=usize::MAX, "number of Reynolds numbers, geometrically spaced (rounded to 1000; duplicates are dropped)");
                         ui.label("Mach list");
-                        ui.text_edit_singleline(&mut self.fui.batch_mach);
+                        ui.text_edit_singleline(&mut self.fui.batch_mach).on_hover_text("one or more numbers, separated by ; or , (decimal point, not comma)");
                         ui.end_row();
                         ui.label("Ncrit list");
-                        ui.text_edit_singleline(&mut self.fui.batch_ncrit);
+                        ui.text_edit_singleline(&mut self.fui.batch_ncrit).on_hover_text("one or more numbers, separated by ; or , (decimal point, not comma)");
                         ui.end_row();
                     });
                     ui.label("foils:");
@@ -159,9 +178,15 @@ impl App {
                             }
                         }
                     });
-                    let parse = |s: &str| -> Vec<f64> { s.split(',').filter_map(|t| t.trim().parse().ok()).collect() };
                     let res = re_list_geometric(self.fui.batch_re[0], self.fui.batch_re[1], self.fui.batch_count);
-                    let (machs, ncs) = (parse(&self.fui.batch_mach), parse(&self.fui.batch_ncrit));
+                    let lists = parse_list("Mach", &self.fui.batch_mach, 0.0..=0.9).and_then(|m| Ok((m, parse_list("Ncrit", &self.fui.batch_ncrit, 0.1..=20.0)?)));
+                    let (machs, ncs) = match lists {
+                        Ok(lists) => lists,
+                        Err(e) => {
+                            ui.label(RichText::new(e).color(Color32::from_rgb(230, 80, 70)));
+                            return;
+                        }
+                    };
                     let foils: Vec<Foil> = self.project.foils.iter().filter(|f| self.fui.batch_foils.contains(&f.name)).cloned().collect();
                     let n = foils.len() * res.len() * machs.len().max(1) * ncs.len().max(1);
                     if ui.add_enabled(n > 0, egui::Button::new(format!("Run batch ({n} polars)"))).clicked() {
@@ -236,9 +261,12 @@ impl App {
                                 }
                                 ui.close();
                             }
-                            if ui.button("Export XFoil text").clicked() {
+                            let text = p.to_xfoil_text();
+                            let r = ui.add_enabled(text.is_ok(), egui::Button::new("Export XFoil text"));
+                            let r = if let Err(e) = &text { r.on_disabled_hover_text(e.to_string()) } else { r };
+                            if let (true, Ok(text)) = (r.clicked(), text) {
                                 if let Some(path) = crate::file_dialog(ui.ctx()).and_then(|dialog| dialog.set_file_name(format!("{}.txt", p.export_stem())).save_file()) {
-                                    export = Some((path, p.to_xfoil_text()));
+                                    export = Some((path, text));
                                 }
                                 ui.close();
                             }

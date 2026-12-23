@@ -4,6 +4,7 @@ use super::*;
 
 impl App {
     pub fn stability(&mut self, ui: &mut egui::Ui) {
+        self.refresh_outdated();
         let stab_polars: Vec<_> = self.project.plane_polars.iter().filter(|p| p.points.iter().any(|o| o.stability.is_some() || o.stability_error.is_some())).collect();
         if stab_polars.is_empty() {
             ui.vertical_centered(|ui| {
@@ -20,6 +21,9 @@ impl App {
         }
         let key = self.pui.sel_polar.clone().filter(|k| stab_polars.iter().any(|p| (p.plane.clone(), p.name.clone()) == *k)).unwrap_or_else(|| (stab_polars[0].plane.clone(), stab_polars[0].name.clone()));
         let pol = stab_polars.iter().find(|p| p.plane == key.0 && p.name == key.1).unwrap();
+        if self.pui.is_outdated(&key.0, &key.1) {
+            ui.label(RichText::new(super::analysis::EDITED_SINCE).color(Color32::from_rgb(230, 160, 60)));
+        }
         let pts: Vec<&PlaneOpp> = pol.points.iter().filter(|o| o.stability.is_some()).collect();
         let missing: Vec<&PlaneOpp> = pol.points.iter().filter(|o| o.stability.is_none() && o.stability_error.is_some()).collect();
         let missing_text = missing.iter().map(|o| format!("alpha {:.2}  V {:.2}  ctrl {:.3}: {}", o.alpha, o.velocity, o.ctrl, o.stability_error.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n");

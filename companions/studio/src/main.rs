@@ -91,6 +91,10 @@ fn main() {
         }
         error.exit()
     });
+    if let Err(e) = foiley_app::jobs::check_threads(cli.threads) {
+        eprintln!("foiley-studio: {e}");
+        std::process::exit(1);
+    }
     #[cfg(feature = "snap")]
     if let Some(Cmd::Snap(snap)) = cli.cmd {
         snap.run(cli.threads);

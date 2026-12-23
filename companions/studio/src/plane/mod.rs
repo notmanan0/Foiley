@@ -66,6 +66,9 @@ pub struct PlaneUi {
     /// Cached RK4 stability time-response series so the UI thread does not
     /// re-integrate 2,000 ODE steps on every mouse hover / scroll frame.
     resp_cache: Option<CachedResponse>,
+    /// 3D polars (plane, name) whose plane was edited since they ran, at the
+    /// project revision they were compared at
+    outdated: Option<(crate::ProjectRevision, HashSet<(String, String)>)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -126,7 +129,15 @@ impl Default for PlaneUi {
             resp_amp: 0.2,
             resp_arg: 0.5,
             resp_cache: None,
+            outdated: None,
         }
+    }
+}
+
+impl PlaneUi {
+    /// Whether the plane of a 3D polar was edited since the polar ran.
+    fn is_outdated(&self, plane: &str, polar: &str) -> bool {
+        self.outdated.as_ref().is_some_and(|(_, edited)| edited.iter().any(|(p, n)| p == plane && n == polar))
     }
 }
 
@@ -510,14 +521,35 @@ impl App {
         result
     }
 
-    fn edit_active_plane(&mut self, edited: Plane) {
-        if edited == self.project.planes[self.sel_plane] {
+    pub(crate) fn edit_active_plane(&mut self, mut edited: Plane) {
+        let current = &self.project.planes[self.sel_plane];
+        if edited == *current {
             return;
         }
+        // Polars belong to a plane by its name, so no two planes may share one.
+        if edited.name != current.name && self.project.planes.iter().enumerate().any(|(i, p)| i != self.sel_plane && p.name == edited.name) {
+            let taken = std::mem::replace(&mut edited.name, current.name.clone());
+            self.notify(format!("not renamed: there is already a plane named '{taken}'"), true);
+            if edited == self.project.planes[self.sel_plane] {
+                return;
+            }
+        }
+        let current = &self.project.planes[self.sel_plane];
+        // Adding or removing something is a step of its own; changed values
+        // join the drag or the typing they are part of.
+        let same_parts = edited.wings.len() == current.wings.len()
+            && edited.fuses.len() == current.fuses.len()
+            && edited.point_masses.len() == current.point_masses.len()
+            && edited.wings.iter().zip(&current.wings).all(|(a, b)| a.sections.len() == b.sections.len());
         if let Err(error) = edited.validate() {
             self.toast = Some((error, std::time::Instant::now(), true));
         }
-        self.snapshot_plane_geometry();
+        if same_parts {
+            self.snapshot_gesture();
+        } else {
+            self.snapshot();
+        }
+        self.pui.invalidate_mesh_key(&self.jobs);
         let before = &self.project.planes[self.sel_plane];
         let old_name = &before.name;
         // 3D polars of this plane, finished or running, follow a rename and
@@ -549,6 +581,16 @@ impl App {
             self.fui.follow_plane_rename(old_name, &edited.name);
         }
         self.project.planes[self.sel_plane] = edited;
+    }
+
+    /// Find the 3D polars whose plane was edited since they ran (after a
+    /// change of the project; see `PlaneUi::is_outdated`).
+    fn refresh_outdated(&mut self) {
+        if self.pui.outdated.as_ref().is_none_or(|(version, _)| *version != self.version) {
+            let planes = &self.project.planes;
+            let edited = self.project.plane_polars.iter().filter(|q| q.manifest.is_some() && planes.iter().any(|p| p.name == q.plane && !q.matches_plane_geometry(p)));
+            self.pui.outdated = Some((self.version, edited.map(|q| (q.plane.clone(), q.name.clone())).collect()));
+        }
     }
 
     fn preview_mesh_key(&mut self, options: &MeshOptions) -> u64 {
