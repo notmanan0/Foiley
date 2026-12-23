@@ -25,6 +25,7 @@ pub mod geom;
 pub mod linear_panel;
 pub mod mesh;
 pub mod provenance;
+mod section_cm;
 pub mod stability;
 mod trimmed_glide;
 pub mod vlm;

@@ -24,8 +24,8 @@ pub enum StabilityModel {
     #[default]
     Inviscid,
     /// the reduced loads of the operating point: viscous strip drag (with
-    /// the strips' local velocity under rotation) and section Cm, extra
-    /// drag, fuselage friction
+    /// the strips' local velocity under rotation), what the boundary layer
+    /// changes in the section Cm, extra drag, fuselage friction
     FullLoad,
 }
 
