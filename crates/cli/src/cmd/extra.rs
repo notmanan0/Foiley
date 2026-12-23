@@ -1,4 +1,4 @@
-use crate::io::{ext_lower, import_file};
+use crate::io::{ext_lower, guard_save, import_file, preflight_output};
 use foiley_app::Project;
 use foiley_foil2d::{AnalysisSettings, Foil, Sweep};
 use std::path::PathBuf;
@@ -6,9 +6,27 @@ use std::path::PathBuf;
 pub fn run_avl(file: Option<PathBuf>, mass: Option<PathBuf>, run: Option<PathBuf>, exec: bool, json: bool) -> Result<(), String> {
     let mut sess = foiley_aero3d::avl::AvlSession::default();
     if let Some(ref f) = file {
-        if matches!(ext_lower(f).as_str(), "foiley" | "json") {
-            let proj = Project::load(f)?;
-            let plane = proj.planes.first().ok_or("project contains no planes")?;
+        // .avl files keep all that Foiley's own planes cannot hold; anything
+        // else goes through the project
+        if !matches!(ext_lower(f).as_str(), "avl" | "txt" | "dat" | "") {
+            let proj = if matches!(ext_lower(f).as_str(), "foiley" | "json") {
+                Project::load(f)?
+            } else {
+                let mut p = Project::new("avl");
+                import_file(&mut p, f)?;
+                // a plane file names its foils; look for them beside it
+                if let Some(plane) = p.planes.first().cloned() {
+                    let dirs: Vec<&std::path::Path> = f.parent().into_iter().collect();
+                    p.ensure_plane_foils(&plane, &dirs);
+                    for name in plane.foil_names() {
+                        if p.foil(&name).is_none() {
+                            return Err(format!("foil '{name}' used by the plane was not found beside {}", f.display()));
+                        }
+                    }
+                }
+                p
+            };
+            let plane = proj.planes.first().ok_or("the file contains no planes")?;
             let db = proj.foil_db();
             sess.set_aircraft(foiley_aero3d::avl::plane_to_avl(plane, &db, 0.0, None));
             sess.mass = Some(foiley_aero3d::avl::plane_to_mass(plane, &db, 1.225));
@@ -23,6 +41,9 @@ pub fn run_avl(file: Option<PathBuf>, mass: Option<PathBuf>, run: Option<PathBuf
     if let Some(ref r) = run {
         sess.load_run_file(r)?;
     }
+    for note in sess.notes.drain(..) {
+        note!("  ** {note}");
+    }
     if !exec {
         let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
         return sess.run_stream(stdin.lock(), stdout.lock());
@@ -31,8 +52,13 @@ pub fn run_avl(file: Option<PathBuf>, mass: Option<PathBuf>, run: Option<PathBuf
         return Err("AVL --exec requires an input file".into());
     }
     sess.ensure_derivs()?;
-    if sess.cases[sess.cur_case].inertia.is_some_and(|i| i.mass > 0.0) {
-        sess.ensure_dynamics()?;
+    let case = &sess.cases[sess.cur_case];
+    if case.inertia.is_some_and(|i| i.mass > 0.0) {
+        if case.velocity > 0.0 {
+            sess.ensure_dynamics()?;
+        } else {
+            note!("  no flight modes: the airspeed is not known; give it in a --run file (\"velocity = 15\")");
+        }
     }
     let (Some(sys), Some(sol), Some(derivs)) = (&sess.system, &sess.last_sol, &sess.last_derivs) else {
         return Err("AVL --exec produced no solution".into());
@@ -55,17 +81,21 @@ pub fn run_avl(file: Option<PathBuf>, mass: Option<PathBuf>, run: Option<PathBuf
 }
 
 pub fn run_project(file: PathBuf, save: Option<PathBuf>) -> Result<(), String> {
+    guard_save(&save, &[&Some(file.clone())])?;
+    if let Some(out) = &save {
+        preflight_output(out, false)?;
+    }
     let p = if matches!(ext_lower(&file).as_str(), "foiley" | "json") {
         Project::load(&file)?
     } else {
         let mut p = Project::new(&file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
         let msg = import_file(&mut p, &file)?;
-        eprintln!("  imported {msg}");
+        note!("  imported {msg}");
         p
     };
     if let Some(out) = &save {
         p.save(out)?;
-        eprintln!("  saved {}", out.display());
+        note!("  saved {}", out.display());
     }
     println!("project '{}'", p.name);
     println!("  foils ({}): {}", p.foils.len(), p.foils.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "));
@@ -118,6 +148,25 @@ pub fn run_prop(blades: usize, radius: f64, velocity: f64, rpm: f64, thrust: f64
     Ok(())
 }
 
+/// The foil, settings and angle of a `foil_point` request: absent keys have
+/// defaults; a wrong type or an unknown key is an error, not a default.
+fn point_request(req: &serde_json::Value) -> Result<(String, AnalysisSettings, f64), String> {
+    const KEYS: [&str; 6] = ["op", "id", "foil", "re", "alpha", "mach"];
+    if let Some(key) = req.as_object().into_iter().flat_map(|o| o.keys()).find(|key| !KEYS.contains(&key.as_str())) {
+        return Err(format!("unknown key '{key}' (foil_point takes foil, re, alpha and mach)"));
+    }
+    let number = |key: &str, default: f64| match req.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_f64().ok_or_else(|| format!("'{key}' must be a number, not {v}")),
+    };
+    let foil = match req.get("foil") {
+        None => "NACA 2412",
+        Some(v) => v.as_str().ok_or_else(|| format!("'foil' must be a string, not {v}"))?,
+    };
+    let settings = AnalysisSettings { re: number("re", 5e5)?, mach: number("mach", 0.0)?, ..Default::default() };
+    Ok((foil.to_owned(), settings, number("alpha", 0.0)?))
+}
+
 pub fn run_serve() -> Result<(), String> {
     use std::io::{BufRead, Write};
     let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
@@ -146,17 +195,20 @@ pub fn run_serve() -> Result<(), String> {
                 break;
             }
             "foil_point" => {
-                let name = req["foil"].as_str().unwrap_or("NACA 2412");
-                let re = req["re"].as_f64().unwrap_or(5e5);
-                let alpha = req["alpha"].as_f64().unwrap_or(0.0);
-                let mach = req["mach"].as_f64().unwrap_or(0.0);
-                let st = AnalysisSettings { re, mach, ..Default::default() };
-                let entry = if let Some(pair) = prepared_cache.get(name) {
+                let (name, st, alpha) = match point_request(&req) {
+                    Ok(point) => point,
+                    Err(e) => {
+                        let _ = writeln!(out, "{}", serde_json::json!({ "ok": false, "error": e }));
+                        let _ = out.flush();
+                        continue;
+                    }
+                };
+                let entry = if let Some(pair) = prepared_cache.get(&name) {
                     Ok(pair.clone())
                 } else {
-                    Foil::naca(name).and_then(|f| {
+                    Foil::naca(&name).and_then(|f| {
                         let pf = foiley_foil2d::analysis::PreparedFoil::new(&f, &st.paneling, st.wake_length)?;
-                        prepared_cache.insert(name.to_string(), (f.clone(), pf.clone()));
+                        prepared_cache.insert(name.clone(), (f.clone(), pf.clone()));
                         Ok((f, pf))
                     })
                 };
@@ -174,4 +226,18 @@ pub fn run_serve() -> Result<(), String> {
         let _ = out.flush();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::point_request;
+    use serde_json::json;
+
+    #[test]
+    fn serve_reports_wrong_types_and_unknown_keys() {
+        assert!(point_request(&json!({"op": "foil_point", "alpha": 2})).is_ok());
+        for bad in [json!({"alpha": "5"}), json!({"Re": 3e5}), json!({"foil": 2412})] {
+            assert!(point_request(&bad).is_err(), "{bad}");
+        }
+    }
 }

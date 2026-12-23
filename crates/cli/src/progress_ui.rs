@@ -4,7 +4,33 @@
 use foiley_app::{Job, JobManager, JobStatus};
 use foiley_core::progress::LogLevel;
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// Whether stderr carries JSON lines (`--json-progress`).
+static JSON: AtomicBool = AtomicBool::new(false);
+
+pub fn set_json(on: bool) {
+    JSON.store(on, Ordering::Relaxed);
+}
+
+/// See the `note!` macro.
+pub fn note(text: &str) {
+    if JSON.load(Ordering::Relaxed) {
+        eprintln!("{}", serde_json::json!({"event": "note", "text": text.trim()}));
+    } else {
+        eprintln!("{text}");
+    }
+}
+
+/// The message a failed command ends with.
+pub fn error(text: &str) {
+    if JSON.load(Ordering::Relaxed) {
+        eprintln!("{}", serde_json::json!({"event": "error", "text": text}));
+    } else {
+        eprintln!("error: {text}");
+    }
+}
 
 pub struct Ui {
     pub quiet: bool,
@@ -29,13 +55,17 @@ impl Ui {
     }
 
     fn clear(&self) {
-        if self.tty {
+        if self.tty && !self.json {
             eprint!("\r\x1b[2K");
         }
     }
 
     /// Draw progress / flush log lines for a running job.
     pub fn tick(&mut self, job: &Job) {
+        if INTERRUPTS.load(Ordering::SeqCst) > 0 && !job.progress.is_cancelled() {
+            note("\n  cancelling... (press Ctrl-C again to quit immediately)");
+            job.cancel();
+        }
         let p = &job.progress;
         let min = if self.verbose { LogLevel::Debug } else { LogLevel::Info };
         for l in p.drain_log() {
@@ -89,7 +119,7 @@ impl Ui {
 
     /// Run a job to completion, showing progress.  Ctrl-C cancels gracefully.
     pub fn wait(&mut self, mgr: &JobManager, job: &std::sync::Arc<Job>) -> Result<(), String> {
-        install_ctrlc(job.clone());
+        install_ctrlc();
         let st = mgr.wait(job.id, |j| self.tick(j));
         self.tick(job);
         if !self.quiet && !self.json {
@@ -110,56 +140,50 @@ impl Ui {
     }
 }
 
-/// Ctrl-C: first press cancels the running job (results so far are kept
-/// where possible), second press exits.
-fn install_ctrlc(job: std::sync::Arc<Job>) {
-    use std::sync::Mutex;
-    static CURRENT: Mutex<Option<std::sync::Arc<Job>>> = Mutex::new(None);
-    *CURRENT.lock().unwrap() = Some(job);
+/// Ctrl-C presses so far.  The first cancels the running job (`Ui::tick`
+/// sees it within 50 ms; results so far are kept where possible), the second
+/// ends the program.
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+fn install_ctrlc() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = ctrlc_hook(Box::new(|| {
-            static PRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if PRESSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
-                std::process::exit(130);
-            }
-            if let Some(j) = CURRENT.lock().unwrap().as_ref() {
-                eprintln!("\n  cancelling... (press Ctrl-C again to quit immediately)");
-                j.cancel();
-            }
-        }));
-    });
+    ONCE.call_once(ctrlc_hook);
 }
 
 #[cfg(windows)]
-fn ctrlc_hook(f: Box<dyn Fn() + Send + Sync>) -> Result<(), ()> {
-    use std::sync::OnceLock;
-    static HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-    let _ = HANDLER.set(f);
+fn ctrlc_hook() {
     #[link(name = "kernel32")]
     extern "system" {
         fn SetConsoleCtrlHandler(h: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
-    unsafe extern "system" fn h(ty: u32) -> i32 {
-        if ty == 0 {
-            if let Some(f) = HANDLER.get() {
-                f();
-            }
-            1
-        } else {
-            0
+    unsafe extern "system" fn on_event(event: u32) -> i32 {
+        const CTRL_C_EVENT: u32 = 0;
+        if event != CTRL_C_EVENT {
+            return 0;
         }
+        if INTERRUPTS.fetch_add(1, Ordering::SeqCst) > 0 {
+            std::process::exit(130);
+        }
+        1
     }
-    let ok = unsafe { SetConsoleCtrlHandler(Some(h), 1) };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(())
-    }
+    unsafe { SetConsoleCtrlHandler(Some(on_event), 1) };
 }
 
-#[cfg(not(windows))]
-fn ctrlc_hook(_f: Box<dyn Fn() + Send + Sync>) -> Result<(), ()> {
-    // Default SIGINT behaviour (terminate) on other platforms.
-    Err(())
+#[cfg(unix)]
+fn ctrlc_hook() {
+    const SIGINT: i32 = 2;
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        fn _exit(status: i32) -> !;
+    }
+    // only what a signal handler may do: an atomic and _exit
+    extern "C" fn on_interrupt(_: i32) {
+        if INTERRUPTS.fetch_add(1, Ordering::SeqCst) > 0 {
+            unsafe { _exit(130) };
+        }
+    }
+    unsafe { signal(SIGINT, on_interrupt) };
 }
+
+#[cfg(not(any(windows, unix)))]
+fn ctrlc_hook() {}

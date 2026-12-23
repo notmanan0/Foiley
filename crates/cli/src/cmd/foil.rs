@@ -1,5 +1,5 @@
 use crate::args::{FoilCmd, Format, GenFamily};
-use crate::io::{csv_escape, emit_foil, foil_polar_table, guard_paths, load_project, parse_list, parse_n, parse_range, preflight_output, publish, resolve_foil, run_job, same_file, write_out, write_point_details};
+use crate::io::{csv_escape, emit_foil, foil_polar_table, guard_paths, guard_save, load_project, load_save, parse_list, parse_n, parse_range, preflight_output, publish, resolve_foil, run_job, same_file, write_file, write_out, write_point_details};
 use crate::progress_ui::Ui;
 use foiley_aero3d::PlanePolar;
 use foiley_app::{JobKind, JobManager, JobOutput, Project};
@@ -7,6 +7,7 @@ use foiley_foil2d::analysis::PolarType;
 use foiley_foil2d::batch::BatchCase;
 use foiley_foil2d::foil::Paneling;
 use foiley_foil2d::{Foil, Sweep};
+use std::path::PathBuf;
 
 pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String> {
     match fc {
@@ -46,6 +47,23 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             st.alpha_fixed = at_alpha;
             let [hx, hy] = parse_n::<2>(&hinge, "--hinge needs x/c,y/t")?;
             st.flap_hinge = (hx, hy);
+            let given: Vec<&str> = [("--alpha", alpha.is_some()), ("--cl", cl.is_some()), ("--re-sweep", re_sweep.is_some()), ("--flap-sweep", flap_sweep.is_some())].into_iter().filter(|g| g.1).map(|g| g.0).collect();
+            if given.len() > 1 {
+                return Err(format!("give one sweep, not {}", given.join(" and ")));
+            }
+            // a sweep names its polar type; 1 is the default of --type
+            let needs = match ptype {
+                4 => "--re-sweep",
+                6 => "--flap-sweep",
+                _ => "",
+            };
+            let fits = match given.first() {
+                Some(g @ (&"--re-sweep" | &"--flap-sweep")) => ptype == 1 || *g == needs,
+                _ => needs.is_empty(),
+            };
+            if !fits {
+                return Err(if needs.is_empty() { format!("{} makes a type {} polar, not type {ptype}", given[0], if given[0] == "--re-sweep" { 4 } else { 6 }) } else { format!("a type {ptype} polar needs {needs} from:to:step (and --at-alpha)") });
+            }
             let sweep = match (alpha, cl, re_sweep, flap_sweep) {
                 (_, _, Some(r), _) => {
                     let (a, b, s) = parse_range(&r)?;
@@ -74,17 +92,20 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                 }
                 st.keep_details = true;
             }
+            if out.format == Format::Xfoil && matches!(st.polar_type, PolarType::FixedAlpha | PolarType::FlapSweep) {
+                return Err("XFoil's polar format holds one Reynolds number and no flap angle: use another --format for a type 4 or 6 polar".into());
+            }
             if let JobOutput::FoilPolar { polar, details } = run_job(mgr, ui, &format!("{} polar", foil.name), JobKind::FoilPolar { foil, settings: st, sweep })? {
                 let text = match out.format {
                     Format::Table => foil_polar_table(&polar),
                     Format::Csv => polar.to_csv(),
                     Format::Json => serde_json::to_string_pretty(&polar).unwrap(),
-                    Format::Xfoil => polar.to_xfoil_text(),
+                    Format::Xfoil => polar.to_xfoil_text().map_err(|e| e.to_string())?,
                 };
                 write_out(&out, &text, &[&src.project, &src.foil_file()])?;
                 if let Some(dir) = &details_dir {
                     let n = write_point_details(dir, &polar, &details)?;
-                    eprintln!("  wrote {n} point files to {}", dir.display());
+                    note!("  wrote {n} point files to {}", dir.display());
                 }
             }
         }
@@ -122,16 +143,22 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             }
         }
         FoilCmd::Batch { foils, project, re, mach, ncrit, alpha, x, out_dir, save } => {
-            let mut proj = match &save {
-                Some(p) if p.exists() => Project::load(p)?,
-                _ => load_project(&project)?,
-            };
-            let fs: Vec<Foil> = foils.iter().map(|s| resolve_foil(s, &proj)).collect::<Result<_, _>>()?;
+            for f in &foils {
+                guard_save(&save, &[&Some(PathBuf::from(f)).filter(|p| p.is_file())])?;
+            }
+            // foils are looked up in --project first, then in the project the
+            // polars are added to
+            let source = load_project(&project)?;
+            let mut proj = load_save(&save)?.unwrap_or_else(|| source.clone());
+            let fs: Vec<Foil> = foils.iter().map(|s| if source.foil(s).is_some() { resolve_foil(s, &source) } else { resolve_foil(s, &proj) }).collect::<Result<_, _>>()?;
             if fs.is_empty() {
                 return Err("give at least one foil".into());
             }
             let res = if re.contains(':') {
                 let (a, b, n) = parse_range(&re)?;
+                if !(1.0..=1000.0).contains(&n) || n.fract() != 0.0 {
+                    return Err(format!("--re from:to:count needs a whole count from 1 to 1000, not {n}"));
+                }
                 foiley_foil2d::batch::re_list_geometric(a, b, n as usize)
             } else {
                 parse_list(&re)?
@@ -139,28 +166,46 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             let cases = make_batch_cases(&res, &parse_list(&mach)?, &parse_list(&ncrit)?);
             let (a, b, s) = parse_range(&alpha)?;
             let st = x.settings()?;
+            let wanted = fs.len() * cases.len();
+            if let Some(d) = &out_dir {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            if let Some(p) = &save {
+                preflight_output(p, false)?;
+            }
             if let JobOutput::Batch(pols) = run_job(mgr, ui, "batch", JobKind::Batch { foils: fs.clone(), cases, settings: st, sweep: Sweep::Alpha { from: a, to: b, step: s } })? {
-                if let Some(d) = &out_dir {
-                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                let empty = pols.iter().filter(|p| p.points.is_empty()).count();
+                let failed = wanted.saturating_sub(pols.len()) + empty;
+                if failed >= wanted {
+                    return Err("no polar of the batch has a result (see the messages above); nothing was saved".into());
                 }
                 for p in &pols {
                     if let Some(d) = &out_dir {
-                        std::fs::write(d.join(format!("{}.csv", p.export_stem())), p.to_csv()).map_err(|e| e.to_string())?;
+                        write_file(&d.join(format!("{}.csv", p.export_stem())), p.to_csv())?;
                     } else {
                         print!("{}", foil_polar_table(p));
                     }
                 }
                 if let Some(path) = &save {
-                    for f in fs {
-                        if proj.foil(&f.name).is_none() {
-                            proj.foils.push(f);
+                    let mut stored = Vec::new();
+                    for f in &fs {
+                        let name = proj.place_foil(f);
+                        if name != f.name {
+                            note!("  the project has another foil '{}'; this one is stored as '{name}'", f.name);
                         }
+                        stored.push((f.name.clone(), f.geom_hash(), name));
                     }
-                    for p in pols {
+                    for mut p in pols {
+                        if let Some((_, _, name)) = stored.iter().find(|(foil, hash, _)| *foil == p.foil && p.foil_hash.is_none_or(|h| h == *hash)) {
+                            p.foil.clone_from(name);
+                        }
                         proj.add_foil_polar(p);
                     }
                     proj.save(path)?;
-                    eprintln!("  saved {}", path.display());
+                    note!("  saved {}", path.display());
+                }
+                if failed > 0 {
+                    return Err(format!("{failed} of {wanted} polars have no result (see the messages above); the others are kept"));
                 }
             }
         }
@@ -211,7 +256,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             if let Some(pol_spec) = from_3d_polar {
                 let polar = select_3d_polar(&proj, Some(&pol_spec))?;
                 let (chosen, regimes) = extract_3d_station_regimes(&proj, polar, wing, station.as_deref())?;
-                eprintln!(
+                note!(
                     "  3D station: {} / {} {} y = {:.3} m ({:.0}% span, c = {:.3} m, foil {})",
                     polar.plane,
                     polar.name,
@@ -226,7 +271,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                     let a = &st.analysis;
                     let differs = |s: Option<f64>, v: f64| s.is_some_and(|s| (s - v).abs() > 1e-9);
                     if differs(fam.mach, a.mach) || differs(fam.ncrit, a.ncrit) || differs(fam.xtr_top, a.xtr_top) || differs(fam.xtr_bot, a.xtr_bot) {
-                        eprintln!(
+                        note!(
                             "  note: 3D polar used foil family {} but this run uses M={} Ncrit={} xtr={},{}; pass --mach/--ncrit/--xtr to match",
                             fam.describe(), a.mach, a.ncrit, a.xtr_top, a.xtr_bot
                         );
@@ -273,12 +318,14 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             st.analysis.validate()?;
             let spar_opt = st.spar;
             if let JobOutput::Optimise(r) = run_job(mgr, ui, &format!("optimise {}", foil.name), JobKind::Optimise { foil: foil.clone(), settings: st })? {
+                // an inviscid foil has no drag
+                let ld = |c: &foiley_foil2d::optim::Candidate| if c.cd > 0.0 { c.cl / c.cd } else { 0.0 };
                 let best = r.best.as_ref().filter(|c| c.constraints_met()).ok_or("no feasible design satisfied all constraints")?;
                 if !best.op_points.is_empty() {
                     print_multipoint_summary(&r, spar_opt);
                 } else {
                     println!("# {} evaluations, {} Pareto designs", r.evaluations, r.pareto.len());
-                    println!("# base:  see `foiley foil point`; best: CL {:.4} CD {:.5} CL/CD {:.2} Cm {:.4} Cpmin {:.3}", best.cl, best.cd, best.cl / best.cd.max(1e-12), best.cm, best.cpmin);
+                    println!("# base:  see `foiley foil point`; best: CL {:.4} CD {:.5} CL/CD {:.2} Cm {:.4} Cpmin {:.3}", best.cl, best.cd, ld(best), best.cm, best.cpmin);
                 }
                 let mut f = best.foil.clone();
                 f.name = name.unwrap_or_else(|| format!("{} opt", foil.name));
@@ -301,7 +348,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                     } else {
                         let mut s = String::from("index,CL,CD,CL/CD,Cm,Cpmin\n");
                         for (i, c) in r.pareto.iter().enumerate() {
-                            s.push_str(&format!("{i},{:.5},{:.6},{:.3},{:.5},{:.4}\n", c.cl, c.cd, c.cl / c.cd.max(1e-12), c.cm, c.cpmin));
+                            s.push_str(&format!("{i},{:.5},{:.6},{:.3},{:.5},{:.4}\n", c.cl, c.cd, ld(c), c.cm, c.cpmin));
                         }
                         s
                     };
@@ -321,7 +368,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                     let saved_name = g.name.clone();
                     save_proj.foils.push(g);
                     save_proj.save(path)?;
-                    eprintln!("  saved foil '{saved_name}' to {}", path.display());
+                    note!("  saved foil '{saved_name}' to {}", path.display());
                 }
                 if out.is_none() {
                     print!("{}", f.to_dat());
@@ -357,7 +404,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             }
             if let JobOutput::Inverse(Some(f), d1) = run_job(mgr, ui, "inverse design", JobKind::Inverse { foil: foil.clone(), alpha, mode, paneling: pan, target: Some((t.clone(), seg)), iterations })? {
                 let p = f.props();
-                eprintln!("  new foil: t/c {:.2}% at {:.3}, camber {:.2}% at {:.3}, CL {:.4} at {alpha} deg", p.thickness * 100.0, p.x_thickness, p.camber * 100.0, p.x_camber, d1.cl);
+                note!("  new foil: t/c {:.2}% at {:.3}, camber {:.2}% at {:.3}, CL {:.4} at {alpha} deg", p.thickness * 100.0, p.x_thickness, p.camber * 100.0, p.x_camber, d1.cl);
                 if let Some(path) = speed_csv {
                     let mut s = String::from("x,s,q_initial,q_target\n");
                     for (i, q) in d0.q.iter().enumerate() {
@@ -381,10 +428,10 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             let f = Foil::from_recipe(&recipe, name.as_deref()).map_err(|e| e.to_string())?;
             if let GenFamily::Kt { exact: Some(list), .. } = &family {
                 if let foiley_foil2d::Recipe::KarmanTrefftz(k) = &recipe {
-                    eprintln!("  exact inviscid solution (conformal map):");
+                    note!("  exact inviscid solution (conformal map):");
                     for a in parse_list(list)? {
                         let s = k.exact(a).map_err(|e| e.to_string())?;
-                        eprintln!("    alpha {a:>6.2} deg: CL {:.5}  Cm(c/4) {:.5}", s.cl, s.cm);
+                        note!("    alpha {a:>6.2} deg: CL {:.5}  Cm(c/4) {:.5}", s.cl, s.cm);
                     }
                 }
             }
@@ -392,7 +439,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                 let mut proj = if path.exists() { Project::load(&path)? } else { Project::new("cli") };
                 let mut g = f.clone();
                 g.name = proj.unique_foil_name(&g.name);
-                eprintln!("  added {} to {}", g.name, path.display());
+                note!("  added {} to {}", g.name, path.display());
                 proj.foils.push(g);
                 proj.save(&path)?;
                 save = Some(path);
@@ -404,7 +451,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
             let proj = load_project(&src.project)?;
             let foil = resolve_foil(&src.foil, &proj)?;
             let (cst, fit) = foiley_foil2d::gen::cst::Cst::fit(&foil, order).map_err(|e| e.to_string())?;
-            eprintln!("  {}: CST order {order}, fit error rms {:.2e}, max {:.2e} (chord fractions)", foil.name, fit.rms, fit.max);
+            note!("  {}: CST order {order}, fit error rms {:.2e}, max {:.2e} (chord fractions)", foil.name, fit.rms, fit.max);
             let recipe = foiley_foil2d::Recipe::Cst(cst.clone());
             if json {
                 println!("{}", serde_json::to_string_pretty(&recipe).map_err(|e| e.to_string())?);
@@ -465,7 +512,7 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, fc: FoilCmd) -> Result<(), String>
                 f.name = n;
             }
             let p = f.props();
-            eprintln!("  {}: {} points, t/c {:.2}% at {:.3}, camber {:.2}% at {:.3}", f.name, p.points, p.thickness * 100.0, p.x_thickness, p.camber * 100.0, p.x_camber);
+            note!("  {}: {} points, t/c {:.2}% at {:.3}, camber {:.2}% at {:.3}", f.name, p.points, p.thickness * 100.0, p.x_thickness, p.camber * 100.0, p.x_camber);
             match &out {
                 Some(o) => publish(o, f.to_dat().as_bytes(), &[&src.project, &src.foil_file()])?,
                 None => print!("{}", f.to_dat()),
@@ -695,8 +742,8 @@ pub fn parse_op_point(spec: &str) -> Result<foiley_foil2d::optim::OperatingPoint
 }
 
 pub fn print_multipoint_summary(r: &foiley_foil2d::optim::OptimResult, spar: Option<foiley_foil2d::optim::SparConstraint>) {
-    eprintln!("  {} evaluations, {} Pareto design(s)", r.evaluations, r.pareto.len());
-    eprintln!("  {:14} {:>9} {:>7} {:>11} {:>9} {:>9} {:>16} {:>7}", "Point", "Re", "CL", "Goal", "Orig CD", "Cand CD", "Delta", "alpha");
+    note!("  {} evaluations, {} Pareto design(s)", r.evaluations, r.pareto.len());
+    note!("  {:14} {:>9} {:>7} {:>11} {:>9} {:>9} {:>16} {:>7}", "Point", "Re", "CL", "Goal", "Orig CD", "Cand CD", "Delta", "alpha");
     let base_ops = r.baseline.as_ref().map(|b| b.op_points.as_slice()).unwrap_or(&[]);
     let cand = r.best.as_ref();
     let cand_ops = cand.map(|c| c.op_points.as_slice()).unwrap_or(&[]);
@@ -713,11 +760,11 @@ pub fn print_multipoint_summary(r: &foiley_foil2d::optim::OptimResult, spar: Opt
             _ => "-".into(),
         };
         let a_str = co.filter(|c| c.converged).map(|c| format!("{:.2}°", c.alpha)).unwrap_or_else(|| "-".into());
-        eprintln!("  {:14} {:>9.0} {:>7.3} {:>11} {:>9} {:>9} {:>16} {:>7}", lbl, re, cl, goal, o_str, c_str, d_str, a_str);
+        note!("  {:14} {:>9.0} {:>7.3} {:>11} {:>9} {:>9} {:>16} {:>7}", lbl, re, cl, goal, o_str, c_str, d_str, a_str);
     }
     if let Some(sp) = spar {
         if let (Some(b), Some(c)) = (r.baseline.as_ref().and_then(|b| b.spar_thickness), cand.and_then(|c| c.spar_thickness)) {
-            eprintln!(
+            note!(
                 "  spar t/c @ x/c {:.2}: orig {:.2}% -> cand {:.2}% (min {:.2}% {})",
                 sp.x, b * 100.0, c * 100.0, sp.min_thickness * 100.0, if c + 1e-6 >= sp.min_thickness { "OK" } else { "TOO THIN" }
             );

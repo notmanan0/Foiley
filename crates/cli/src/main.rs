@@ -4,6 +4,12 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// A line for the user on stderr: plain text, or a JSON object with
+/// `--json-progress`, which promises nothing but JSON lines there.
+macro_rules! note {
+    ($($text:tt)*) => { $crate::progress_ui::note(&format!($($text)*)) };
+}
+
 mod args;
 mod cmd;
 mod io;
@@ -11,6 +17,7 @@ mod launch;
 mod legacy;
 mod progress_ui;
 mod script;
+mod strict;
 
 use args::{Cli, Cmd, COMMAND_NAMES};
 use clap::{Parser, ValueEnum};
@@ -25,8 +32,7 @@ fn real_main() -> Result<(), String> {
     let cli = Cli::try_parse_from(&args).unwrap_or_else(|error| error.exit());
     let Some(cmd) = cli.cmd else {
         if !std::io::stdin().is_terminal() {
-            legacy::run(None, cli.verbose);
-            return Ok(());
+            return legacy::run(None, cli.verbose);
         }
         return Err("no command given. Try `foiley --help`, or pipe an XFoil script on stdin (or use `foiley xfoil`). `foiley studio` opens the graphical interface.".into());
     };
@@ -47,13 +53,11 @@ fn real_main() -> Result<(), String> {
         Cmd::Snap { args } => return launch::studio(cli.threads, std::iter::once(OsString::from("snap")).chain(args).collect()),
         cmd => cmd,
     };
-    let mut mgr = JobManager::new(cli.threads);
+    progress_ui::set_json(cli.json_progress);
+    let mut mgr = JobManager::new(foiley_app::jobs::check_threads(cli.threads)?);
     let mut ui = Ui::new(cli.quiet, cli.verbose, cli.json_progress);
     match cmd {
-        Cmd::Xfoil { file } => {
-            legacy::run(file, cli.verbose);
-            Ok(())
-        }
+        Cmd::Xfoil { file } => legacy::run(file, cli.verbose),
         Cmd::Avl { file, mass, run, exec, json } => cmd::extra::run_avl(file, mass, run, exec, json),
         Cmd::Project { file, save } => cmd::extra::run_project(file, save),
         Cmd::Foil(fc) => cmd::foil::run(&mut mgr, &mut ui, fc),
@@ -71,7 +75,7 @@ fn main() {
     match real_main() {
         Ok(()) => {}
         Err(e) => {
-            eprintln!("error: {e}");
+            progress_ui::error(&e);
             std::process::exit(if e == "cancelled" { 130 } else { 1 });
         }
     }

@@ -1,8 +1,9 @@
 use crate::args::{Format, PlaneCmd};
-use crate::io::{emit_text, ensure_polars, guard_paths, load_plane, parse_n, parse_range, plane_polar_table, publish, run_job, strips_csv, write_out};
+use crate::io::{emit_text, ensure_polars, guard_paths, guard_save, load_plane, load_save, parse_flap, parse_n, parse_range, plane_polar_table, preflight_output, publish, run_job, same_file, strips_csv, write_out};
 use crate::progress_ui::Ui;
 use foiley_aero3d::analysis::{ControlTarget, ElevatorTrim, Method, PolarKind, Range, RefDims};
 use foiley_aero3d::geom::Inertia;
+use foiley_aero3d::stability::ControlInput;
 use foiley_aero3d::PlanePolarDef;
 use foiley_app::{JobKind, JobManager, JobOutput};
 use foiley_core::atmosphere::{isa, Fluid};
@@ -32,33 +33,48 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
             println!("  tail volumes: horizontal {h:.3}, vertical {v:.4}");
             println!("  foils: {}", plane.foil_names().join(", "));
         }
-        PlaneCmd::Export { src, avl, mass, stl, thin, xml } => {
+        PlaneCmd::Export { src, avl, force, mass, stl, thin, xml } => {
             let plane_in = Some(src.plane.clone());
             guard_paths(&[&avl, &mass, &stl, &xml], &[&plane_in])?;
             let (proj, plane) = load_plane(&src)?;
             let db = proj.foil_db();
             if let Some(p) = &avl {
-                publish(p, foiley_aero3d::export::avl(&plane, &db, 0.0).as_bytes(), &[&plane_in])?;
                 let dir = p.parent().unwrap_or(Path::new("."));
-                for (name, text) in foiley_aero3d::export::avl_foil_files(&plane, &proj.foils) {
-                    publish(&dir.join(name), text.as_bytes(), &[&plane_in, &avl, &mass, &stl, &xml])?;
+                let foils: Vec<_> = foiley_aero3d::export::avl_foil_files(&plane, &proj.foils).into_iter().map(|(name, text)| (dir.join(name), text)).collect();
+                let differs = |(path, text): &&(std::path::PathBuf, String)| std::fs::read(path).is_ok_and(|old| old != text.as_bytes());
+                if let Some((path, _)) = foils.iter().filter(|_| !force).find(differs) {
+                    return Err(format!("{} already exists with other coordinates, and the .avl file would use it: choose another folder, or --force to replace it", path.display()));
                 }
-                eprintln!("  wrote {}", p.display());
+                publish(p, foiley_aero3d::export::avl(&plane, &db, 0.0).as_bytes(), &[&plane_in])?;
+                note!("  wrote {}", p.display());
+                for n in foiley_aero3d::export::avl_omissions(&plane) {
+                    note!("  note: {n}");
+                }
+                for (path, text) in &foils {
+                    publish(path, text.as_bytes(), &[&plane_in, &avl, &mass, &stl, &xml])?;
+                    note!("  wrote {}", path.display());
+                }
             }
             if let Some(p) = &mass {
                 publish(p, foiley_aero3d::export::avl_mass(&plane, &db).as_bytes(), &[&plane_in])?;
-                eprintln!("  wrote {}", p.display());
+                note!("  wrote {}", p.display());
             }
             if let Some(p) = &stl {
                 publish(p, &foiley_aero3d::export::stl_mesh(&plane, &db, !thin).map_err(|e| e.to_string())?, &[&plane_in])?;
-                eprintln!("  wrote {}", p.display());
+                note!("  wrote {}", p.display());
             }
             if let Some(p) = &xml {
-                publish(p, foiley_aero3d::xml::write_plane(&plane).as_bytes(), &[&plane_in])?;
-                eprintln!("  wrote {}", p.display());
+                let (text, notes) = foiley_aero3d::xml::write_plane_notes(&plane);
+                publish(p, text.as_bytes(), &[&plane_in])?;
+                note!("  wrote {}", p.display());
+                for n in notes {
+                    note!("  note: {n}");
+                }
             }
         }
         PlaneCmd::ImportFuselage { src, file, units, triangles, mass, save } => {
+            guard_save(&Some(save.clone()), &[&Some(src.plane.clone()), &Some(file.clone())])?;
+            preflight_output(&save, false)?;
             let (mut proj, plane) = load_plane(&src)?;
             let idx = proj.planes.iter().position(|p| p.name == plane.name).unwrap_or_else(|| {
                 proj.planes.push(plane.clone());
@@ -68,18 +84,34 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
             if let Some(f) = proj.planes[idx].fuses.first_mut() {
                 f.mass = mass;
             }
-            eprintln!("  {msg}");
+            note!("  {msg}");
             proj.save(&save)?;
-            eprintln!("  saved {}", save.display());
+            note!("  saved {}", save.display());
         }
         PlaneCmd::Analyze {
             src, ptype, method, free_wake, wake_nseg, wake_relax, wake_tol, response, response_amp, response_time,
             response_out, range, speed, alpha, beta, list, inviscid, altitude, water, mass, cog, ground,
-            derivatives, strict_envelope, flaps, gains, elevator, reference, auto_polars, strips, save, out,
+            derivatives, strict_envelope, flaps, gains, elevator, reference, auto_polars, family_mach, family_ncrit,
+            family_ncrit_bot, family_xtr, strips, save, out,
         } => {
             let plane_in = Some(src.plane.clone());
             guard_paths(&[&out.out, &response_out, &strips], &[&plane_in, &save])?;
+            guard_save(&save, &[&plane_in])?;
+            // everything that can fail is checked before the computation
+            for p in [&out.out, &response_out, &strips].into_iter().flatten() {
+                preflight_output(p, true)?;
+            }
+            if let Some(p) = &save {
+                preflight_output(p, false)?;
+            }
+            let input = response.as_deref().map(parse_response).transpose()?;
+            if input.is_some() && !(response_time > 0.0 && response_time.is_finite() && response_amp.is_finite()) {
+                return Err("--response-time must be positive and --response-amp a number".into());
+            }
             let (mut proj, plane) = load_plane(&src)?;
+            // the project to add to; the plane's own project is loaded already
+            let own_project = save.as_ref().is_some_and(|p| same_file(p, &src.plane));
+            let target = if own_project { None } else { load_save(&save)? };
             let kind = match ptype.to_lowercase().trim_start_matches('t') {
                 "1" => PolarKind::FixedSpeed,
                 "2" => PolarKind::FixedLift,
@@ -98,12 +130,12 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 "vlm2" | "vlm" => Method::Vlm2,
                 "panelp1" | "p1" | "trilinear" => Method::PanelP1,
                 "llt" => {
-                    eprintln!("note: the lifting line (LLT) is retired; running viscous VLM2");
+                    note!("note: the lifting line (LLT) is retired; running viscous VLM2");
                     viscous = true;
                     Method::Vlm2
                 }
                 "panel" | "panels" | "3dpanel" | "tripanel" | "triangles" | "tri" => {
-                    eprintln!("note: the constant-doublet panel methods are retired; running PanelP1 (linear doublets)");
+                    note!("note: the constant-doublet panel methods are retired; running PanelP1 (linear doublets)");
                     Method::PanelP1
                 }
                 m => return Err(format!("unknown method '{m}' (vlm1, vlm2, panelp1)")),
@@ -166,39 +198,64 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 def.inertia = Some(i);
             }
             for f in &flaps {
-                let [w, idx, deg] = parse_n::<3>(f, "--flap needs wing,flap,deg")?;
-                def.flaps.push(((w as usize, idx as usize), deg));
+                let (wing, flap, deg) = parse_flap(f, "--flap needs wing,flap,deg")?;
+                def.flaps.push(((wing, flap), deg));
             }
             for g in &gains {
-                let [w, idx, deg] = parse_n::<3>(g, "--gain needs wing,flap,deg_per_unit")?;
-                def.gains.push((ControlTarget::Flap { wing: w as usize, index: idx as usize }, deg));
+                let (wing, index, deg) = parse_flap(g, "--gain needs wing,flap,deg_per_unit")?;
+                def.gains.push((ControlTarget::Flap { wing, index }, deg));
+            }
+            if input.is_some() && (kind != PolarKind::Stability || def.gains.iter().all(|g| g.1 == 0.0)) {
+                return Err("--response needs --type t7 and a control that moves: --gain wing,flap,deg_per_unit".into());
+            }
+            (def.family.mach, def.family.ncrit, def.family.ncrit_bot) = (family_mach, family_ncrit, family_ncrit_bot);
+            if let Some(trips) = family_xtr {
+                let [top, bot] = parse_n::<2>(&trips, "--family-xtr needs top,bottom")?;
+                (def.family.xtr_top, def.family.xtr_bot) = (Some(top), Some(bot));
             }
             def.name = def.auto_name();
             def.validate()?;
             ensure_polars(mgr, ui, &mut proj, &plane, &def, auto_polars)?;
             let db = proj.foil_db();
             let title = format!("{} {}", plane.name, def.name);
-            if let JobOutput::PlanePolar(pol) = run_job(mgr, ui, &title, JobKind::PlanePolar { plane: plane.clone(), db, def })? {
+            if let JobOutput::PlanePolar(pol) = run_job(mgr, ui, &title, JobKind::PlanePolar { plane: plane.clone(), db, def }).map_err(|e| {
+                let choose = if e.contains("2D polar families of foil") { "\nchoose one with --family-ncrit, --family-ncrit-bot, --family-mach or --family-xtr" } else { "" };
+                format!("{e}{choose}")
+            })? {
                 let text = match out.format {
                     Format::Table | Format::Xfoil => plane_polar_table(&pol),
                     Format::Csv => pol.to_csv(),
                     Format::Json => serde_json::to_string_pretty(&pol).unwrap(),
                 };
-                write_out(&out, &text, &[&plane_in, &save])?;
-                if let Some(spec) = &response {
-                    use foiley_aero3d::stability::{forced_response, ControlInput};
-                    let (kind, arg) = spec.split_once(':').unwrap_or((spec.as_str(), "0.5"));
-                    let a: f64 = arg.parse().map_err(|_| "bad --response argument")?;
-                    let input = match kind {
-                        "step" => ControlInput::Step,
-                        "pulse" => ControlInput::Pulse { duration: a },
-                        "doublet" => ControlInput::Doublet { duration: a },
-                        "sine" => ControlInput::Sine { hz: a },
-                        _ => return Err("--response must be step, pulse:T, doublet:T or sine:HZ".into()),
+                // the finished polar is stored before anything else can go wrong
+                if let Some(path) = &save {
+                    let mut project = match target {
+                        Some(mut project) => {
+                            for line in project.add_run(&proj, &plane, (*pol).clone()) {
+                                note!("  {line}");
+                            }
+                            project
+                        }
+                        None => {
+                            if proj.planes.iter().all(|p| p.name != plane.name) {
+                                proj.planes.push(plane);
+                            }
+                            proj.add_plane_polar((*pol).clone());
+                            proj
+                        }
                     };
-                    let s = pol.points.iter().find_map(|o| o.stability.as_ref()).ok_or("no stability results (use --type t7 with --gain)")?;
-                    if s.control.is_none() {
-                        return Err("no control derivatives: give --gain wing,flap,deg_per_unit".into());
+                    if project.name.is_empty() {
+                        project.name = "cli".into();
+                    }
+                    project.save(path)?;
+                    note!("  saved {}", path.display());
+                }
+                write_out(&out, &text, &[&plane_in, &save])?;
+                if let Some(input) = input {
+                    use foiley_aero3d::stability::forced_response;
+                    let s = pol.points.iter().find_map(|o| o.stability.as_ref()).ok_or("no point of the polar has a stability result, so there is no response to compute")?;
+                    if s.control.is_none_or(|c| c.iter().all(|v| v.abs() < 1e-12)) {
+                        return Err("the --gain controls have no effect on this plane, so there is no response to compute".into());
                     }
                     let dt = (response_time / 2000.0).max(1e-4);
                     let rl = forced_response(&s.a_long, &s.b_long, input, response_amp, response_time, dt);
@@ -213,16 +270,21 @@ pub fn run(mgr: &mut JobManager, ui: &mut Ui, pc: PlaneCmd) -> Result<(), String
                 if let Some(sp) = &strips {
                     publish(sp, strips_csv(&pol).as_bytes(), &[&plane_in, &save, &out.out, &response_out])?;
                 }
-                if let Some(path) = save {
-                    if proj.planes.iter().all(|p| p.name != plane.name) {
-                        proj.planes.push(plane);
-                    }
-                    proj.add_plane_polar(*pol);
-                    proj.save(&path)?;
-                    eprintln!("  saved {}", path.display());
-                }
             }
         }
     }
     Ok(())
+}
+
+/// "step", "pulse:SECONDS", "doublet:SECONDS" or "sine:HZ".
+fn parse_response(spec: &str) -> Result<ControlInput, String> {
+    let (kind, arg) = spec.split_once(':').unwrap_or((spec, "0.5"));
+    let value: f64 = arg.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0).ok_or_else(|| format!("--response: '{arg}' is not a positive number"))?;
+    match kind {
+        "step" => Ok(ControlInput::Step),
+        "pulse" => Ok(ControlInput::Pulse { duration: value }),
+        "doublet" => Ok(ControlInput::Doublet { duration: value }),
+        "sine" => Ok(ControlInput::Sine { hz: value }),
+        _ => Err("--response must be step, pulse:SECONDS, doublet:SECONDS or sine:HZ".into()),
+    }
 }

@@ -179,3 +179,25 @@ fn f016_geometry_edit_invalidates_family() {
     assert!(q.foil_polars.is_empty());
     assert_eq!(fam(&q), 0);
 }
+
+/// Planes that older versions would build elsewhere are saved in a format
+/// that those versions refuse; everything else stays readable for them.
+#[test]
+fn newer_wings_raise_the_format() {
+    let dir = tmp("format4");
+    let path = dir.join("p.foiley");
+    let written = |p: &Project| {
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["format"].as_u64().unwrap()
+    };
+    let mut p = Project::starter();
+    assert_eq!(written(&p), FORMAT_VERSION as u64);
+    p.planes[0].wings[2].make_left_half();
+    assert_eq!(written(&p), 4);
+    let q = Project::load(&path).unwrap();
+    assert_eq!(q.planes, p.planes);
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replacen("\"format\":4", "\"format\":5", 1)).unwrap();
+    assert!(Project::load(&path).unwrap_err().contains("newer Foiley"));
+    std::fs::remove_dir_all(&dir).ok();
+}
