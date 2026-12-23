@@ -1,5 +1,5 @@
 use super::lattice::{segment, semi_infinite};
-use super::{body_velocity, unit_rhs, VlmSystem};
+use super::{body_velocity, body_velocity_on, unit_rhs, VlmSystem};
 use crate::evaluator::WakeReport;
 use crate::PlaneError;
 use foiley_core::linalg::{DenseMatrix, Lu, SolveReport};
@@ -204,8 +204,13 @@ impl<'a> VlmSystem<'a> {
         let seg_len = Self::wake_segments(ws.length, ws.nseg);
         let mut fw = self.rigid_wake(dir, ws.length, ws.nseg);
         // onset flow: freestream, rotation and slender bodies
-        let onset = |p: Vec3| vinf - omega.cross(p - self.cog) + body_velocity(&self.body_segs, &self.lat, self.cog, p, vinf, omega);
-        let rhs0: Vec<f64> = mesh.panels.iter().map(|p| -onset(p.ctrl).dot(p.normal)).collect();
+        let free = |p: Vec3| vinf - omega.cross(p - self.cog);
+        let onset = |p: Vec3| free(p) + body_velocity(&self.body_segs, &self.lat, self.cog, p, vinf, omega);
+        let rhs0: Vec<f64> = mesh
+            .panels
+            .iter()
+            .map(|p| -(free(p.ctrl) + body_velocity_on(&self.body_segs, &self.lat, self.cog, p.ctrl_line(), vinf, omega)).dot(p.normal))
+            .collect();
         let c_ref = ws.c_ref.max(1e-12);
         let relax = ws.relax;
 

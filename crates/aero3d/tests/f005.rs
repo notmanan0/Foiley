@@ -197,18 +197,24 @@ fn f006_symmetric_beta0_block_diagonal_matches_4x4() {
             assert!(row[c].abs() <= 1e-12 * diag, "a[{r}][{c}] = {} vs row scale {diag}", row[c]);
         }
     }
-    // the blocks are the previous 4x4 assembly from the same derivatives
+    // the blocks follow from the same derivatives, the mass and the moments of
+    // inertia, each with the air that moves along
     let (d, m, u0, g) = (s.dim, review_inertia().mass, s.u0, G);
     let [ixx, iyy, izz, izx] = s.inertia_s;
-    let a_long = [[d.xu / m, d.xw / m, 0.0, -g], [d.zu / m, d.zw / m, (d.zq + m * u0) / m, 0.0], [d.mu / iyy, d.mw / iyy, d.mq / iyy, 0.0], [0.0, 0.0, 1.0, 0.0]];
-    let den = ixx * izz - izx * izx;
-    let (ixp, izp, izxp) = (den / izz, den / ixx, izx / den);
-    let a_lat = [
-        [d.yv / m, d.yp / m, d.yr / m - u0, g],
-        [d.lv / ixp + izxp * d.nv, d.lp / ixp + izxp * d.np, d.lr / ixp + izxp * d.nr, 0.0],
-        [izxp * d.lv + d.nv / izp, izxp * d.lp + d.np / izp, izxp * d.lr + d.nr / izp, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-    ];
+    let plus_air = |own: [[f64; 3]; 3], air: [[f64; 3]; 3]| -> [[f64; 3]; 3] { std::array::from_fn(|r| std::array::from_fn(|c| own[r][c] + air[r][c])) };
+    let mass = plus_air([[m, 0.0, 0.0], [0.0, m, 0.0], [0.0, 0.0, m]], s.air_mass);
+    let inertia = plus_air([[ixx, 0.0, -izx], [0.0, iyy, 0.0], [-izx, 0.0, izz]], s.air_inertia);
+    // a flat wing of chord 1 and span 8 moves a cylinder of air of that size
+    let air = std::f64::consts::PI / 4.0 * review_def().fluid.rho * 8.0;
+    let trace = |t: [[f64; 3]; 3]| t[0][0] + t[1][1] + t[2][2];
+    assert!((trace(s.air_mass) / air - 1.0).abs() < 1e-9, "air {} kg vs {air}", trace(s.air_mass));
+    let accel = |x: f64, y: f64, z: f64| solve3(mass, [x, y, z]);
+    let spin = |l: f64, m: f64, n: f64| solve3(inertia, [l, m, n]);
+    let long = |x: f64, z: f64, m: f64| [accel(x, 0.0, z)[0], accel(x, 0.0, z)[2], spin(0.0, m, 0.0)[1]];
+    let lat = |y: f64, l: f64, n: f64| [accel(0.0, y, 0.0)[1], spin(l, 0.0, n)[0], spin(l, 0.0, n)[2]];
+    let block = |columns: [[f64; 3]; 4], last: usize| -> [[f64; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| if r < 3 { columns[c][r] } else { (c == last) as u8 as f64 })) };
+    let a_long = block([long(d.xu, d.zu, d.mu), long(d.xw, d.zw, d.mw), long(0.0, d.zq + m * u0, d.mq), long(-m * g, 0.0, 0.0)], 2);
+    let a_lat = block([lat(d.yv, d.lv, d.nv), lat(d.yp, d.lp, d.np), lat(d.yr - m * u0, d.lr, d.nr), lat(m * g, 0.0, 0.0)], 1);
     for (old, new, off) in [(&a_long, &s.a_long, 0), (&a_lat, &s.a_lat, 4)] {
         for r in 0..4 {
             let sc = old[r].iter().fold(0.0f64, |a, v| a.max(v.abs()));
@@ -256,18 +262,9 @@ fn f006_asymmetric_beta0_coupling_matches_fd() {
         let (a, b) = ([a.x, a.y, a.z], [b.x, b.y, b.z]);
         (0..3).map(|i| (0..3).map(|k| a[i] * jm[i][k] * b[k]).sum::<f64>()).sum::<f64>()
     };
-    let jj: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| jb(e[r], e[c])));
-    let det3 = |m: [[f64; 3]; 3]| m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    // J x = (L, M, N), by Cramer
-    let solve = |rhs: [f64; 3]| -> [f64; 3] {
-        std::array::from_fn(|k| {
-            let mut m = jj;
-            for r in 0..3 {
-                m[r][k] = rhs[r];
-            }
-            det3(m) / det3(jj)
-        })
-    };
+    let jj: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| jb(e[r], e[c]) + s.air_inertia[r][c]));
+    // J x = (L, M, N)
+    let solve = |rhs: [f64; 3]| solve3(jj, rhs);
     for (col, (l, m_, n)) in [(0usize, (d.lu, d.mu, d.nu)), (1, (d.lw, d.mw, d.nw)), (4, (d.lv, d.mv, d.nv))] {
         let w = solve([l, m_, n]);
         for (row, k) in [(5usize, 0usize), (2, 1), (6, 2)] {

@@ -10,6 +10,7 @@
 //! freestream along x, y, z and unit rotations p, q, r about the CoG) are
 //! superposed for any operating point.
 
+use crate::avl::body::Inside;
 use crate::mesh::{Mesh, PanelKind};
 use crate::PlaneError;
 use foiley_core::linalg::{diagnose, DenseMatrix, Diagnostics, FnRows, Lu, SolveReport};
@@ -33,8 +34,8 @@ fn unit_rhs(cog: Vec3, body_segs: &[crate::avl::lattice::BodySegment], lat: &Lat
     for (i, p) in lat.mesh.panels.iter().enumerate() {
         let r = p.ctrl - cog;
         for (k, &ek) in e.iter().enumerate() {
-            let vb_t = body_velocity(body_segs, lat, cog, p.ctrl, ek, Vec3::ZERO);
-            let vb_r = body_velocity(body_segs, lat, cog, p.ctrl, Vec3::ZERO, ek);
+            let vb_t = body_velocity_on(body_segs, lat, cog, p.ctrl_line(), ek, Vec3::ZERO);
+            let vb_r = body_velocity_on(body_segs, lat, cog, p.ctrl_line(), Vec3::ZERO, ek);
             rhs.set(i, k, -(ek + vb_t).dot(p.normal));
             rhs.set(i, 3 + k, -(r.cross(ek) + vb_r).dot(p.normal));
         }
@@ -200,7 +201,7 @@ impl<'a> VlmSystem<'a> {
             for (k, vel) in unit_velocity.iter_mut().enumerate() {
                 let (vinf, omega) = if k < 3 { (e[k], Vec3::ZERO) } else { (Vec3::ZERO, e[k - 3]) };
                 for (v, p) in vel.iter_mut().zip(&lat.mesh.panels) {
-                    *v += body_velocity(&body_segs, &lat, cog, (p.va + p.vb) * 0.5, vinf, omega);
+                    *v += body_velocity_on(&body_segs, &lat, cog, (p.va, p.vb), vinf, omega);
                 }
             }
         }
@@ -241,7 +242,7 @@ impl<'a> VlmSystem<'a> {
     fn velocities_of(&self, gamma: &[f64], vinf: Vec3, omega: Vec3, velocity: impl Fn(usize, Vec3, f64) -> Vec3 + Sync, prog: &Progress) -> Result<[Vec<Vec3>; 1], PlaneError> {
         let mut induced = bound_velocities(&self.lat, &[gamma], velocity, prog)?;
         for (v, p) in induced[0].iter_mut().zip(&self.lat.mesh.panels) {
-            *v += body_velocity(&self.body_segs, &self.lat, self.cog, (p.va + p.vb) * 0.5, vinf, omega);
+            *v += body_velocity_on(&self.body_segs, &self.lat, self.cog, (p.va, p.vb), vinf, omega);
         }
         Ok(induced)
     }
@@ -287,7 +288,21 @@ impl<'a> VlmSystem<'a> {
 
 /// Velocity the slender bodies induce at `p`.
 fn body_velocity(segs: &[crate::avl::lattice::BodySegment], lat: &Lattice<'_>, cog: Vec3, p: Vec3, vinf: Vec3, omega: Vec3) -> Vec3 {
-    crate::avl::lattice::slender_body_velocity(segs, cog, lat.beta, lat.ground.map(|h| (1.0, -h)), p, vinf, omega)
+    crate::avl::lattice::slender_body_velocity(segs, cog, lat.beta, lat.ground.map(|h| (1.0, -h)), p, vinf, omega, Inside::Undisturbed)
+}
+
+/// Velocity the slender bodies induce on a panel, averaged over the line from
+/// `a` to `b` across it.  The crossflow drops at a body's side, so a sample at
+/// the middle would let the lift jump when that side passes the middle.
+fn body_velocity_on(segs: &[crate::avl::lattice::BodySegment], lat: &Lattice<'_>, cog: Vec3, (a, b): (Vec3, Vec3), vinf: Vec3, omega: Vec3) -> Vec3 {
+    const SAMPLES: usize = 8;
+    let (middle, width) = ((a + b) * 0.5, (b - a).norm());
+    let near = segs.iter().any(|s| (middle.y - s.mid.y).hypot(middle.z - s.mid.z) < s.radius1.max(s.radius2) + width);
+    if !near {
+        return body_velocity(segs, lat, cog, middle, vinf, omega);
+    }
+    let at = |k: usize| body_velocity(segs, lat, cog, a.lerp(b, (k as f64 + 0.5) / SAMPLES as f64), vinf, omega);
+    (0..SAMPLES).fold(Vec3::ZERO, |v, k| v + at(k)) / SAMPLES as f64
 }
 
 /// The trailing edge of a strip (or a carry-through across a fuselage) in the

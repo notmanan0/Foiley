@@ -601,7 +601,7 @@ impl AvlLattice {
     /// given freestream `vinf` and rotation `omega` about `ref_xyz`.
     pub fn body_velocity(&self, p: Vec3, vinf: Vec3, omega: Vec3) -> Vec3 {
         let z_sym = (self.izsym != SymFlag::None).then_some((self.izsym.sign(), self.zsym));
-        slender_body_velocity(&self.body_segs, self.ref_xyz, self.beta_pg, z_sym, p, vinf, omega)
+        slender_body_velocity(&self.body_segs, self.ref_xyz, self.beta_pg, z_sym, p, vinf, omega, crate::avl::body::Inside::AsAtSide)
     }
 }
 

@@ -92,6 +92,12 @@ impl Panel {
         Panel { nodes: [a, b, c, c], normal, area, centre, l, m, size, ctrl: centre, va: a, vb: b, kind, wing, body_id: None, strip, trailing: false, leading: false, flap: None }
     }
 
+    /// Ends A and B of the line across the panel through `ctrl`.
+    pub fn ctrl_line(&self) -> (Vec3, Vec3) {
+        let [la, ta, tb, lb] = self.nodes;
+        (la.lerp(ta, 0.75), lb.lerp(tb, 0.75))
+    }
+
     pub fn is_tri(&self) -> bool {
         (self.nodes[3] - self.nodes[2]).norm2() == 0.0
     }
@@ -114,6 +120,11 @@ pub struct Strip {
     /// quarter-chord point
     pub c4: Vec3,
     pub le: Vec3,
+    /// leading-edge end points (sides A and B)
+    #[serde(default)]
+    pub le_a: Vec3,
+    #[serde(default)]
+    pub le_b: Vec3,
     /// trailing-edge end points (sides A and B)
     pub te_a: Vec3,
     pub te_b: Vec3,

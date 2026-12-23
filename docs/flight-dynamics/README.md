@@ -10,8 +10,9 @@ part of the eigenvalue. The half-life is ln(2) divided by the decay rate.
 
 The Foiley numbers on this page are those of the investigation. With the
 induced velocity it recommended, VLM1 now gives Cnp = −0.09486,
-Cnr = −0.04366 and a Dutch roll of −1.2114 ± 2.0857i (damping ratio 0.502,
-half-life 0.572 s) at this point.
+Cnr = −0.04366 at this point. With the inertia of the air that moves with the
+surfaces, added later, the Dutch roll is −1.2042 ± 2.0974i (damping ratio 0.498,
+half-life 0.576 s).
 
 | Solver | Cnp | Cnr | Dutch-roll eigenvalue (1/s) | Damping ratio | Period (s) | Amplitude half-life (s) |
 |---|---:|---:|---:|---:|---:|---:|

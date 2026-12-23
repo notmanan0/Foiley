@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 use foiley_aero3d::analysis::*;
+use foiley_aero3d::avl::body::Inside;
 use foiley_aero3d::avl::{self, AvlLattice, AvlState, AvlSystem, SymFlag};
 use foiley_aero3d::geom::*;
 use foiley_core::{Progress, Vec3};
@@ -154,6 +155,33 @@ fn avl_files_are_read_completely() {
     assert!(e.contains("missing.dat"), "{e}");
 }
 
+/// T7's state matrix against the AVL port's, whose modes were checked with AVL
+/// 3.52: both count the air that moves with the surfaces.
+#[test]
+fn state_matrix_agrees_with_the_avl_port() {
+    let f = naca0012();
+    let db = db_with(&f);
+    let p = Plane::default_plane(&f.name, &f.name);
+    let (alpha, speed) = (3.0, 12.0);
+    let def = PlanePolarDef { method: Method::Vlm1, viscous: false, derivatives: true, velocity: speed, range: Range { from: alpha, to: alpha, step: 1.0 }, ..Default::default() };
+    let s = run1(&p, &db, &def).stability.unwrap();
+    let i = p.inertia(&db);
+    let mut lat = AvlLattice::build(&avl::bridge::plane_to_avl(&p, &db, 0.0, None), None).unwrap();
+    lat.ref_xyz = i.cog;
+    let sys = AvlSystem::build(lat, &Progress::none()).unwrap();
+    let case = avl::RunCase { alpha_deg: alpha, velocity: speed, density: def.fluid.rho, gravity: G, mass: i.mass, cog: i.cog, lunit: 1.0, ..Default::default() };
+    let mass = avl::model::LumpedMass { mass: i.mass, ixx: i.ixx, iyy: i.iyy, izz: i.izz, ixy: i.ixy, ixz: i.ixz, iyz: i.iyz, ..Default::default() };
+    let state = AvlState { alpha_deg: alpha, controls: vec![0.0; sys.lat.control_names.len()], ..Default::default() };
+    let port = avl::build_dynamics(&sys, &case, mass, &state).unwrap();
+    println!("air {:?} of {} kg, inertia {:?} of {:?}", s.air_mass, i.mass, s.air_inertia, s.inertia_s);
+    assert!(s.air_inertia[0][0] > 0.1 * i.ixx, "the air is too light to matter: {:?}", s.air_inertia);
+    // without the air w would be 13% off, p 24% and q 8%
+    for (r, c, tol) in [(1, 1, 0.02), (5, 5, 0.03), (2, 2, 0.02)] {
+        println!("a[{r}][{c}] = {} port {}", s.a[r][c], port.a_12[r][c]);
+        close(s.a[r][c], port.a_12[r][c], tol, &format!("a[{r}][{c}]"));
+    }
+}
+
 /// Off the ends of a long body the crossflow is that around a circular
 /// cylinder: twice the onset flow at its side, falling with 1 / r^2.
 #[test]
@@ -166,8 +194,15 @@ fn slender_body_crossflow_matches_the_cylinder() {
     let segs = avl::body::slender_body_segments(std::slice::from_ref(&body));
     for x in [3.2, 3.5, 3.63, 3.8] {
         for d in [1.0, 1.5, 3.0] {
-            let v = avl::body::slender_body_velocity(&segs, Vec3::ZERO, 1.0, None, Vec3::new(x, d * r, 0.0), Vec3::Z, Vec3::ZERO);
-            assert!((v.z - 1.0 / (d * d)).abs() < 0.05, "x {x} r/R {d}: {}", v.z);
+            for inside in [Inside::AsAtSide, Inside::Undisturbed] {
+                let v = avl::body::slender_body_velocity(&segs, Vec3::ZERO, 1.0, None, Vec3::new(x, d * r, 0.0), Vec3::Z, Vec3::ZERO, inside);
+                assert!((v.z - 1.0 / (d * d)).abs() < 0.05, "x {x} r/R {d}: {}", v.z);
+            }
+        }
+        // inside, AVL's bodies keep the velocity at the side
+        for (inside, upwash) in [(Inside::AsAtSide, 1.0), (Inside::Undisturbed, 0.0)] {
+            let v = avl::body::slender_body_velocity(&segs, Vec3::ZERO, 1.0, None, Vec3::new(x, 0.6 * r, 0.0), Vec3::Z, Vec3::ZERO, inside);
+            assert!((v.z - upwash).abs() < 0.05, "x {x}, {inside:?}: {}", v.z);
         }
     }
     // NURBS bodies keep the x of their first frame

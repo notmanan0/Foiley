@@ -51,10 +51,33 @@ pub fn slender_body_segments(fuses: &[crate::geom::Fuse]) -> Vec<BodySegment> {
     segs
 }
 
+/// The crossflow a point inside a body meets.  A wing is modelled straight
+/// through the body, but only the part outside feels the flow around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inside {
+    /// that at the body's side, twice the onset flow, as in AVL.  The part of the
+    /// wing inside then lifts twice as much as the wing alone.
+    AsAtSide,
+    /// the onset flow only: the part inside carries what the wing alone would,
+    /// close to the lift that a cylinder takes over from the wing
+    Undisturbed,
+}
+
+/// Is `p` inside the body made of `segs`?
+fn contains(segs: &[BodySegment], p: Vec3) -> bool {
+    segs.iter().any(|s| {
+        let t = (p.x - s.p1.x) / (s.p2.x - s.p1.x);
+        let c = s.p1.lerp(s.p2, t);
+        (0.0..=1.0).contains(&t) && (p.y - c.y).hypot(p.z - c.z) < s.radius1 + t * (s.radius2 - s.radius1)
+    })
+}
+
 /// Velocity induced at `p` by the bodies: line sources (volume) and crossflow
 /// doublets (angle of attack and sideslip) along each segment, integrated
 /// exactly.  Inside the body radius the distance from the axis is held at the
-/// radius, which leaves the velocity finite and continuous.
+/// radius, which leaves the velocity finite; `inside` says what happens to the
+/// crossflow there.
+#[allow(clippy::too_many_arguments)]
 pub fn slender_body_velocity(
     body_segs: &[BodySegment],
     ref_xyz: Vec3,
@@ -63,16 +86,20 @@ pub fn slender_body_velocity(
     p: Vec3,
     vinf: Vec3,
     omega: Vec3,
+    inside: Inside,
 ) -> Vec3 {
     let mut v = Vec3::ZERO;
-    for seg in body_segs {
+    for (seg, clear) in body_segs.chunk_by(|a, b| a.body == b.body).flat_map(|body| {
+        let clear = inside == Inside::Undisturbed && contains(body, p);
+        body.iter().map(move |seg| (seg, clear))
+    }) {
         let vloc = vinf - omega.cross(seg.mid - ref_xyz);
         // strengths per unit length; the crossflow near the axis, and so the
         // strengths, do not depend on the Mach number
         let source = vloc.x * seg.darea_dx;
         let doublet = Vec3::new(0.0, vloc.y, vloc.z) * (2.0 * seg.area_mid);
         let r2 = seg.area_mid / PI;
-        let eval_at = |pt: Vec3| -> Vec3 {
+        let eval_at = |pt: Vec3, doublet: Vec3| -> Vec3 {
             let h = Vec3::new(0.0, pt.y - seg.mid.y, pt.z - seg.mid.z);
             let h2 = h.norm2().max(r2).max(1e-24);
             // antiderivatives along the axis (Prandtl-Glauert coordinates)
@@ -89,9 +116,9 @@ pub fn slender_body_velocity(
             let velocity = Vec3::X * (source * i1 - along * i3) + h * (source * j3 - along * j5) + doublet * j3;
             Vec3::new(velocity.x / beta_pg, velocity.y, velocity.z) / FOUR_PI
         };
-        v += eval_at(p);
+        v += eval_at(p, if clear { Vec3::ZERO } else { doublet });
         if let Some((sz, zsym)) = z_sym {
-            let vm = eval_at(Vec3::new(p.x, p.y, 2.0 * zsym - p.z));
+            let vm = eval_at(Vec3::new(p.x, p.y, 2.0 * zsym - p.z), doublet);
             v += Vec3::new(sz * vm.x, sz * vm.y, -sz * vm.z);
         }
     }
