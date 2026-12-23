@@ -5,6 +5,7 @@ use crate::foildb::{Envelope, FamilyId, FoilDb};
 use crate::geom::{Inertia, Plane};
 use crate::linear_panel::LinearPanelSystem;
 use crate::mesh::{Mesh, MeshOptions, Strip};
+use crate::section_cm::{about_quarter_chord, PotentialCm};
 use crate::stability::StabilityModel;
 use crate::vlm::VlmSystem;
 use crate::PlaneError;
@@ -110,6 +111,10 @@ pub struct Ctx<'a> {
     /// per resolved family (indexed by `FamilyId`): it and the families that
     /// differ from it only in flap angle, sorted by angle
     pub flap_sets: Vec<Vec<(f64, FamilyId)>>,
+    /// potential-flow Cm of the resolved families' sections (by `FamilyId`),
+    /// which the potential loads already hold; empty unless the section Cm
+    /// enters the loads
+    potential_cm: Vec<PotentialCm>,
     /// precomputed fuselage drag geometry `(length, form_factor, wetted_area)`
     /// so `reduce_full` never re-tessellates NURBS/STL bodies per operating point
     pub fuse_drag_geom: Vec<(f64, f64, f64)>,
@@ -121,7 +126,10 @@ pub struct StripViscous {
     pub cd: f64,
     pub xtr_top: f64,
     pub xtr_bot: f64,
+    /// section Cm about the quarter chord
     pub cm: f64,
+    /// part of `cm` that the potential loads do not hold (`FullLoad` only)
+    pub cm_viscous: f64,
     pub envelope: Envelope,
     /// deflected strip without a family at its flap angle (see `StripResult`)
     pub flap_clamped: bool,
@@ -162,6 +170,13 @@ impl<'a> Ctx<'a> {
         for id in foil_family.iter().filter_map(|f| f.1) {
             flap_sets[id.0 as usize] = db.flap_families(id);
         }
+        let mut potential_cm = Vec::new();
+        if uses_polars && def.stability_model == StabilityModel::FullLoad {
+            potential_cm.resize(db.families().len(), PotentialCm::default());
+            for id in foil_family.iter().filter_map(|f| f.1).flat_map(|id| flap_sets[id.0 as usize].iter().map(|f| f.1)) {
+                potential_cm[id.0 as usize] = PotentialCm::of(db, id, def.method.is_panel());
+            }
+        }
         let fuse_drag_geom = if def.fuse_drag {
             plane
                 .fuses
@@ -176,7 +191,7 @@ impl<'a> Ctx<'a> {
         } else {
             Vec::new()
         };
-        Ok(Ctx { plane, db, def, s_ref: s, b_ref: b, c_ref: c, inertia, section_family, foil_family, flap_sets, fuse_drag_geom })
+        Ok(Ctx { plane, db, def, s_ref: s, b_ref: b, c_ref: c, inertia, section_family, foil_family, flap_sets, potential_cm, fuse_drag_geom })
     }
 
     /// The resolved polar family of a foil (setup code; not for hot loops).
@@ -193,32 +208,40 @@ impl<'a> Ctx<'a> {
     /// Section data of one foil at a flap angle: linear between the two
     /// nearest families of its flap set, then in Re.  The flag is set when
     /// the angle lies outside the deflected families (none, or beyond them).
-    fn section_at(&self, base: FamilyId, flap: f64, re: f64, cl: f64, alpha_eff: f64) -> Option<(foiley_foil2d::FoilPoint, Envelope, bool)> {
-        let get = |f: FamilyId| if self.def.viscous_from_cl { self.db.at_re_cl(f, re, cl) } else { self.db.at_re_alpha(f, re, alpha_eff) };
+    /// Its Cm is about the quarter chord; the last value is the part of it
+    /// that the potential loads do not hold, taken at the family's own flap
+    /// angle so that it stays continuous past the deflected families.
+    fn section_at(&self, base: FamilyId, flap: f64, re: f64, cl: f64, alpha_eff: f64) -> Option<(foiley_foil2d::FoilPoint, Envelope, bool, f64)> {
+        let get = |f: FamilyId| {
+            let (mut p, e) = if self.def.viscous_from_cl { self.db.at_re_cl(f, re, cl) } else { self.db.at_re_alpha(f, re, alpha_eff) }?;
+            p.cm = about_quarter_chord(&p, &self.db.family(f).key);
+            let viscous = self.potential_cm.get(f.0 as usize).map_or(0.0, |c| p.cm - c.at(p.cl));
+            Some((p, e, viscous))
+        };
         if flap.abs() <= 1e-9 {
-            let (p, e) = get(base)?;
-            return Some((p, e, false));
+            let (p, e, v) = get(base)?;
+            return Some((p, e, false, v));
         }
         let set = self.flap_sets.get(base.0 as usize).map(|v| v.as_slice()).unwrap_or(&[]);
         if set.len() < 2 {
-            let (p, e) = get(base)?;
-            return Some((p, e, true));
+            let (p, e, v) = get(base)?;
+            return Some((p, e, true, v));
         }
         let (first, last) = (set[0], set[set.len() - 1]);
         if flap <= first.0 {
-            let (p, e) = get(first.1)?;
-            return Some((p, e, flap < first.0 - 1e-6));
+            let (p, e, v) = get(first.1)?;
+            return Some((p, e, flap < first.0 - 1e-6, v));
         }
         if flap >= last.0 {
-            let (p, e) = get(last.1)?;
-            return Some((p, e, flap > last.0 + 1e-6));
+            let (p, e, v) = get(last.1)?;
+            return Some((p, e, flap > last.0 + 1e-6, v));
         }
         let j = set.partition_point(|x| x.0 < flap);
         let (lo, hi) = (set[j - 1], set[j]);
-        let (pa, ea) = get(lo.1)?;
-        let (pb, eb) = get(hi.1)?;
+        let (pa, ea, va) = get(lo.1)?;
+        let (pb, eb, vb) = get(hi.1)?;
         let t = (flap - lo.0) / (hi.0 - lo.0);
-        Some((foiley_foil2d::polar::lerp_point(&pa, &pb, t), ea.combine(eb), false))
+        Some((foiley_foil2d::polar::lerp_point(&pa, &pb, t), ea.combine(eb), false, va + t * (vb - va)))
     }
 
     /// Viscous drag, transition and section Cm for a strip: interpolated
@@ -227,11 +250,11 @@ impl<'a> Ctx<'a> {
     pub fn strip_viscous(&self, s: &Strip, re: f64, cl: f64, alpha_eff: f64) -> Option<StripViscous> {
         let (fa, fb) = self.strip_families(s);
         let (fa, fb) = (fa?, fb?);
-        let (pa, oa, ca) = self.section_at(fa, s.flap_deg, re, cl, alpha_eff)?;
-        let (pb, ob, cb) = if fb == fa { (pa, oa, ca) } else { self.section_at(fb, s.flap_deg, re, cl, alpha_eff)? };
+        let (pa, oa, ca, va) = self.section_at(fa, s.flap_deg, re, cl, alpha_eff)?;
+        let (pb, ob, cb, vb) = if fb == fa { (pa, oa, ca, va) } else { self.section_at(fb, s.flap_deg, re, cl, alpha_eff)? };
         let tau = s.tau;
         let l = |x: f64, y: f64| x + tau * (y - x);
-        Some(StripViscous { cd: l(pa.cd, pb.cd), xtr_top: l(pa.xtr_top, pb.xtr_top), xtr_bot: l(pa.xtr_bot, pb.xtr_bot), cm: l(pa.cm, pb.cm), envelope: oa.combine(ob), flap_clamped: ca || cb })
+        Some(StripViscous { cd: l(pa.cd, pb.cd), xtr_top: l(pa.xtr_top, pb.xtr_top), xtr_bot: l(pa.xtr_bot, pb.xtr_bot), cm: l(pa.cm, pb.cm), cm_viscous: l(va, vb), envelope: oa.combine(ob), flap_clamped: ca || cb })
     }
 
     /// Reduce raw loads to an operating point.  `omega` (body rates, rad/s)
@@ -244,7 +267,8 @@ impl<'a> Ctx<'a> {
 
     /// [`Ctx::reduce`], also returning the total force and moment (about
     /// `cog`, N and N.m, body axes).  With `StabilityModel::FullLoad` the
-    /// moment (and Cm) include the sections' viscous Cm.
+    /// moment (and Cm) include what the boundary layer changes in the
+    /// sections' Cm; the potential loads hold the rest.
     #[allow(clippy::too_many_arguments)]
     pub fn reduce_full(&self, mesh: &Mesh, raw: &RawLoads, cog: Vec3, alpha: f64, beta: f64, v: f64, mass: f64, omega: Option<Vec3>) -> (PlaneOpp, Vec3, Vec3) {
         let rho = self.def.fluid.rho;
@@ -305,7 +329,7 @@ impl<'a> Ctx<'a> {
             };
             if self.def.viscous {
                 match self.strip_viscous(s, re, cl, alpha_eff) {
-                    Some(StripViscous { cd, xtr_top: xt, xtr_bot: xb, cm, envelope: env, flap_clamped }) => {
+                    Some(StripViscous { cd, xtr_top: xt, xtr_bot: xb, cm, cm_viscous, envelope: env, flap_clamped }) => {
                         sr.cdv = cd;
                         sr.xtr_top = xt;
                         sr.xtr_bot = xb;
@@ -321,7 +345,7 @@ impl<'a> Ctx<'a> {
                         if section_cm {
                             // nose-up couple about n x chord
                             let chord_dir = ((s.te_a + s.te_b) * 0.5 - s.le).normalized();
-                            m_sec += s.normal.cross(chord_dir) * (q * area * s.chord * cm);
+                            m_sec += s.normal.cross(chord_dir) * (q * area * s.chord * cm_viscous);
                         }
                     }
                     None => {

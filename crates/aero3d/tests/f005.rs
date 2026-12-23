@@ -90,6 +90,54 @@ fn f005_fullload_trim_includes_viscous_cm() {
     assert!((si.dim.xu - sf.dim.xu).abs() > 1e-6, "Xu {} vs {}", si.dim.xu, sf.dim.xu);
 }
 
+/// Cm of a long straight wing about its quarter chord is the mean of its
+/// sections' Cm.  `polars`: flap angle and section Cm of each 2D family.
+fn straight_wing_cm(method: Method, model: StabilityModel, flap: f64, polars: &[(f64, f64)]) -> f64 {
+    let mut f = foiley_foil2d::Foil::naca("4412").unwrap();
+    f.hinge = Some((0.75, 0.5));
+    let mut db = db_with(&f);
+    for &(flap_deg, cm) in polars {
+        let mut p = synth_polar(&f.name, &format!("flap {flap_deg}"), 1e6, 9.0, 0.01);
+        p.flap_deg = flap_deg;
+        for pt in &mut p.points {
+            pt.cm = cm;
+        }
+        db.add_polar(&p);
+    }
+    let mut plane = review_rect(&f);
+    for s in &mut plane.wings[0].sections {
+        (s.nx, s.ny) = (14, 10);
+    }
+    plane.wings[0].sections[1].y = 10.0;
+    let def = PlanePolarDef { method, stability_model: model, viscous: true, inertia: Some(review_inertia()), flaps: vec![((0, 0), flap), ((0, 1), flap)], range: Range { from: 0.0, to: 0.0, step: 1.0 }, ..Default::default() };
+    run1(&plane, &db, &def).cm
+}
+
+#[test]
+fn f005_fullload_counts_the_section_cm_once() {
+    let (full, inviscid) = (StabilityModel::FullLoad, StabilityModel::Inviscid);
+    for method in [Method::Vlm1, Method::Vlm2, Method::PanelP1] {
+        // the camber gives the potential loads about -0.1; the polar says -0.08
+        let polars = [(0.0, -0.08), (10.0, -0.15)];
+        let potential = straight_wing_cm(method, inviscid, 0.0, &polars);
+        assert!((-0.13..-0.09).contains(&potential), "{method:?} potential Cm {potential}");
+        let cm = straight_wing_cm(method, full, 0.0, &polars);
+        assert!((cm + 0.08).abs() < 0.008, "{method:?} Cm {cm}, 2D -0.08");
+        // the flap's moment is in the potential loads too
+        let cm = straight_wing_cm(method, full, 10.0, &polars);
+        assert!((cm + 0.15).abs() < 0.012, "{method:?} Cm {cm} with the flap at 10 deg, 2D -0.15");
+        // without a deflected family the potential loads alone give the flap's
+        // moment, and nothing jumps when the flap starts to move (these polars
+        // have a constant Cm, the thick section's potential Cm follows its CL)
+        let step = |model, deg| straight_wing_cm(method, model, deg, &polars[..1]) - straight_wing_cm(method, model, 0.0, &polars[..1]);
+        for deg in [0.01, 10.0] {
+            let (a, b) = (step(full, deg), step(inviscid, deg));
+            println!("{method:?} step {deg}: {a} {b}");
+            assert!((a / b - 1.0).abs() < 0.1, "{method:?} flap {deg} deg: dCm {a} vs potential {b}");
+        }
+    }
+}
+
 #[test]
 fn f005_reduce_uses_local_velocity() {
     // a roll rate speeds up the strips of one wing and slows the other:
