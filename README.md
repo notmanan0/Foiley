@@ -322,13 +322,20 @@ format 3.
 | Import: xflr5 `.xfl` and flow5 `.fl5` projects (foils, polars, planes, plane polar definitions), `.plr` polars, AVL `.avl` geometry, plane and wing XML with their units, `.dat`, XFoil polar text | ✔ (plane polar results and operating points are not imported; every import lists what it mapped, approximated and skipped; the readers were tested against byte streams built from the C++ write code and hand-written minimal files, not real project files) |
 | Export: AVL `.avl` and `.mass`, STL mesh, xflr5 XML, `.dat`, XFoil polar text, CSV, JSON | ✔ (the AVL and XML exports list what the format cannot hold) |
 
-`PanelP1` carries the circulation of a wing across the fuselage, but the lift on
-the fuselage itself comes out low. With a pod of 3% of the span in diameter it
-gives 5–6% less lift than the wing alone and VLM2 2% more; with a body of 7% of
-the span, 7% less and 14% more. Slender wing-body theory gives about 6% more for
-the second case, so treat the lift of a wing with a thick body as uncertain by
-about that much. `PanelP1` cuts a wing at a body only at the root of a two-sided
-wing; it warns when a wing passes through a nacelle further out.
+A body on a wing adds a little lift. For a wing of aspect ratio 8 with a round
+body through its middle, compared with the wing alone:
+
+| Body diameter / span | VLM2 | `PanelP1` | Cylinder theory |
+|---:|---:|---:|---:|
+| 3% | +3% | −4 to −2% | +2.5% |
+| 7% | +7% | 0 to +2% | +5.6% |
+
+The ranges of `PanelP1` are over its meshes: the panels of the wing and the body
+do not meet edge to edge, so the lift near the root depends on where the wing
+ends on the body's panels. Both methods leave out the boundary layer (see the
+wind tunnel comparison below). `PanelP1` cuts a wing at a body only at the root
+of a two-sided wing. It warns when a wing passes through a nacelle further out;
+VLM2 can take a wing through a body anywhere.
 
 Viscous drag is interpolated between the 2D polars in log Re and log CD (skin
 friction and total drag are close to power laws of Re). Against withheld polars
@@ -395,7 +402,21 @@ per half-wing. [NACA Report 530, Figure 4 and Table VI](https://ntrs.nasa.gov/ci
 The measured Cm values in this sample range from −0.008 to −0.005, with a
 reported precision of ±0.003. Both methods predict nose-down moments,
 but each exceeds that precision at some angles. This comparison covers
-attached flow on one wing. Run it with
+attached flow on one wing.
+
+`naca_0012_wing_with_a_round_fuselage` compares the lift a fuselage adds with
+tests of a rectangular NACA 0012 wing in the variable-density tunnel
+([NACA Report 540, Table V](https://ntrs.nasa.gov/citations/19930091613)). The
+fuselage is 11.5% of the span in diameter, on the chord line, at five positions
+along the chord. Its shape between the ends is approximate here.
+
+| Lift slope over that of the wing alone | Lowest | Highest |
+|---|---:|---:|
+| Tunnel | 1.01 | 1.06 |
+| VLM2 | 1.08 | 1.09 |
+| `PanelP1` | 0.92 | 1.02 |
+
+Run both comparisons with
 `cargo test --release -p foiley-aero3d --test wind_tunnel -- --nocapture`.
 
 * An aspect-ratio-8 rectangular wing gives CLα ≈ 4.6/rad and span
@@ -411,7 +432,9 @@ attached flow on one wing. Run it with
 * The free wake stays within 5% of the rigid-wake lift and trails downwards.
 * The sideslip response is antisymmetric.
 * Different polar types give the same coefficients at the same speed and angle.
-* The slender-body crossflow is that around a circular cylinder within 5%.
+* The slender-body crossflow is that around a circular cylinder within 5%, and
+  the lift a body adds to a wing in VLM2 is that of cylinder theory within 2% of
+  the wing's lift.
 * T2 lift equals the weight, and T3 aerodynamic force equals the weight.
 * The elevator flap moves Cm the right way.
 * A NURBS fuselage matches the elliptic one's wetted area. flow5's STEP and
@@ -441,14 +464,17 @@ exported geometry and mass properties. Both calculations are inviscid.
 | Pitch damping, Cmq | −13.53825 | −13.58881 | −13.58882 |
 | Yaw damping, Cnr | −0.04340 | −0.04215 | −0.04215 |
 | Yawing moment due to roll rate, Cnp | −0.09353 | −0.08848 | −0.08847 |
-| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.48645 | −0.41310 | −0.43490 |
+| Pitch acceleration per degree of symmetric elevator, rad/s²/deg | −0.45014 | −0.41310 | −0.43490 |
 
-Most of the difference in the last row is the air that moves with the surfaces:
-AVL adds its inertia to the aircraft's and Foiley's T7 does not. Without it the
-port gives −0.470. AVL also takes that inertia about the origin of the drawing
-instead of the centre of gravity, so its result changes when the same aircraft
-is drawn from another origin. With the centre of gravity at the origin AVL
-gives −0.4349, as the port does for any origin.
+All three count the air that moves with the surfaces: it adds to the mass and the
+moments of inertia, which matters for light aircraft. On this one it slows the
+roll mode from −13.6 to −11.0 per second. AVL takes the moments of that air about
+the origin of the drawing instead of the centre of gravity, so its result changes
+when the same aircraft is drawn from another origin. With the centre of gravity
+at the origin AVL gives −0.4349 in the last row, as the port does for any origin.
+The remaining 3.5% comes from the panels at the hinge: with twice as many along
+the chord VLM1 is 1.3% above AVL. AVL does not reduce gravity by the mass of the
+air; Foiley's T7 does, as the air has no weight of its own.
 
 `foiley avl` was compared with AVL 3.52, compiled from its source, on AVL's own
 sample files and on simple wings. Total forces, moments and derivatives of
