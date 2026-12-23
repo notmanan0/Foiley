@@ -220,6 +220,8 @@ impl AvlSession {
         let _ = writeln!(out, "  FOILEY AVL (AVL 3.52 compatible, Rust multithreaded)");
         let _ = writeln!(out, " ===================================================");
         let mut lines = reader.lines();
+        // the last output, when no file was named for it
+        let mut shown: Option<(String, String)> = None;
         loop {
             for note in self.notes.drain(..) {
                 let _ = writeln!(out, " ** {note}");
@@ -237,16 +239,24 @@ impl AvlSession {
                 // the rest of the line: a file name may contain spaces
                 if rest.is_empty() { lines.next().and_then(Result::ok).map(|s| s.trim().to_string()) } else { Some(rest.join(" ")) }
             };
-            let emit = |out: &mut W, rest: &[&str], label: Option<&str>, txt: &str| -> Result<(), String> {
-                if !rest.is_empty() {
-                    let fname = rest.join(" ");
-                    std::fs::write(&fname, txt).map_err(|e| format!("{fname}: {e}"))?;
-                    if let Some(cmd) = label {
-                        let _ = writeln!(out, " Wrote {cmd} to {fname}");
-                    }
-                } else {
-                    let _ = write!(out, "{txt}");
+            let save = |out: &mut W, fname: &str, label: &str, txt: &str| -> Result<(), String> {
+                std::fs::write(fname, txt).map_err(|e| format!("{fname}: {e}"))?;
+                let _ = writeln!(out, " Wrote {label} to {fname}");
+                Ok(())
+            };
+            // AVL asks for the file on the next line when the command names none
+            if let Some((label, txt)) = shown.take() {
+                if cmd.contains(['.', '/', '\\']) && cmd.parse::<f64>().is_err() {
+                    save(&mut out, line, &label, &txt)?;
+                    continue;
                 }
+            }
+            let mut emit = |out: &mut W, rest: &[&str], label: &str, txt: String| -> Result<(), String> {
+                if !rest.is_empty() {
+                    return save(out, &rest.join(" "), label, &txt);
+                }
+                let _ = write!(out, "{txt}");
+                shown = Some((label.to_string(), txt));
                 Ok(())
             };
             // a number selects a run case; at the top it answers a prompt of AVL's
@@ -309,7 +319,7 @@ impl AvlSession {
                             "VM" => format_vm(self.last_sol.as_ref().unwrap()),
                             _ => String::new(),
                         };
-                        emit(&mut out, &rest, Some(&cmd), &txt)?;
+                        emit(&mut out, &rest, &cmd, txt)?;
                     }
                     "M" if rest.is_empty() => self.menu = Menu::Params,
                     "M" => self.set_parameter(&rest, &mut out),
@@ -341,11 +351,11 @@ impl AvlSession {
                     "Q" | "QUIT" => self.menu = Menu::Top,
                     "N" | "EIG" => {
                         self.ensure_dynamics()?;
-                        emit(&mut out, &rest, None, &format_eig(self.last_dyn.as_ref().unwrap()))?;
+                        emit(&mut out, &rest, &cmd, format_eig(self.last_dyn.as_ref().unwrap()))?;
                     }
                     "S" | "SYS" => {
                         self.ensure_dynamics()?;
-                        emit(&mut out, &rest, None, &format_sys(self.last_dyn.as_ref().unwrap()))?;
+                        emit(&mut out, &rest, &cmd, format_sys(self.last_dyn.as_ref().unwrap()))?;
                     }
                     _ => unknown(&mut out, &cmd),
                 },
