@@ -32,6 +32,22 @@ fn a_bottom_ncrit_equal_to_the_top_is_no_split() {
 }
 
 #[test]
+fn starred_fields_do_not_shift_the_columns() {
+    let source = include_str!("../../../tests/data/xfoil699/n2412_split.pol");
+    let good = FoilPolar::from_xfoil_text(source, "x").unwrap();
+    let row = source.lines().skip_while(|l| !l.contains("-----")).nth(1).unwrap();
+    let with = |k: usize| {
+        let mut t: Vec<&str> = row.split_whitespace().collect();
+        t[k] = "********";
+        FoilPolar::from_xfoil_text(&source.replace(row, &t.join(" ")), "x").unwrap()
+    };
+    // without its Cm the point is of no use; without a transition point it is
+    assert_eq!(with(4).points.len(), good.points.len() - 1);
+    let p = &with(5).points[0];
+    assert_eq!((p.cm, p.xtr_top, p.xtr_bot), (good.points[0].cm, 1.0, good.points[0].xtr_bot));
+}
+
+#[test]
 fn imports_old_and_new_ncrit_headers() {
     let source = include_str!("../../../tests/data/xfoil699/n2412_split.pol");
     let new = FoilPolar::from_xfoil_text(source, "fallback").unwrap();
@@ -39,7 +55,7 @@ fn imports_old_and_new_ncrit_headers() {
     assert_eq!(new.ncrit_bot, Some(11.0));
     // 6.99 CDp is integrated: friction is unknown without a CDf column
     assert!(new.points.iter().all(|p| p.cdf == 0.0));
-    let again = FoilPolar::from_xfoil_text(&new.to_xfoil_text(), "fallback").unwrap();
+    let again = FoilPolar::from_xfoil_text(&new.to_xfoil_text().unwrap(), "fallback").unwrap();
     assert_eq!(again.ncrit_bot, Some(11.0));
     assert_eq!(again.identity(), new.identity());
     let old = FoilPolar::from_xfoil_text(&source.replace("5.000 11.000", "5.000"), "fallback").unwrap();

@@ -1,20 +1,21 @@
 //! XFoil-compatible batch script runner.  Existing XFoil batch scripts that
 //! use the analysis commands run unchanged:
 //!
-//! * top level: `NACA`, `LOAD`, `PANE`, `PPAR`, `PLOP` (read and ignored),
-//!   `OPER`, `MDES`, `QDES`, `QUIT`;
+//! * top level: `NACA`, `LOAD`, `NORM`, `PANE`, `PCOP`, `PPAR`, `PLOP` (read
+//!   and ignored), `SAVE`, `PSAV`, `OPER`, `GDES`, `MDES`, `QDES`, `QUIT`;
 //! * `OPER`: `VISC`, `RE`, `MACH`, `TYPE`, `ITER`, `INIT`, `VPAR`, `PACC`,
-//!   `ALFA`, `CL`, `CLI`, `ASEQ`, `CSEQ`, `DUMP`;
+//!   `ALFA`, `CL`, `CLI`, `ASEQ`, `CSEQ`, `CPWR`, `CPMN`, `DUMP`;
 //! * `VPAR`: `XTR`, `N`, `NT`, `NB`, `WAKE`, `VACC`, `INIT`, `LAG`, `GB`,
 //!   `CTR`, `CFAC`, `REST`, `SHOW`;
+//! * `GDES`: `FLAP`, `TGAP`, `LERA`, `TFAC`, `HIGH`, `DERO`, `EXEC`;
 //! * `MDES`: `EXEC`, `FILT`, `QSET`, `INIT`;  `QDES`: `MARK`, `EXEC`,
 //!   `QSET`, `SMOO`, `REST`.
 //!
-//! XFoil's interactive menus (plotting, cursor input, file utilities,
-//! interpolation, MSES files, defaults files) are not part of Foiley; the
-//! design operations are plain functions ([`crate::gdes`],
-//! [`crate::inverse`]).  A missing argument is read from the next line, as
-//! XFoil's prompts would.
+//! XFoil's other menus and commands (plotting, cursor input, interpolation,
+//! flap hinge moments, MSES files, defaults files) are not part of Foiley.  A
+//! missing argument is read from the next line, as XFoil's prompts would.
+//! [`Session::problems`] counts the commands that were not carried out, so a
+//! caller can report that the script did not do what it says.
 
 use crate::fmt::f_fmt;
 use crate::geom::getflt;
@@ -107,12 +108,33 @@ pub struct Session {
     pub mdes_state: mdes::MdesState,
     /// the active polar's save file is open for appending
     lpfile: bool,
+    /// commands that are unknown or failed
+    pub problems: usize,
     aa: (f64, f64, f64),
     clseq: (f64, f64, f64),
 }
 
 const ANGTOL: f64 = 40.0;
 const LOCKED: &str = "\n * Polar is being accumulated.\n * Cannot change its parameters in midstream.";
+
+/// What sets a polar apart from the one in a save file, whose header is
+/// printed with 3 decimals.
+fn polar_differences(p: &Polar, file: &crate::polar::FoilPolar) -> Vec<&'static str> {
+    let near = |a: f64, b: f64| (a - b).abs() < 6e-4;
+    let bot = |top: f64, b: Option<f64>| b.unwrap_or(top);
+    [
+        ("airfoil", p.name.trim() == file.foil.trim()),
+        ("type", p.retyp == file.polar_type as i32),
+        ("Re", near(p.reyn / 1e6, file.re / 1e6)),
+        ("Mach", near(p.mach, file.mach)),
+        ("Ncrit", near(p.acrit, file.ncrit) && near(bot(p.acrit, p.acrit_bot), bot(file.ncrit, file.ncrit_bot))),
+        ("trips", near(p.xstrip[1], file.xtr_top) && near(p.xstrip[2], file.xtr_bot)),
+    ]
+    .into_iter()
+    .filter(|(_, same)| !same)
+    .map(|(what, _)| what)
+    .collect()
+}
 
 impl Session {
     pub fn new(input: Input) -> Self {
@@ -126,6 +148,7 @@ impl Session {
             qdes_state: Default::default(),
             mdes_state: Default::default(),
             lpfile: false,
+            problems: 0,
             aa: (0.0, 0.0, 0.0),
             clseq: (0.0, 0.0, 0.0),
         }
@@ -156,9 +179,16 @@ impl Session {
                 "PCOP" => self.xf.abcopy(true),
                 "PPAR" => self.ppar(),
                 "PLOP" => self.skip_menu(),
+                "SAVE" => self.save(&arg, true),
+                "PSAV" => self.save(&arg, false),
+                "NORM" => {
+                    self.xf.lnorm = !self.xf.lnorm;
+                    crate::outln!(" Loaded airfoil {} be normalized", if self.xf.lnorm { "will " } else { "won't" });
+                }
+                "GDES" => self.gdes(),
                 "MDES" => self.mdes(),
                 "QDES" => self.qdes(),
-                _ => crate::outln!(" {com:<4} command not recognized (Foiley script mode)"),
+                _ => self.unknown(&com),
             }
         }
     }
@@ -171,6 +201,9 @@ impl Session {
     fn load(&mut self, arg: &str) {
         let fname = if arg.trim().is_empty() { self.input.read_line() } else { arg.to_string() };
         let itype = self.xf.load(&fname);
+        if itype == 0 {
+            self.problems += 1;
+        }
         if itype == 1 {
             self.xf.name = self.input.read_line();
         }
@@ -179,6 +212,120 @@ impl Session {
             let (imax, amax) = crate::geom::cang(&self.xf.x, &self.xf.y, self.xf.n);
             if amax.abs() > ANGTOL {
                 crate::outln!("\n WARNING: Poor input coordinate distribution\n          Excessive panel angle{amax:7.1}  at i ={imax:4}");
+            }
+        }
+    }
+
+    fn unknown(&mut self, com: &str) {
+        self.problems += 1;
+        crate::outln!(" {com:<4} command not recognized (Foiley script mode)");
+    }
+
+    /// SAVE / PSAV: the current airfoil, with or without its name.
+    fn save(&mut self, arg: &str, named: bool) {
+        let fname = if arg.trim().is_empty() { self.input.read_line() } else { arg.to_string() };
+        let fname = fname.trim();
+        if std::path::Path::new(fname).exists() {
+            crate::outln!("\n Output file exists.  Overwrite?  Y");
+            if self.input.read_line().starts_with(['N', 'n']) {
+                crate::outln!(" Current airfoil not saved.");
+                return;
+            }
+        }
+        let xf = &self.xf;
+        // FORMAT(1X, G15.7, G15.7)
+        let g = |v: f64| if v == 0.0 { "   0.000000    ".to_string() } else if (0.1..1e7).contains(&v.abs()) { format!("{:>11.*}    ", 7 - (v.abs().max(0.1).log10().floor() as i32 + 1).clamp(0, 7) as usize, v) } else { crate::fmt::e_fmt(v, 15, 7) };
+        let mut t = if named { format!("{}\n", xf.name) } else { String::new() };
+        let mut order: Vec<usize> = (1..=xf.n).collect();
+        if xf.lclock {
+            order.reverse();
+        }
+        for i in order {
+            t.push_str(&format!(" {}{}\n", g(xf.x[i]), g(xf.y[i])));
+        }
+        self.write(fname, &t);
+    }
+
+    fn write(&mut self, fname: &str, text: &str) {
+        if let Err(e) = std::fs::write(fname, eol(text)) {
+            crate::outln!(" Bad filename '{fname}': {e}");
+            self.problems += 1;
+        }
+    }
+
+    /// CPWR: x and Cp of the current solution (CPDUMP).
+    fn cpwr(&mut self, arg: &str) {
+        let mut fname = if arg.trim().is_empty() { self.input.read_line() } else { arg.to_string() };
+        if fname.trim().is_empty() {
+            fname = format!("{}.cp", self.xf.prefix);
+        }
+        let xf = &mut self.xf;
+        xf.comset();
+        let beta = (1.0 - xf.minf * xf.minf).sqrt();
+        let bfac = 0.5 * xf.minf * xf.minf / (1.0 + beta);
+        let mut t = String::from("#      x          Cp  \n");
+        for i in 1..=xf.n {
+            let inc = 1.0 - (xf.gam[i] / xf.qinf).powi(2);
+            t.push_str(&format!(" {}{}\n", f_fmt(xf.x[i], 11, 5), f_fmt(inc / (beta + bfac * inc), 11, 5)));
+        }
+        self.write(fname.trim(), &t);
+    }
+
+    /// GDES: the operations on the buffer airfoil; EXEC makes it current.
+    fn gdes(&mut self) {
+        use crate::gdes;
+        if self.xf.nb == 0 {
+            crate::outln!("\n ***  No airfoil available  ***");
+            self.problems += 1;
+            return;
+        }
+        let mut st = gdes::GdesState::default();
+        gdes::begin(&self.xf, &mut st);
+        loop {
+            let (com, arg) = self.input.command();
+            if com.is_empty() || (self.input.eof && com == "QUIT") {
+                if !self.xf.lgsame {
+                    crate::outln!("\n Buffer airfoil is not identical to current airfoil");
+                }
+                return;
+            }
+            let (mut r, _) = args(&arg);
+            // missing arguments come from the next lines
+            let mut need = |s: &mut Self, n: usize| {
+                while r.len() < n {
+                    r.push(s.input.real(0.0));
+                }
+                r.clone()
+            };
+            match com.as_str() {
+                "FLAP" | "F" => {
+                    let v = need(self, 2);
+                    let (_, top, ..) = gdes::hinge(&self.xf, v[0], 1.0);
+                    let (_, bot, ..) = gdes::hinge(&self.xf, v[0], 0.0);
+                    let rel = if v[1] == 999.0 { self.input.real(0.5) } else { (v[1] - bot) / (top - bot) };
+                    let v = need(self, 3);
+                    gdes::flap(&mut self.xf, v[0], rel, v[2]);
+                    crate::outln!("\n Flap hinge: x,y ={}{}", f_fmt(self.xf.xbf, 9, 5), f_fmt(self.xf.ybf, 9, 5));
+                }
+                "TGAP" => {
+                    let v = need(self, 2);
+                    gdes::te_gap(&mut self.xf, v[0], v[1]);
+                }
+                "LERA" => {
+                    let v = need(self, 2);
+                    gdes::le_radius(&mut self.xf, v[0], v[1]);
+                }
+                "TFAC" => {
+                    let v = need(self, 2);
+                    gdes::scale_thickness_camber(&mut self.xf, &mut st, v[0], v[1]);
+                }
+                "HIGH" => {
+                    let v = need(self, 2);
+                    gdes::move_high_points(&mut self.xf, &mut st, v[0], v[1]);
+                }
+                "DERO" => gdes::derotate(&mut self.xf),
+                "EXEC" | "X" => self.xf.abcopy(true),
+                _ => self.unknown(&com),
             }
         }
     }
@@ -298,8 +445,9 @@ impl Session {
             ..Default::default()
         };
         p.xstrip = [0.0, xf.xstrip[1], xf.xstrip[2]];
-        let fname = field(&self.input.read_line(), 64);
-        let dump = field(&self.input.read_line(), 64);
+        // not cut to XFoil's 64 characters: that would be another file
+        let fname = self.input.read_line().trim().to_string();
+        let dump = self.input.read_line().trim().to_string();
         let none = |f: &str| "NONEnone".contains(&f.chars().take(4).collect::<String>());
         if !dump.is_empty() && !none(&dump) {
             crate::outln!(" Polar dump files are not written by Foiley");
@@ -308,13 +456,22 @@ impl Session {
         if !fname.is_empty() && !none(&fname) {
             p.pfname = fname;
             if std::path::Path::new(&p.pfname).exists() {
-                crate::outln!(" Polar save file exists: appending points");
-                self.lpfile = true;
+                // XFoil PLRINI: only points of the same polar are appended
+                let text = String::from_utf8_lossy(&std::fs::read(&p.pfname).unwrap_or_default()).into_owned();
+                let differs = polar_differences(&p, &crate::polar::FoilPolar::read_xfoil_text(&text, ""));
+                self.lpfile = differs.is_empty();
+                if self.lpfile {
+                    crate::outln!(" Polar save file exists: appending points");
+                } else {
+                    crate::outln!(" Polar save file holds a different polar ({}): points will not be written to it", differs.join(", "));
+                    self.problems += 1;
+                }
             } else {
                 let t = polwrit(&p, true, 0, -1, &IPOL, IPOL.len(), &JPOL, JPOL.len(), "XFOIL", VERSION);
                 self.lpfile = std::fs::write(&p.pfname, eol(&t)).is_ok();
                 if !self.lpfile {
                     crate::outln!(" New polar save file OPEN error");
+                    self.problems += 1;
                 }
             }
         }
@@ -399,11 +556,19 @@ impl Session {
                 "ASEQ" | "AS" | "CSEQ" | "CS" => self.aseq(com.starts_with('A'), &r),
                 "PACC" | "P" => self.pacc(),
                 "VPAR" => self.vpar(),
+                "CPWR" => self.cpwr(&arg),
+                "CPMN" => {
+                    let xf = &self.xf;
+                    crate::outln!("  Minimum Inviscid Cp ={}   at x ={}", f_fmt(xf.cpmni, 8, 4), f_fmt(xf.xcpmni, 8, 4));
+                    if xf.lvisc {
+                        crate::outln!("  Minimum Viscous  Cp ={}   at x ={}", f_fmt(xf.cpmnv, 8, 4), f_fmt(xf.xcpmnv, 8, 4));
+                    }
+                }
                 "DUMP" => {
                     let f = if arg.trim().is_empty() { self.input.read_line() } else { arg.clone() };
                     bldump(&mut self.xf, f.trim());
                 }
-                _ => crate::outln!(" {com:<4} command not recognized (Foiley script mode)"),
+                _ => self.unknown(&com),
             }
         }
     }
@@ -578,7 +743,7 @@ impl Session {
                 }
                 "CFAC" => self.xf.bl.par.cffac = get(self, 0, self.xf.bl.par.cffac),
                 "REST" => self.xf.bl.par = crate::blsys::BlPar::default(),
-                _ => crate::outln!(" {com:<4} command not recognized (Foiley script mode)"),
+                _ => self.unknown(&com),
             }
         }
     }
@@ -605,7 +770,7 @@ impl Session {
                     (xf.lqspec, xf.lscini) = (false, false);
                     mdes::enter(xf, q, m);
                 }
-                _ => crate::outln!(" {com:<4} command not recognized (Foiley script mode)"),
+                _ => self.unknown(&com),
             }
         }
     }
@@ -632,10 +797,11 @@ impl Session {
                 "EXEC" | "X" => {
                     let n = iv.first().copied().unwrap_or_else(|| self.input.real(self.qdes_state.niterq as f64) as i64);
                     if let Err(e) = qdes::exec(&mut self.xf, &mut self.qdes_state, n) {
+                        self.problems += 1;
                         crate::outln!(" ***  {e}  ***");
                     }
                 }
-                _ => crate::outln!(" {com:<4} command not recognized (Foiley script mode)"),
+                _ => self.unknown(&com),
             }
         }
     }

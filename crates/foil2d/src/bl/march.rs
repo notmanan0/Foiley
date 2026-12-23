@@ -22,7 +22,10 @@ impl XFoil {
             let ibl = 2;
             let mut xsi = self.xssi[is][ibl];
             let mut uei = self.uedg[is][ibl];
+            // stagnation-point similarity station (BULE is in COMMON in XFoil:
+            // the similarity equations read it)
             let bule = 1.0;
+            self.bl.bule = bule;
             let ucon = uei / xsi.powf(bule);
             let tsq = 0.45 / (ucon * (5.0 * bule + 1.0) * self.bl.reybl) * xsi.powf(1.0 - bule);
             let mut thi = tsq.sqrt();

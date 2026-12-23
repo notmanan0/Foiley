@@ -138,12 +138,19 @@ pub(crate) fn from_surfaces(name: impl Into<String>, upper: &[(f64, f64)], lower
 /// Reject a contour that crosses itself (any two non-adjacent segments
 /// intersecting), naming the generator in the error.
 pub(crate) fn check_contour(f: &Foil, what: &str) -> Result<(), FoilError> {
+    check_contour_until(f, what, f64::INFINITY)
+}
+
+/// Only the crossings of [`check_contour`], and none behind the chord
+/// fraction `x_ok`: for coordinates read from files.
+pub(crate) fn check_contour_until(f: &Foil, what: &str, x_ok: f64) -> Result<(), FoilError> {
     let n = f.n();
     let p = |i: usize| (f.x[i], f.y[i]);
     // a counter-clockwise contour encloses a positive area; coincident or
     // swapped surfaces enclose none (or a negative one)
+    let (x0, x1) = f.x.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
     let area: f64 = (0..n).map(|i| 0.5 * (f.y[i] + f.y[(i + 1) % n]) * (f.x[i] - f.x[(i + 1) % n])).sum();
-    if area.is_nan() || area <= 1e-7 {
+    if x_ok.is_infinite() && (area.is_nan() || area <= 1e-7 * (x1 - x0).powi(2)) {
         return Err(FoilError::Geometry(format!("{what}: the section has no thickness (enclosed area {area:.2e})")));
     }
     let closed = (f.x[0] - f.x[n - 1]).hypot(f.y[0] - f.y[n - 1]) < 1e-12;
@@ -162,7 +169,10 @@ pub(crate) fn check_contour(f: &Foil, what: &str) -> Result<(), FoilError> {
             let (a, b, c, d) = (p(i), p(i + 1), p(j), p(j + 1));
             let (d1, d2, d3, d4) = (cross(a, b, c), cross(a, b, d), cross(c, d, a), cross(c, d, b));
             if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
-                return Err(FoilError::Geometry(format!("{what}: the contour crosses itself near x/c {:.3}", 0.25 * (a.0 + b.0 + c.0 + d.0))));
+                let at = (0.25 * (a.0 + b.0 + c.0 + d.0) - x0) / (x1 - x0);
+                if at < x_ok {
+                    return Err(FoilError::Geometry(format!("{what}: the contour crosses itself near x/c {at:.3}")));
+                }
             }
         }
     }

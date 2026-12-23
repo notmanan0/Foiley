@@ -1,6 +1,7 @@
 //! 2D polar storage, interpolation and I/O.
 
 use crate::analysis::AnalysisSettings;
+use crate::FoilError;
 use foiley_core::hash::Hash32;
 use foiley_core::provenance::RunManifest;
 use serde::{Deserialize, Serialize};
@@ -150,7 +151,7 @@ impl FoilPolar {
     /// A filesystem-safe, collision-resistant base name shared by every CSV
     /// export path (including batch and script jobs).
     pub fn export_stem(&self) -> String {
-        let safe = |s: &str| s.chars().map(|c| if c.is_control() || "<>:\"/\\|?* ".contains(c) { '_' } else { c }).collect::<String>();
+        use foiley_core::safe_file_name as safe;
         format!("{}_{}_{}", safe(&self.foil), safe(&self.name), self.identity().hex())
     }
 
@@ -267,24 +268,39 @@ impl FoilPolar {
         Some((lerp_point(a, b, t), false))
     }
 
-    /// CSV text with a header line.
+    /// CSV text with a header line.  A polar over flap angles (type 6) has
+    /// a last column `flap`, in degrees.
     pub fn to_csv(&self) -> String {
-        let mut s = String::from("alpha,CL,CD,CDp,CDf,Cm,Xtr_top,Xtr_bot,Cpmin,Re,Mach,CL/CD,iterations,recovered\n");
+        let flaps = self.polar_type == 6;
+        let mut s = format!("alpha,CL,CD,CDp,CDf,Cm,Xtr_top,Xtr_bot,Cpmin,Re,Mach,CL/CD,iterations,recovered{}\n", if flaps { ",flap" } else { "" });
         for p in &self.points {
             s.push_str(&format!(
-                "{:.3},{:.5},{:.6},{:.6},{:.6},{:.5},{:.4},{:.4},{:.4},{},{:.4},{:.3},{},{}\n",
+                "{:.3},{:.5},{:.6},{:.6},{:.6},{:.5},{:.4},{:.4},{:.4},{},{:.4},{:.3},{},{}",
                 p.alpha, p.cl, p.cd, p.cdp, p.cdf, p.cm, p.xtr_top, p.xtr_bot, p.cpmin, p.re, p.mach, p.ld(), p.iterations, p.recovered
             ));
+            if flaps {
+                s.push_str(&format!(",{:.3}", p.flap));
+            }
+            s.push('\n');
         }
         s
     }
 
-    /// XFoil-style polar text (readable by XFoil/xflr5 importers).
-    pub fn to_xfoil_text(&self) -> String {
+    /// XFoil-style polar text (readable by XFoil/xflr5 importers).  The
+    /// format has one Reynolds number and no flap angle, so polars of types
+    /// 4 and 6 cannot be written.
+    pub fn to_xfoil_text(&self) -> Result<String, FoilError> {
+        let kinds = match self.polar_type {
+            1 => " 1 1 Reynolds number fixed          Mach number fixed",
+            2 => " 2 2 Reynolds number ~ 1/sqrt(CL)   Mach number ~ 1/sqrt(CL)",
+            3 => " 3 1 Reynolds number ~ 1/CL         Mach number fixed",
+            t => return Err(FoilError::Geometry(format!("a type {t} polar cannot be written in XFoil's format, which holds one Reynolds number and no flap angle; use CSV"))),
+        };
         let mut s = String::new();
         s.push_str("\n       Foiley polar (XFoil 6.99 format)\n\n");
         s.push_str(&format!(" Calculated polar for: {}\n\n", self.foil));
-        s.push_str(&format!(" {} {} Reynolds number fixed          Mach number fixed\n\n", self.polar_type.min(3), self.polar_type.min(3)));
+        s.push_str(kinds);
+        s.push_str("\n\n");
         s.push_str(&format!(" xtrf = {:7.3} (top) {:9.3} (bottom)\n", self.xtr_top, self.xtr_bot));
         s.push_str(&format!(
             " Mach = {:7.3}     Re = {:9.3} e 6     Ncrit = {:7.3} {:7.3}\n\n",
@@ -301,11 +317,16 @@ impl FoilPolar {
                 p.alpha, p.cl, p.cd, p.cdp, p.cm, p.xtr_top, p.xtr_bot, p.itr_top, p.itr_bot, p.cdf
             ));
         }
-        s
+        Ok(s)
     }
 
     /// Parse an XFoil/xflr5 polar text file (.txt/.pol).
     pub fn from_xfoil_text(text: &str, foil_fallback: &str) -> Option<FoilPolar> {
+        Some(Self::read_xfoil_text(text, foil_fallback)).filter(|p| !p.points.is_empty())
+    }
+
+    /// [`FoilPolar::from_xfoil_text`], also for a file without points.
+    pub(crate) fn read_xfoil_text(text: &str, foil_fallback: &str) -> FoilPolar {
         let mut pol = FoilPolar { polar_type: 1, viscous: true, ncrit: 9.0, xtr_top: 1.0, xtr_bot: 1.0, foil: foil_fallback.into(), ..Default::default() };
         let mut in_table = false;
         let mut columns: Vec<&str> = Vec::new();
@@ -321,6 +342,17 @@ impl FoilPolar {
             }
             if let Some(r) = l.strip_prefix("Calculated polar for:") {
                 pol.foil = r.trim().to_string();
+            }
+            // " 2 2 Reynolds number ~ 1/sqrt(CL)   Mach number ~ 1/sqrt(CL)"
+            if let Some((_, r)) = l.split_once("Reynolds number") {
+                let r = r.split("Mach number").next().unwrap_or("");
+                pol.polar_type = if r.contains("sqrt(CL)") {
+                    2
+                } else if r.contains("1/CL") {
+                    3
+                } else {
+                    1
+                };
             }
             if l.starts_with("Mach =") {
                 let t: Vec<&str> = l.split_whitespace().collect();
@@ -350,21 +382,25 @@ impl FoilPolar {
                 continue;
             }
             if in_table {
-                let v: Vec<f64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-                if v.len() >= 5 {
+                // a number that did not fit its field is printed as asterisks:
+                // it is missing, and the columns after it stay where they are
+                let row: Vec<Option<f64>> = l.split_whitespace().map(|x| x.parse().ok()).collect();
+                let at = |i: usize| row.get(i).copied().flatten();
+                let named = |name: &str| columns.iter().position(|c| *c == name).and_then(at);
+                if let [Some(alpha), Some(cl), Some(cd), Some(cdp), Some(cm)] = std::array::from_fn(at) {
                     pol.points.push(FoilPoint {
-                        alpha: v[0],
-                        cl: v[1],
-                        cd: v[2],
-                        cdp: v[3],
+                        alpha,
+                        cl,
+                        cd,
+                        cdp,
                         // 6.99 CDp is integrated, not the residual CD-CDf:
                         // friction is then unknown unless recorded (0)
-                        cdf: columns.iter().position(|c| *c == "CDf").and_then(|i| v.get(i)).copied().unwrap_or(if version >= 6.99 { 0.0 } else { v[2] - v[3] }),
-                        cm: v[4],
-                        xtr_top: *v.get(5).unwrap_or(&1.0),
-                        xtr_bot: *v.get(6).unwrap_or(&1.0),
-                        itr_top: columns.iter().position(|c| *c == "Top_Itr").and_then(|i| v.get(i)).copied().unwrap_or(0.0),
-                        itr_bot: columns.iter().position(|c| *c == "Bot_Itr").and_then(|i| v.get(i)).copied().unwrap_or(0.0),
+                        cdf: named("CDf").unwrap_or(if version >= 6.99 { 0.0 } else { cd - cdp }),
+                        cm,
+                        xtr_top: at(5).unwrap_or(1.0),
+                        xtr_bot: at(6).unwrap_or(1.0),
+                        itr_top: named("Top_Itr").unwrap_or(0.0),
+                        itr_bot: named("Bot_Itr").unwrap_or(0.0),
                         re: pol.re,
                         mach: pol.mach,
                         ..Default::default()
@@ -372,12 +408,21 @@ impl FoilPolar {
                 }
             }
         }
-        if pol.points.is_empty() {
-            return None;
+        // the header holds Re and Mach at CL = 1 (XFoil MRCL)
+        for p in pol.points.iter_mut() {
+            let cl = p.cl.abs().max(1e-6);
+            match pol.polar_type {
+                2 => {
+                    p.re = pol.re * (1.0 / cl.sqrt()).min(100.0);
+                    p.mach = (pol.mach / cl.sqrt()).min(0.99);
+                }
+                3 => p.re = pol.re * (1.0 / cl).min(100.0),
+                _ => {}
+            }
         }
         pol.points.sort_by(|a, b| a.alpha.total_cmp(&b.alpha));
-        pol.name = format!("T1_Re{:.3}_M{:.2}_N{:.1}", pol.re / 1e6, pol.mach, pol.ncrit);
-        Some(pol)
+        pol.name = format!("T{}_Re{:.3}_M{:.2}_N{:.1}", pol.polar_type, pol.re / 1e6, pol.mach, pol.ncrit);
+        pol
     }
 }
 
@@ -407,6 +452,28 @@ pub fn lerp_point(a: &FoilPoint, b: &FoilPoint, t: f64) -> FoilPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xfoil_text_keeps_the_polar_type() {
+        let pt = |alpha: f64, cl: f64, re: f64| FoilPoint { alpha, cl, cd: 0.01, re, ..Default::default() };
+        for (t, re) in [(1, [1e6, 1e6]), (2, [2e6, 1.25e6]), (3, [4e6, 1.5625e6])] {
+            let p = FoilPolar { foil: "f".into(), polar_type: t, re: 1e6, ncrit: 9.0, points: vec![pt(1.0, 0.25, re[0]), pt(3.0, 0.64, re[1])], ..Default::default() };
+            let q = FoilPolar::from_xfoil_text(&p.to_xfoil_text().unwrap(), "x").unwrap();
+            assert_eq!(q.polar_type, t);
+            for (a, b) in p.points.iter().zip(&q.points) {
+                assert!((a.re - b.re).abs() < 1.0, "type {t}: {} {}", a.re, b.re);
+            }
+        }
+        // the wording of XFoil itself
+        let head = " Calculated polar for: NACA 2412\n\n 2 2 Reynolds number ~ 1/sqrt(CL)   Mach number ~ 1/sqrt(CL)  \n\n Mach =   0.000     Re =     1.000 e 6     Ncrit =   9.000\n\n   alpha    CL        CD       CDp       CM\n  ------ -------- --------- --------- --------\n   1.000   0.3491   0.00528   0.00041  -0.0518\n";
+        let q = FoilPolar::from_xfoil_text(head, "x").unwrap();
+        assert!(q.polar_type == 2 && (q.points[0].re - 1e6 / 0.3491f64.sqrt()).abs() < 1.0);
+        for t in [4, 6] {
+            assert!(FoilPolar { polar_type: t, ..Default::default() }.to_xfoil_text().is_err());
+        }
+        let p = FoilPolar { polar_type: 6, points: vec![FoilPoint { flap: 5.0, ..Default::default() }], ..Default::default() };
+        assert!(p.to_csv().lines().next().unwrap().ends_with(",flap") && p.to_csv().trim_end().ends_with(",5.000"));
+    }
 
     /// A lift dip at low Re does not hide the CL range beyond it, and a CL no
     /// branch reaches gives the point of highest lift.

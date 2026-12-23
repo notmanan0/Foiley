@@ -165,7 +165,7 @@ pub fn modify(d: &SpeedDist, m: &Modification) -> (Vec<f64>, Option<(usize, usiz
 
 /// Solve for the airfoil producing `target` (same points as the
 /// distribution).  Mixed mode only changes the segment `seg` (1-based
-/// indices from [`modify`]).
+/// indices from [`modify`]).  Returns the foil and the speeds it achieves.
 pub fn solve(foil: &Foil, alpha: f64, mode: InverseMode, pan: &Paneling, target: &[f64], seg: Option<(usize, usize)>, iterations: usize) -> Result<(Foil, SpeedDist), FoilError> {
     let mut d = enter(foil, alpha, mode, pan)?;
     let n = d.q.nsp;
@@ -179,19 +179,23 @@ pub fn solve(foil: &Foil, alpha: f64, mode: InverseMode, pan: &Paneling, target:
     match mode {
         InverseMode::Mixed => {
             let (i1, i2) = seg.ok_or_else(|| FoilError::Geometry("mixed inverse needs a modified segment".into()))?;
-            let mut r = Ok(());
+            let mut r = Ok(false);
             guarded(&mut d, |d| {
                 // QDES re-entered, MARK i1 i2, EXEC n
                 qdes::enter(&mut d.xf, &mut d.q);
                 qdes::iqsget(&mut d.q, &[i1 as i64, i2 as i64]);
                 r = qdes::exec(&mut d.xf, &mut d.q, iterations.max(1) as i64);
             })?;
-            r.map_err(|e| FoilError::Geometry(e.into()))?;
+            if !r.map_err(|e| FoilError::Geometry(e.into()))? {
+                return Err(FoilError::Geometry(format!("the mixed inverse did not converge in {} iterations: use more iterations, a gentler change, or a segment that ends before the trailing edge", iterations.max(1))));
+            }
         }
         InverseMode::Full => guarded(&mut d, |d| {
-            // MDES re-entered, EXEC
-            mdes::enter(&mut d.xf, &mut d.q, &mut d.m);
+            // the mapping coefficients of the target, EXEC, then PANE to
+            // make the new buffer foil the current one
+            d.m.cncalc(&d.q.qspec[1], false);
             mdes::exec(&mut d.xf, &mut d.m);
+            d.xf.pangen(false);
         })?,
     }
     let xf = &d.xf;
@@ -202,8 +206,12 @@ pub fn solve(foil: &Foil, alpha: f64, mode: InverseMode, pan: &Paneling, target:
         return Err(FoilError::Geometry("inverse design diverged".into()));
     }
     let mut f = Foil::new(format!("{} inv", foil.name), x, y)?;
+    crate::gen::check_contour(&f, "inverse design")?;
     f.note = format!("{} at alpha {alpha:.2}", mode.label());
-    let q = dist_of(&d, alpha);
+    let q = match mode {
+        InverseMode::Mixed => SpeedDist { q: d.q.qspec[0][1..=n].to_vec(), ..dist_of(&d, alpha) },
+        InverseMode::Full => speed_distribution(&f, alpha, mode, pan)?,
+    };
     Ok((f, q))
 }
 
@@ -234,7 +242,28 @@ mod tests {
         let d = speed_distribution(&f, 3.0, InverseMode::Full, &pan).unwrap();
         let m = Modification { x_from: 0.2, x_to: 0.7, upper: false, kind: ModKind::Bump(0.03) };
         let (t, _) = modify(&d, &m);
-        let (g, _) = solve(&f, 3.0, InverseMode::Full, &pan, &t, None, 1).unwrap();
-        assert!(g.n() > 50);
+        let (g, got) = solve(&f, 3.0, InverseMode::Full, &pan, &t, None, 1).unwrap();
+        // the lower surface moves, and the new foil has the target speeds
+        assert!((g.surface_y(0.45).1 - f.surface_y(0.45).1).abs() > 2e-3);
+        assert_eq!(got.q.len(), t.len());
+        let worst = |q: &[f64]| (0..t.len()).filter(|&i| (0.05..0.95).contains(&d.x[i])).map(|i| (q[i] - t[i]).abs()).fold(0.0, f64::max);
+        assert!(worst(&d.q) > 0.029 && worst(&got.q) < 0.01, "{} {}", worst(&d.q), worst(&got.q));
+        // an unchanged target gives the foil back
+        let (same, _) = solve(&f, 3.0, InverseMode::Full, &pan, &d.q, None, 1).unwrap();
+        for x in [0.1, 0.3, 0.6, 0.9] {
+            let (a, b) = (same.surface_y(x), f.surface_y(x));
+            assert!((a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3, "{x}: {a:?} {b:?}");
+        }
+    }
+    #[test]
+    fn mixed_inverse_that_diverges_is_an_error() {
+        let f = Foil::naca("63-206").unwrap();
+        let pan = Paneling::default();
+        let d = speed_distribution(&f, 2.0, InverseMode::Mixed, &pan).unwrap();
+        let (t, seg) = modify(&d, &Modification { x_from: 0.5, x_to: 1.0, upper: true, kind: ModKind::Scale(0.95) });
+        assert!(solve(&f, 2.0, InverseMode::Mixed, &pan, &t, seg, 10).is_err());
+        let (t, seg) = modify(&d, &Modification { x_from: 0.2, x_to: 0.7, upper: true, kind: ModKind::Scale(0.95) });
+        assert!(solve(&f, 2.0, InverseMode::Mixed, &pan, &t, seg, 1).is_err());
+        assert!(solve(&f, 2.0, InverseMode::Mixed, &pan, &t, seg, 10).is_ok());
     }
 }

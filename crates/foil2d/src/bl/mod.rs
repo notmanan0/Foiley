@@ -185,7 +185,8 @@ impl XFoil {
         mrchdu: bool,
     ) {
         let ibm = ibl - 1;
-        if dmax > 0.1 && ibl > 3 {
+        // a NaN residual counts as a failure, as in the Fortran
+        if (dmax > 0.1 || dmax.is_nan()) && ibl > 3 {
             if ibl <= self.iblte[is] {
                 *thi = self.thet[is][ibm] * (self.xssi[is][ibl] / self.xssi[is][ibm]).sqrt();
                 *dsi = self.dstr[is][ibm] * (self.xssi[is][ibl] / self.xssi[is][ibm]).sqrt();

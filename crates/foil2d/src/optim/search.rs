@@ -88,6 +88,9 @@ pub fn optimise(base: &Foil, s: &OptimSettings, prog: &Progress, on_iteration: &
         if sp.is_empty() {
             return Err(FoilError::Geometry("no optimisation objective is enabled".into()));
         }
+        if let Some(o) = sp.iter().find(|o| !s.analysis.viscous && matches!(o.objective, Objective::Cd | Objective::ClCd)) {
+            return Err(FoilError::Geometry(format!("the objective {} needs a viscous analysis: an inviscid foil has no drag", o.objective.label())));
+        }
         sp
     };
 

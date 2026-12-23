@@ -133,6 +133,8 @@ pub struct XFoil {
     /// give up a Newton iteration that has stopped converging (library
     /// analyses, not script mode or `FOILEY_EXACT=1`); see [`Stall`]
     pub stall: Option<crate::wake_cache::Stall>,
+    /// checked at every Newton iteration
+    pub cancel: foiley_core::Progress,
     pub solver_version: SolverVersion,
     pub name: String,
     pub prefix: String,
@@ -392,6 +394,7 @@ impl XFoil {
         let mut xf = XFoil {
             wake_cache: None,
             stall: None,
+            cancel: foiley_core::Progress::none(),
             solver_version: SolverVersion::default(),
             name: String::new(),
             prefix: String::new(),

@@ -564,7 +564,7 @@ impl XFoil {
             if ist > istold {
                 let idif = ist - istold;
                 self.itran[1] += idif;
-                self.itran[2] -= idif;
+                self.itran[2] = self.itran[2].saturating_sub(idif);
                 for ibl in (idif + 2..=self.nbl[1]).rev() {
                     self.ctau[1][ibl] = self.ctau[1][ibl - idif];
                     self.thet[1][ibl] = self.thet[1][ibl - idif];
@@ -586,7 +586,7 @@ impl XFoil {
                 }
             } else {
                 let idif = istold - ist;
-                self.itran[1] -= idif;
+                self.itran[1] = self.itran[1].saturating_sub(idif);
                 self.itran[2] += idif;
                 for ibl in (idif + 2..=self.nbl[2]).rev() {
                     self.ctau[2][ibl] = self.ctau[2][ibl - idif];

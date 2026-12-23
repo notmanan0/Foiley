@@ -118,7 +118,7 @@ pub fn derotate(xf: &mut XFoil) {
 
 /// GETXYF: the flap hinge at `x` and relative height `y_rel` (0 lower
 /// surface, 1 upper).  Returns (xbf, ybf, tops, bots).
-fn hinge(xf: &XFoil, x: f64, y_rel: f64) -> (f64, f64, f64, f64) {
+pub(crate) fn hinge(xf: &XFoil, x: f64, y_rel: f64) -> (f64, f64, f64, f64) {
     let n = xf.nb;
     let (xb, xp, y, yp, sb) = (&xf.xb, &xf.xbp, &xf.yb, &xf.ybp, &xf.sb);
     let mut tops = sb[1] + (xb[1] - x);
