@@ -23,9 +23,24 @@ intervening 6.98 changes:
 | Lag | The third LAG constant is the wake inverse dissipation-length factor (default 0.9). |
 | CDp | 6.99 keeps the integrated surface pressure drag instead of overwriting it with `CD-CDf`. The iteration display still prints `CD-CDf`, as upstream does. |
 | Geometry | Zero-normal fallback in NCALC, repeated FIXDUP passes, trailing-edge pairing in camber/thickness extraction, stored-airfoil point counts, and LOAD keeping an existing MSES domain string. |
-| Design | `GDES NMOV` (normal offset) and `CAMB WRTT` (thickness and slope export). |
-| Plots | `VPLO XPLO` switches the BL abscissa between x and arc length s; `OPER CPIO` toggles the inviscid Cp overlay flag (script mode draws no Cp plot, as with `CPGR`). Studio can plot the BL against arc length. |
-| Files | Two Ncrit values in polar, polar-dump, defaults and VPLO dump headers; Ncrit and Itr columns; the 6.99 DUMP layout (H*, P, m, K on surface rows) and the 24-column DMP; the 6.99 polar listing, mismatch tables and VPAR display. Single-Ncrit files still read. |
+| Plots | Studio can plot the BL against arc length. |
+| Files | Two Ncrit values and the Itr columns in polar files; the 6.99 DUMP layout (H*, P, m, K on surface rows). Single-Ncrit files still read. |
+
+Script mode has these commands:
+
+| Menu | Commands |
+|---|---|
+| top level | `NACA`, `LOAD`, `NORM`, `PANE`, `PCOP`, `PPAR`, `PLOP` (read and ignored), `SAVE`, `PSAV`, `OPER`, `GDES`, `MDES`, `QDES`, `QUIT` |
+| `OPER` | `VISC`, `RE`, `MACH`, `TYPE`, `ITER`, `INIT`, `VPAR`, `PACC`, `ALFA`, `CL`, `CLI`, `ASEQ`, `CSEQ`, `CPWR`, `CPMN`, `DUMP` |
+| `VPAR` | `XTR`, `N`, `NT`, `NB`, `WAKE`, `VACC`, `INIT`, `LAG`, `GB`, `CTR`, `CFAC`, `REST`, `SHOW` |
+| `GDES` | `FLAP`, `TGAP`, `LERA`, `TFAC`, `HIGH`, `DERO`, `EXEC` |
+| `MDES`, `QDES` | `EXEC`, `FILT`, `QSET`, `INIT`; `MARK`, `EXEC`, `QSET`, `SMOO`, `REST` |
+
+Any other command is reported as not recognized. The rest of the script still
+runs, and `foiley` then exits with an error, because the results may not be
+what the script asks for. `PACC` onto an existing file appends only when the
+file holds the same polar (airfoil, type, Re, Mach, Ncrit, trips); XFoil asks
+at that point.
 
 The controls are available in Studio and the modern CLI:
 
@@ -93,11 +108,12 @@ in CI without a Fortran installation.
 
 The optional 6.99 raw-array audit uses the original 48-case corpus plus
 three new-control cases. In the local double-precision run, the new-control
-cases had maximum scaled differences of 2.3e-11 (split Ncrit), 2.3e-9
-(long wake), and 1.1e-8 (lag dissipation). The full corpus is not bit-identical:
-the largest aligned difference was 4.9e-5 in lower transition position, and
-the low-Re DAE11 case converged at different sets of points (one point only
-in Fortran, four only in Foiley). The audit reports those differences;
+cases had maximum scaled differences of 2.1e-12 (split Ncrit), 1.9e-12
+(long wake), and 7.2e-10 (lag dissipation). The full corpus is not bit-identical:
+46 of the 51 cases agree within 1e-10, the largest aligned difference was
+5.0e-5 in lower transition position (`n23012_cseq`, which differs as much
+between two builds of the Fortran), and one low-Re DAE11 case converged at
+three points only in Fortran. The audit reports those differences;
 it does not turn them into a claim of full numerical equivalence. The
 new-control cases have a strict 1e-7 scaled bound and matching BL structure.
 
@@ -106,7 +122,7 @@ To reproduce:
 ```text
 python bench/build_reference.py --source <extracted-Xfoil-6.99> --out <build>
 # Set FOILEY_REF_699 to <build>/xfoil[.exe], then:
-cargo test --release -p foiley --test f015 f699_reference_audit -- --nocapture
+cargo test --release -p foiley-foil2d --test f015 f699_reference_audit -- --nocapture
 ```
 
 The builder stages a copy, adds the existing raw-dump hook, and removes only
