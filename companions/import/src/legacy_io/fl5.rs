@@ -134,9 +134,11 @@ pub(crate) fn fl5_foil(r: &mut Rd) -> Res<RawFoil> {
     let desc = r.qstr(w)?;
     r.skip_i32s(3, w)?;
     r.pass("cb", w)?; // visible
-    r.skip_bools(2, w)?; // camber line, LE flap
+    r.bool(w)?; // camber line
+    let le_flap = r.bool(w)?;
     let te_flap = r.bool(w)?;
-    r.skip_f64s(3, w)?;
+    let le_angle = Some(r.f64(w)?).filter(|_| le_flap).unwrap_or(0.0);
+    r.skip_f64s(2, w)?;
     let te_angle = r.f64(w)?;
     let xh = r.f64(w)?;
     let yh = r.f64(w)?;
@@ -150,8 +152,8 @@ pub(crate) fn fl5_foil(r: &mut Rd) -> Res<RawFoil> {
         y.push(r.f64(w)?);
     }
     // flow5 >= 7.50 stores flaps made permanent (deflection reset to 0)
-    let te_angle = if fmt >= 500750 { 0.0 } else { te_angle };
-    Ok(RawFoil { name, desc, te_flap, te_angle, hinge: (xh, yh), x, y })
+    let (le_angle, te_angle) = if fmt >= 500750 { (0.0, 0.0) } else { (le_angle, te_angle) };
+    Ok(RawFoil { name, desc, le_angle, te_flap, te_angle, hinge: (xh, yh), x, y })
 }
 
 /// `serial::serializePolarFl5`.
@@ -461,6 +463,7 @@ pub(crate) fn fl5_polar3d_v750(r: &mut Rd) -> Res<RawWPolar> {
     r.skip_bools(10, w)?;
     r.skip_i32s(20, w)?;
     r.skip_f64s(20, w)?;
+    p.lifting_line = method == 1;
     p.method = match method {
         1 | 3 => Some(Method::Vlm2),
         2 => Some(Method::Vlm1),
@@ -606,7 +609,8 @@ pub(crate) fn fl5_planepolar_v750(r: &mut Rd) -> Res<RawWPolar> {
     }
     r.bool(w)?;
     fl5_bspline(r)?;
-    r.skip_bools(2, w)?;
+    p.second_wing_area = r.bool(w)?;
+    r.bool(w)?; // wing tip mass
     r.f64(w)?;
     r.skip_bools(10, w)?;
     r.skip_i32s(20, w)?;
@@ -744,9 +748,11 @@ pub(crate) fn fl5_wing(r: &mut Rd, plane: &str, warnings: &mut Vec<String>) -> R
     wing.symmetric = symmetric;
     wing.two_sided = two_sided;
     wing.close_inner = close_inner;
-    // flow5 builds one-sided wings on the left (-y) half, we build them on the right
-    wing.rx = if two_sided { rot.x } else { -rot.x };
+    wing.rx = rot.x;
     wing.ry = rot.y;
+    if !two_sided {
+        wing.make_left_half();
+    }
     wing.mass = part.inertia.mass;
     wing.point_masses = part.inertia.pms; // relative to the wing position, as in flow5
     Ok(Some(wing))

@@ -138,14 +138,12 @@ fn plan_wing(iw: usize, w: &Wing, flaps: &[&FlapInfo], gains: &[(ControlTarget, 
     let (rf, lf) = (side(false), side(true));
     let g = |f: &FlapInfo| flap_gain(gains, iw, f.index);
     let antisym = |a: &FlapInfo, b: Option<&FlapInfo>| b.map(|b| g(a) != 0.0 && g(b) == -g(a)).unwrap_or(false);
-    let n = w.sections.len();
-    let foils_mirror = (0..n).all(|i| w.foil(i, true) == w.foil(i, false));
     let controls_mirror = rf.len() == lf.len()
         && rf.iter().all(|r| match partner(r, &lf) {
             Some(l) => g(l).abs() == g(r).abs() && (l.xhinge - r.xhinge).abs() < 1e-12,
             None => false,
         });
-    let mirrored = w.two_sided && w.position.y.abs() < 1e-12 && w.rx.abs() < 1e-12 && foils_mirror && controls_mirror;
+    let mirrored = w.halves_mirror() && w.position.y.abs() < 1e-12 && controls_mirror;
     let base = sanitize(&w.name);
     let mut plan = WingPlan { mirrored, right: vec![], left: vec![] };
     for (k, r) in rf.iter().enumerate() {
@@ -160,7 +158,8 @@ fn plan_wing(iw: usize, w: &Wing, flaps: &[&FlapInfo], gains: &[(ControlTarget, 
     if !mirrored {
         for (k, l) in lf.iter().enumerate() {
             let aileron = antisym(l, partner(l, &rf));
-            let name = unique(used, format!("{base}_{}{}_L", control_word(w.kind, aileron), k + 1), iw);
+            let suffix = if w.two_sided { "_L" } else { "" };
+            let name = unique(used, format!("{base}_{}{}{suffix}", control_word(w.kind, aileron), k + 1), iw);
             plan.left.push(AvlControl { surf: l.surf, name, gain: g(l), xhinge: l.xhinge, sgn_dup: 1.0 });
         }
     }
@@ -195,12 +194,15 @@ fn avl_file_names(plane: &Plane) -> HashMap<String, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_surface(o: &mut String, title: &str, w: &Wing, left: bool, ydup: bool, ctrls: &[AvlControl], db: &FoilDb, files: &HashMap<String, String>) {
+fn write_surface(o: &mut String, title: &str, w: &Wing, left: bool, ydup: bool, component: Option<usize>, ctrls: &[AvlControl], db: &FoilDb, files: &HashMap<String, String>) {
     let nx = w.sections.first().map(|s| s.nx).unwrap_or(8);
     let cspace = avl_space(w.sections.first().map(|s| s.xdist).unwrap_or_default(), false);
     o.push_str(&format!("#{}\nSURFACE\n{title}\n#Nchord Cspace\n{nx} {}\n", "=".repeat(60), num(cspace)));
     if ydup {
         o.push_str("YDUPLICATE\n0.0\n");
+    }
+    if let Some(c) = component {
+        o.push_str(&format!("COMPONENT\n{c}\n"));
     }
     if w.kind == WingKind::Fin && !w.two_sided {
         o.push_str("#vertical surface\n");
@@ -219,7 +221,7 @@ fn write_surface(o: &mut String, title: &str, w: &Wing, left: bool, ydup: bool, 
             num(le.y),
             num(le.z),
             num(sec.chord),
-            num(sec.twist + w.ry),
+            num(w.incidence(k, &fr[k])),
             seg.ny,
             num(avl_space(seg.ydist, left))
         ));
@@ -258,22 +260,51 @@ pub fn avl_with_gains(plane: &Plane, db: &FoilDb, mach: f64, gains: &[(ControlTa
     let (s, b, c) = plane.reference(true);
     let i = plane.inertia(db);
     let mut o = String::new();
-    o.push_str(&format!("{}\n#Mach\n{mach:.3}\n#IYsym IZsym Zsym\n0 0 0.0\n#Sref Cref Bref\n{s:.6} {c:.6} {b:.6}\n#Xref Yref Zref\n{:.6} {:.6} {:.6}\n#CDp\n0.0\n", plane.name, i.cog.x, i.cog.y, i.cog.z));
+    o.push_str(&format!("{}\n#Mach\n{mach:.3}\n#IYsym IZsym Zsym\n0 0 0.0\n#Sref Cref Bref\n{s:.6} {c:.6} {b:.6}\n#Xref Yref Zref\n{:.6} {:.6} {:.6}\n#CDp\n0.0\n", avl_title(&plane.name), i.cog.x, i.cog.y, i.cog.z));
     let flaps = build(plane, db, &MeshOptions { allow_missing_foils: true, ..Default::default() }).map(|m| m.flaps).unwrap_or_default();
     let mut used = HashSet::new();
     let files = avl_file_names(plane);
-    for (iw, w) in plane.wings.iter().enumerate() {
-        let wf: Vec<&FlapInfo> = flaps.iter().filter(|f| f.wing == iw).collect();
-        let plan = plan_wing(iw, w, &wf, gains, &mut used);
-        let title = format!("{} ({})", w.name, w.kind.label());
-        if plan.mirrored || !w.two_sided {
-            write_surface(&mut o, &title, w, false, plan.mirrored, &plan.right, db, &files);
+    let plans: Vec<WingPlan> = plane
+        .wings
+        .iter()
+        .enumerate()
+        .map(|(iw, w)| plan_wing(iw, w, &flaps.iter().filter(|f| f.wing == iw).collect::<Vec<_>>(), gains, &mut used))
+        .collect();
+    // AVL rounds off the vortices one component puts on another.  The halves
+    // of a wing written as two surfaces are one component, or they would not
+    // join at the root; then every surface needs its number.
+    let split = |w: &Wing, plan: &WingPlan| w.two_sided && !plan.mirrored;
+    let numbered = plane.wings.iter().zip(&plans).any(|(w, plan)| split(w, plan));
+    for (iw, (w, plan)) in plane.wings.iter().zip(&plans).enumerate() {
+        let title = avl_title(&format!("{} ({})", w.name, w.kind.label()));
+        let component = numbered.then_some(iw + 1);
+        if split(w, plan) {
+            write_surface(&mut o, &format!("{title} right"), w, false, false, component, &plan.right, db, &files);
+            write_surface(&mut o, &format!("{title} left"), w, true, false, component, &plan.left, db, &files);
+        } else if w.left_half && !w.two_sided {
+            write_surface(&mut o, &title, w, true, false, component, &plan.left, db, &files);
         } else {
-            write_surface(&mut o, &format!("{title} right"), w, false, false, &plan.right, db, &files);
-            write_surface(&mut o, &format!("{title} left"), w, true, false, &plan.left, db, &files);
+            write_surface(&mut o, &title, w, false, plan.mirrored, component, &plan.right, db, &files);
         }
     }
     o
+}
+
+/// A name as an AVL title line: not empty, on one line, and not starting
+/// with a character that makes the line a comment.
+fn avl_title(name: &str) -> String {
+    let line = name.replace(['\r', '\n'], " ");
+    let title = line.trim_start_matches(|c: char| c == '#' || c == '!' || c.is_whitespace()).trim_end();
+    if title.is_empty() {
+        "plane".into()
+    } else {
+        title.into()
+    }
+}
+
+/// What the AVL geometry file leaves out of `plane`.
+pub fn avl_omissions(plane: &Plane) -> Vec<String> {
+    plane.fuses.iter().map(|f| format!("fuselage '{}' is not in the AVL file (its lift, moment and drag are missing there)", f.name)).collect()
 }
 
 /// Foil files referenced by `AFILE` entries: (file name, .dat text).
@@ -304,6 +335,13 @@ pub struct ReportEntry {
     pub reason: String,
 }
 
+/// Add an entry that is not in the list yet (every section of a wing may give the same one).
+fn push_once(list: &mut Vec<ReportEntry>, e: ReportEntry) {
+    if !list.contains(&e) {
+        list.push(e);
+    }
+}
+
 /// What an import (AVL, xflr5 `.xfl`, flow5 `.fl5`) mapped, approximated
 /// and skipped, with reasons.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -323,10 +361,10 @@ impl ConversionReport {
         self.mapped.push(item.into());
     }
     pub fn approx(&mut self, item: impl Into<String>, reason: impl Into<String>) {
-        self.approximated.push(ReportEntry { item: item.into(), reason: reason.into() });
+        push_once(&mut self.approximated, ReportEntry { item: item.into(), reason: reason.into() });
     }
     pub fn skip(&mut self, item: impl Into<String>, reason: impl Into<String>) {
-        self.skipped.push(ReportEntry { item: item.into(), reason: reason.into() });
+        push_once(&mut self.skipped, ReportEntry { item: item.into(), reason: reason.into() });
     }
     /// Append another report's entries.
     pub fn merge(&mut self, o: ConversionReport) {

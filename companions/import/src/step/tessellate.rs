@@ -249,7 +249,7 @@ pub fn face_mesh(model: &Model, fi: usize) -> Result<FaceMesh, String> {
     let face = &model.faces[fi];
     let s = &face.surface;
     let dom = model.face_domain(fi)?;
-    let tol = model.tol;
+    let tol = model.tol_of(face);
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for l in &dom.loops {
         let (a, b) = l.bbox();

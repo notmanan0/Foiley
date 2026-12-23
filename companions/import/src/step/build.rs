@@ -14,6 +14,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) vmap: HashMap<u64, u32>,
     pub(crate) emap: HashMap<u64, Result<usize, String>>,
     pub(crate) smap: HashMap<u64, Result<Surface, String>>,
+    /// vertices (by rounded position) and edges (by ends) of POLY_LOOPs
+    pub(crate) poly_vertices: HashMap<[i64; 3], u32>,
+    pub(crate) poly_edges: HashMap<[u32; 2], usize>,
 }
 
 /// The entity kind that makes `id` unsupported, for the notes.
@@ -70,6 +73,19 @@ pub(crate) fn build_curve(f: &StepFile, id: u64, length: bool) -> Result<Curve, 
     Err(bad())
 }
 
+/// Knots repeated by their multiplicities; `None` for more than `most`.
+fn expand_knots(m: &[Val], k: &[Val], most: usize) -> Option<Vec<f64>> {
+    let mut out = Vec::new();
+    for (mm, kk) in m.iter().zip(k) {
+        let n = mm.num()? as usize;
+        if n > most - out.len() {
+            return None;
+        }
+        out.resize(out.len() + n, kk.num()?);
+    }
+    Some(out)
+}
+
 /// B_SPLINE_CURVE_WITH_KNOTS, simple or complex (rational) instance.
 pub(crate) fn bspline_curve(f: &StepFile, id: u64, a: &[Val], length: bool) -> Option<Curve> {
     let e = f.get(id)?;
@@ -79,13 +95,8 @@ pub(crate) fn bspline_curve(f: &StepFile, id: u64, a: &[Val], length: bool) -> O
     let pts: Option<Vec<Vec3>> = ctrl.list()?.iter().map(|v| v.rf().and_then(|r| if length { f.point(r) } else { f.point_raw(r) })).collect();
     let pts = pts?;
     let (m, k) = (mk.first()?.list()?, mk.get(1)?.list()?);
-    let mut knots = Vec::new();
-    for (mm, kk) in m.iter().zip(k) {
-        for _ in 0..mm.num()? as usize {
-            knots.push(kk.num()?);
-        }
-    }
     let p = deg as usize;
+    let knots = expand_knots(m, k, pts.len() + super::MAX_DEGREE + 1)?;
     if pts.len() < 2 || knots.len() != pts.len() + p + 1 || p > super::MAX_DEGREE {
         return None;
     }
@@ -169,21 +180,11 @@ pub(crate) fn bspline_surface(f: &StepFile, id: u64) -> Result<NurbsSurface, Str
     let rows = net.list().ok_or("bad control net")?;
     let ctrl: Option<Vec<Vec<Vec3>>> = rows.iter().map(|r| r.list().and_then(|c| c.iter().map(|p| p.rf().and_then(|r| f.point(r))).collect())).collect();
     let ctrl = ctrl.ok_or("bad control net")?;
-    let expand = |m: Option<&Val>, k: Option<&Val>| -> Option<Vec<f64>> {
-        let m = m?.list()?;
-        let k = k?.list()?;
-        let mut out = Vec::new();
-        for (mm, kk) in m.iter().zip(k) {
-            for _ in 0..mm.num()? as usize {
-                out.push(kk.num()?);
-            }
-        }
-        Some(out)
-    };
-    let (Some(ku), Some(kv)) = (expand(mults.first(), mults.get(2)), expand(mults.get(1), mults.get(3))) else { return Err("bad knots".into()) };
     let nu = ctrl.len();
     let nv = ctrl.first().map(|r| r.len()).unwrap_or(0);
-    if nu < 2 || nv < 2 || ctrl.iter().any(|r| r.len() != nv) || ku.len() != nu + pu as usize + 1 || kv.len() != nv + pv as usize + 1 {
+    let expand = |m: Option<&Val>, k: Option<&Val>, n: usize| expand_knots(m?.list()?, k?.list()?, n + super::MAX_DEGREE + 1);
+    let (Some(ku), Some(kv)) = (expand(mults.first(), mults.get(2), nu), expand(mults.get(1), mults.get(3), nv)) else { return Err("bad knots".into()) };
+    if pu as usize > super::MAX_DEGREE || pv as usize > super::MAX_DEGREE || nu < 2 || nv < 2 || ctrl.iter().any(|r| r.len() != nv) || ku.len() != nu + pu as usize + 1 || kv.len() != nv + pv as usize + 1 {
         return Err("inconsistent knot vectors".into());
     }
     let w = match e.part("RATIONAL_B_SPLINE_SURFACE") {
@@ -191,6 +192,19 @@ pub(crate) fn bspline_surface(f: &StepFile, id: u64) -> Result<NurbsSurface, Str
         None => vec![vec![1.0; nv]; nu],
     };
     Ok(NurbsSurface { pu: pu as usize, pv: pv as usize, ku, kv, ctrl, w })
+}
+
+/// Plane of a FACE without a surface, which is bounded by POLY_LOOPs.
+fn polygon_plane(f: &StepFile, face: &[Val]) -> Option<Surface> {
+    let bounds = face.get(1)?.refs();
+    let outer = bounds.iter().copied().find(|&b| f.kind(b) == "FACE_OUTER_BOUND").or(bounds.first().copied())?;
+    let args = f.part(outer, "FACE_OUTER_BOUND").or(f.part(outer, "FACE_BOUND"))?;
+    let pts: Option<Vec<Vec3>> = f.part(args.get(1)?.rf()?, "POLY_LOOP")?.get(1)?.refs().into_iter().map(|p| f.point(p)).collect();
+    let pts = pts?;
+    let o = *pts.first()?;
+    let sum = pts.windows(2).fold(Vec3::ZERO, |n, w| n + (w[0] - o).cross(w[1] - o));
+    let normal = if args.get(2).and_then(|v| v.boolean()).unwrap_or(true) { sum } else { sum * -1.0 };
+    (normal.norm() > 0.0).then(|| Surface::Plane(Frame::new(o, normal, None)))
 }
 
 impl<'a> Builder<'a> {
@@ -240,6 +254,25 @@ impl<'a> Builder<'a> {
                 let d = (t0 - t1).rem_euclid(per);
                 t1 = t0 - if d <= 1e-12 { per } else { d };
             }
+        } else if let Some((ra, rb)) = curve.closed_range() {
+            // both ends are the same point: which one is meant follows from
+            // the direction; an edge may also run across them
+            let (whole, eps) = (rb - ra, 1e-9 * (rb - ra));
+            let at_end = |t: f64| t - ra <= eps || rb - t <= eps;
+            let (first, last) = if same { (ra, rb) } else { (rb, ra) };
+            if at_end(t0) {
+                t0 = first;
+            }
+            if at_end(t1) {
+                t1 = last;
+            }
+            if closed {
+                t1 = if same { t0 + whole } else { t0 - whole };
+            } else if same && t1 < t0 {
+                t1 += whole;
+            } else if !same && t1 > t0 {
+                t1 -= whole;
+            }
         } else if closed {
             if let Some((ra, rb)) = curve.range() {
                 (t0, t1) = if same { (ra, rb) } else { (rb, ra) };
@@ -250,7 +283,7 @@ impl<'a> Builder<'a> {
         let ts = if closed && curve.period().is_none() && curve.range().is_none() {
             vec![t0, t1] // degenerate (zero-length) edge
         } else {
-            sample_curve(&|t| c.eval(t), t0, t1, n0, &self.m.tol)
+            sample_curve(&|t| c.eval_around(t), t0, t1, n0, &self.m.tol)
         };
         let mut samples = Vec::with_capacity(ts.len());
         let last = ts.len() - 1;
@@ -260,7 +293,7 @@ impl<'a> Builder<'a> {
             } else if k == last {
                 v1
             } else {
-                let p = curve.eval(t);
+                let p = curve.eval_around(t);
                 self.push_vertex(p)
             };
             samples.push((t, vid));
@@ -288,15 +321,24 @@ impl<'a> Builder<'a> {
 
     pub(crate) fn face(&mut self, id: u64, shell: usize) -> Result<(), String> {
         let f = self.f;
-        let Some(a) = f.part(id, "ADVANCED_FACE").or(f.part(id, "FACE_SURFACE")) else {
+        let (a, sid, same_sense, surface);
+        if let Some(args) = f.part(id, "ADVANCED_FACE").or(f.part(id, "FACE_SURFACE")) {
+            a = args;
+            sid = match a.get(2).and_then(|v| v.rf()) {
+                Some(s) => s,
+                None => return self.skip("face without surface".into(), id),
+            };
+            same_sense = a.get(3).and_then(|v| v.boolean()).unwrap_or(true);
+            surface = match self.surface(sid) {
+                Ok(s) => s,
+                Err(k) => return self.skip(k, id),
+            };
+        } else if let Some((args, plane)) = f.part(id, "FACE").and_then(|a| Some((a, polygon_plane(f, a)?))) {
+            // a facet: the plane of its polygon, whose direction gives the normal
+            (a, sid, same_sense, surface) = (args, 0, true, plane);
+        } else {
             return self.skip(kind_of(f, id), id);
-        };
-        let Some(sid) = a.get(2).and_then(|v| v.rf()) else { return self.skip("face without surface".into(), id) };
-        let same_sense = a.get(3).and_then(|v| v.boolean()).unwrap_or(true);
-        let surface = match self.surface(sid) {
-            Ok(s) => s,
-            Err(k) => return self.skip(k, id),
-        };
+        }
         let mut bounds = Vec::new();
         for b in a.get(1).map(|v| v.refs()).unwrap_or_default() {
             let Some(be) = f.get(b) else { return self.skip(format!("missing bound #{b}"), id) };
@@ -323,8 +365,9 @@ impl<'a> Builder<'a> {
                 let pts: Vec<Vec3> = pl.get(1).map(|v| v.refs()).unwrap_or_default().into_iter().filter_map(|r| f.point(r)).collect();
                 for i in 0..pts.len() {
                     let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
-                    let ei = self.poly_edge(p, q);
-                    edges.push((ei, true));
+                    if p != q {
+                        edges.push(self.poly_edge(p, q));
+                    }
                 }
             } else {
                 return self.skip(le.kind().to_string(), id);
@@ -345,17 +388,28 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// Straight edge of a POLY_LOOP (vertices shared by position).
-    pub(crate) fn poly_edge(&mut self, p: Vec3, q: Vec3) -> usize {
-        let mut key = |p: Vec3| -> u32 {
-            if let Some(i) = self.m.vertices.iter().position(|v| (*v - p).norm() <= 1e-12 * self.m.diag) {
-                return i as u32;
-            }
-            self.push_vertex(p)
-        };
-        let (a, b) = (key(p), key(q));
-        if let Some(i) = self.m.edges.iter().position(|e| e.v == [a, b] || e.v == [b, a]) {
+    /// Vertex of a POLY_LOOP, shared by position.
+    fn poly_vertex(&mut self, p: Vec3) -> u32 {
+        let key = [p.x, p.y, p.z].map(|c| (c / (1e-9 * self.m.diag)).round() as i64);
+        if let Some(&i) = self.poly_vertices.get(&key) {
             return i;
+        }
+        // a file may mix such loops with ordinary edges
+        let known = self.vmap.values().copied().find(|&i| (self.m.vertices[i as usize] - p).norm() <= 1e-12 * self.m.diag);
+        let i = known.unwrap_or_else(|| self.push_vertex(p));
+        self.poly_vertices.insert(key, i);
+        i
+    }
+
+    /// Straight edge of a POLY_LOOP, and whether it runs from `p` to `q`: the
+    /// faces on its two sides use it in opposite directions.
+    fn poly_edge(&mut self, p: Vec3, q: Vec3) -> (usize, bool) {
+        let (a, b) = (self.poly_vertex(p), self.poly_vertex(q));
+        if let Some(&i) = self.poly_edges.get(&[a, b]) {
+            return (i, true);
+        }
+        if let Some(&i) = self.poly_edges.get(&[b, a]) {
+            return (i, false);
         }
         let curve = Curve::Line { p, d: q - p };
         let c = &curve;
@@ -363,22 +417,30 @@ impl<'a> Builder<'a> {
         let last = ts.len() - 1;
         let samples = ts.iter().enumerate().map(|(k, &t)| (t, if k == 0 { a } else if k == last { b } else { self.push_vertex(c.eval(t)) })).collect();
         self.m.edges.push(Edge { step_id: 0, curve, v: [a, b], samples, pcurves: vec![] });
-        self.m.edges.len() - 1
+        let i = self.m.edges.len() - 1;
+        self.poly_edges.insert([a, b], i);
+        (i, true)
     }
 
     /// Boundary of the whole (bounded) parameter domain: the four sides,
     /// with periodic sides sharing vertices and collapsed sides (poles)
     /// reduced to one vertex.
     pub(crate) fn natural_loop(&mut self, s: &Surface) -> Option<ParamLoop> {
-        let [(u0, u1), (v0, v1)] = s.natural_domain()?;
+        let (tol, diag) = (self.m.tol, self.m.diag);
+        Some(domain_loop(s, s.natural_domain()?, &tol, diag, &mut |p| self.push_vertex(p)))
+    }
+}
+
+/// Boundary of the parameter rectangle `domain` of a surface, as described at
+/// [`Builder::natural_loop`]; `push` makes a vertex.
+pub(crate) fn domain_loop(s: &Surface, domain: [(f64, f64); 2], tol: &Tol, diag: f64, push: &mut dyn FnMut(Vec3) -> u32) -> ParamLoop {
+        let [(u0, u1), (v0, v1)] = domain;
         let per = s.periods();
         let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
         let side = |k: usize| (corners[k], corners[(k + 1) % 4]);
-        let tol = self.m.tol;
-        let diag = self.m.diag;
         let sample_side = |a: [f64; 2], b: [f64; 2]| -> (Vec<f64>, bool) {
             let f = |t: f64| s.eval(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
-            let ts = sample_curve(&f, 0.0, 1.0, 4, &tol);
+            let ts = sample_curve(&f, 0.0, 1.0, 4, tol);
             let p0 = f(0.0);
             let degenerate = ts.iter().all(|&t| (f(t) - p0).norm() <= 1e-9 * diag) && (0..=8).all(|i| (f(i as f64 / 8.0) - p0).norm() <= 1e-9 * diag);
             (ts, degenerate)
@@ -417,7 +479,7 @@ impl<'a> Builder<'a> {
             let r = find(&mut parent, k);
             if cid[r] == u32::MAX {
                 let c = corners[r];
-                cid[r] = self.push_vertex(s.eval(c[0], c[1]));
+                cid[r] = push(s.eval(c[0], c[1]));
             }
             cid[k] = cid[r];
         }
@@ -441,7 +503,7 @@ impl<'a> Builder<'a> {
             let inner: Vec<f64> = ts[1..ts.len() - 1].to_vec();
             interior[k] = inner
                 .iter()
-                .map(|&t| if *degenerate { cid[k] } else { self.push_vertex(s.eval(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)) })
+                .map(|&t| if *degenerate { cid[k] } else { push(s.eval(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)) })
                 .collect();
             params[k] = inner;
         }
@@ -455,8 +517,7 @@ impl<'a> Builder<'a> {
                 lp.ids.push(*id);
             }
         }
-        Some(lp)
-    }
+        lp
 }
 
 /// Bounding box (lo, hi) of points and of circles and elementary surfaces.

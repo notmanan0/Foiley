@@ -158,6 +158,36 @@ impl Curve {
             _ => None,
         }
     }
+    /// Parameter range of a bounded curve that ends where it starts (an
+    /// aerofoil drawn as one spline): it can be followed across the ends.
+    pub fn closed_range(&self) -> Option<(f64, f64)> {
+        let (a, b) = self.range()?;
+        let size = match self {
+            Curve::Polyline(p) if p.len() > 3 => p.iter().map(|q| (*q - p[0]).norm()).fold(0.0, f64::max),
+            Curve::BSpline(c) if c.ctrl.len() > 3 => c.ctrl.iter().map(|q| (*q - c.ctrl[0]).norm()).fold(0.0, f64::max),
+            _ => return None,
+        };
+        ((self.eval(b) - self.eval(a)).norm() <= 1e-9 * size).then_some((a, b))
+    }
+    /// `t` carried into the range of a closed curve.
+    fn wrap_param(&self, t: f64) -> f64 {
+        match self.range() {
+            Some((a, b)) if (t < a || t > b) && self.closed_range().is_some() => a + (t - a).rem_euclid(b - a),
+            _ => t,
+        }
+    }
+    /// The curve at `t`, which may lie past the ends of a closed curve.
+    pub fn eval_around(&self, t: f64) -> Vec3 {
+        self.eval(self.wrap_param(t))
+    }
+    /// Period of a curve in a swept surface, closed splines included.
+    fn swept_period(&self) -> Option<f64> {
+        self.period().or(self.closed_range().map(|(a, b)| b - a))
+    }
+    /// Range of a curve in a swept surface that ends there.
+    fn swept_range(&self) -> Option<(f64, f64)> {
+        self.range().filter(|_| self.closed_range().is_none())
+    }
     /// Parameter range of a bounded curve.
     pub fn range(&self) -> Option<(f64, f64)> {
         match self {
@@ -313,8 +343,8 @@ impl Surface {
                 let (sv, cv) = v.sin_cos();
                 f.o + (f.x * c + f.y * s) * (big + small * cv) + f.z * (small * sv)
             }
-            Surface::Revolution { curve, o, a } => *o + rotate(curve.eval(v) - *o, *a, u),
-            Surface::Extrusion { curve, d } => curve.eval(u) + *d * v,
+            Surface::Revolution { curve, o, a } => *o + rotate(curve.eval_around(v) - *o, *a, u),
+            Surface::Extrusion { curve, d } => curve.eval_around(u) + *d * v,
             Surface::BSpline { s, closed } => {
                 let (u, v) = Self::wrap_closed(s, closed, u, v);
                 s.eval(u, v)
@@ -349,9 +379,9 @@ impl Surface {
             }
             Surface::Revolution { curve, o, a } => {
                 let p = self.eval(u, v);
-                (p, a.cross(p - *o), rotate(curve.deriv(v), *a, u))
+                (p, a.cross(p - *o), rotate(curve.deriv(curve.wrap_param(v)), *a, u))
             }
-            Surface::Extrusion { curve, d } => (self.eval(u, v), curve.deriv(u), *d),
+            Surface::Extrusion { curve, d } => (self.eval(u, v), curve.deriv(curve.wrap_param(u)), *d),
             Surface::BSpline { s, closed } => {
                 let (u, v) = Self::wrap_closed(s, closed, u, v);
                 s.eval_derivs(u, v)
@@ -369,8 +399,8 @@ impl Surface {
             }
             Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } => [Some(TAU), None],
             Surface::Torus { .. } => [Some(TAU), Some(TAU)],
-            Surface::Revolution { curve, .. } => [Some(TAU), curve.period()],
-            Surface::Extrusion { curve, .. } => [curve.period(), None],
+            Surface::Revolution { curve, .. } => [Some(TAU), curve.swept_period()],
+            Surface::Extrusion { curve, .. } => [curve.swept_period(), None],
         }
     }
 
@@ -385,6 +415,8 @@ impl Surface {
                     v0
                 }
             }
+            Surface::Extrusion { curve, .. } if dir == 0 => curve.range().map_or(0.0, |r| r.0),
+            Surface::Revolution { curve, .. } if dir == 1 => curve.range().map_or(0.0, |r| r.0),
             _ => 0.0,
         }
     }
@@ -393,8 +425,8 @@ impl Surface {
     pub fn bounds(&self) -> [Option<(f64, f64)>; 2] {
         match self {
             Surface::Sphere { .. } => [None, Some((-FRAC_PI_2, FRAC_PI_2))],
-            Surface::Revolution { curve, .. } => [None, curve.range()],
-            Surface::Extrusion { curve, .. } => [curve.range(), None],
+            Surface::Revolution { curve, .. } => [None, curve.swept_range()],
+            Surface::Extrusion { curve, .. } => [curve.swept_range(), None],
             Surface::BSpline { s, closed } => {
                 let (a, b) = s.domain();
                 [(!closed[0]).then_some(a), (!closed[1]).then_some(b)]
@@ -412,8 +444,19 @@ impl Surface {
         }
         let p = self.periods();
         let b = self.bounds();
-        let d = |i: usize| p[i].map(|per| (0.0, per)).or(b[i]);
+        let d = |i: usize| p[i].map(|per| (self.seam_origin(i), self.seam_origin(i) + per)).or(b[i]);
         Some([d(0)?, d(1)?])
+    }
+
+    /// The surface is bounded and has no edge: every side of its parameter
+    /// domain is a seam or a pole (sphere, torus, closed revolution).
+    pub fn is_edgeless(&self) -> bool {
+        let Some(domain) = self.natural_domain() else { return false };
+        let per = self.periods();
+        (0..2).all(|d| {
+            let poles = self.poles(d);
+            per[d].is_some() || [domain[d].0, domain[d].1].iter().all(|e| poles.iter().any(|p| (p - e).abs() <= 1e-9 * (1.0 + e.abs())))
+        })
     }
 
     /// A B-spline surface from its net, detecting closure in u and v.

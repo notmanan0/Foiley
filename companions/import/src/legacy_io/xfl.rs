@@ -87,9 +87,11 @@ pub(crate) fn xfl_foil(r: &mut Rd) -> Res<RawFoil> {
     } else {
         style_xfl(r)?;
     }
-    r.skip_bools(2, w)?; // centre line, LE flap
+    r.bool(w)?; // centre line
+    let le_flap = r.bool(w)?;
     let te_flap = r.bool(w)?;
-    r.skip_f64s(3, w)?; // LE flap angle, hinge
+    let le_angle = Some(r.f64(w)?).filter(|_| le_flap).unwrap_or(0.0);
+    r.skip_f64s(2, w)?; // LE hinge
     let te_angle = r.f64(w)?;
     let xh = r.f64(w)?;
     let yh = r.f64(w)?;
@@ -99,7 +101,7 @@ pub(crate) fn xfl_foil(r: &mut Rd) -> Res<RawFoil> {
         x.push(r.f64(w)?);
         y.push(r.f64(w)?);
     }
-    Ok(RawFoil { name, desc, te_flap, te_angle, hinge: (xh / 100.0, yh / 100.0), x, y })
+    Ok(RawFoil { name, desc, le_angle, te_flap, te_angle, hinge: (xh / 100.0, yh / 100.0), x, y })
 }
 
 /// `MainFrame::serializePolarXFL`.
@@ -209,7 +211,8 @@ pub(crate) fn xfl_wpolar(r: &mut Rd) -> Res<RawWPolar> {
     }
     p.npts = n.max(0) as usize;
     r.skip_f64s(p.npts * 36, w)?;
-    r.skip_i32s(20, w)?;
+    r.skip_i32s(19, w)?;
+    p.second_wing_area = r.i32(w)? == 1;
     r.skip_f64s(35, w)?;
     let mut extra = [(0.0, 0.0); 4];
     for e in extra.iter_mut() {
@@ -227,6 +230,7 @@ pub(crate) fn xfl_wpolar(r: &mut Rd) -> Res<RawWPolar> {
             p.inertia_gains = true;
         }
     }
+    p.lifting_line = method == 1;
     p.method = match method {
         1 => Some(Method::Vlm2),
         3 => Some(Method::PanelP1),
@@ -497,22 +501,16 @@ pub(crate) fn xfl_plane(r: &mut Rd) -> Res<(Option<Plane>, Vec<String>)> {
         wing.symmetric = xw.symmetric;
         wing.mass = xw.mass;
         wing.point_masses = xw.pms; // relative to the wing position, as in xflr5
-        let is_fin = kind == WingKind::Fin;
-        if is_fin {
-            wing.rx = 90.0;
-            wing.two_sided = sym_fin;
-            wing.close_inner = true;
+        let layout = match (double_fin, sym_fin) {
+            (_, true) => XflrFin::Symmetric,
+            (true, false) => XflrFin::Double,
+            _ => XflrFin::Single,
+        };
+        if wing.position.y != 0.0 && !(kind == WingKind::Fin && layout == XflrFin::Double) {
+            warnings.push(format!("plane '{}': '{wname}' is kept at y = {} m; xflr5 itself puts it at y = 0", plane.name, wing.position.y));
         }
-        if is_fin && double_fin {
-            let mut a = wing.clone();
-            let mut b = wing.clone();
-            let y = wing.position.y.abs();
-            a.position.y = -y;
-            b.position.y = y;
-            a.name = format!("{} (left)", wing.name);
-            b.name = format!("{} (right)", wing.name);
-            plane.wings.push(a);
-            plane.wings.push(b);
+        if kind == WingKind::Fin {
+            plane.wings.extend(xflr5_fin(wing, layout));
         } else {
             plane.wings.push(wing);
         }
