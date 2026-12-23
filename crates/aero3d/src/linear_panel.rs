@@ -10,6 +10,14 @@
 //! doublet integrals are analytic (solid angle and edge logarithms); outer
 //! integrals use symmetric degree-five quadrature, subdivided for near pairs.
 //! The self doublet term is the exact P1 mass matrix, not a collocation jump.
+//!
+//! A wake acts on its own surface through its potential (W above).  On every
+//! other surface it acts as onset flow: its velocity V_W joins the freestream
+//! in sigma and in the surface speed, and its potential leaves the equation.  By
+//! Green's identity inside that surface the two forms agree while the wake stays
+//! clear of it.  When a wake runs into a tail or a body, its potential jumps
+//! inside, which would give the tail the wing's circulation; the velocity
+//! normal to the sheet is continuous, so the second form stays bounded.
 
 use crate::analysis::{trefftz_force, RawLoads};
 use crate::mesh::{Mesh, Panel, PanelKind};
@@ -148,47 +156,6 @@ impl Triangle {
         (-(boundary - h * omega) / FOUR_PI, d)
     }
 
-    /// Regularized principal-value potentials with finite core `core` (used when a
-    /// wake sheet passes near or pierces a *different* downstream surface/body,
-    /// eliminating discontinuous solid-angle jumps and singular edge logarithms).
-    fn regularized_potentials(&self, p: Vec3, core: f64) -> (f64, [f64; 3]) {
-        if core <= 0.0 {
-            return self.potentials(p);
-        }
-        let dc2 = (p - self.centre).norm2();
-        let sz2 = self.size * self.size;
-        if dc2 > 64.0 * sz2 {
-            return self.potentials(p);
-        }
-        let rc2 = core * core;
-        let r = self.nodes.map(|v| p - v);
-        let h = r[0].dot(self.normal);
-        let lens = r.map(|v| (v.norm2() + rc2).sqrt());
-        let h2 = h * h;
-        let omega = if h.abs() <= 1e-14 * self.size {
-            0.0
-        } else {
-            let raw = 2.0 * r[0].dot(r[1].cross(r[2])).atan2(
-                lens[0] * lens[1] * lens[2] + r[0].dot(r[1]) * lens[2] + r[1].dot(r[2]) * lens[0] + r[2].dot(r[0]) * lens[1],
-            );
-            raw * (h2 / (h2 + rc2))
-        };
-        let mut edge = Vec3::ZERO;
-        let mut boundary = 0.0;
-        for k in 0..3 {
-            let j = (k + 1) % 3;
-            let len = self.edge_len[k];
-            let outward = self.edge_out[k];
-            let sum = lens[k] + lens[j];
-            let log = (2.0 * len / (sum - len).max(core)).ln_1p();
-            edge += outward * log;
-            boundary -= r[k].dot(outward) * log;
-        }
-        let b = self.basis(p);
-        let d = std::array::from_fn(|k| (b[k] * omega - h * self.grad[k].dot(edge)) / FOUR_PI);
-        (-(boundary - h * omega) / FOUR_PI, d)
-    }
-
     /// Direct plus ground image. On its own plane (`own`) the direct doublet
     /// principal value is zero, so only the source and the image remain.
     fn image_potentials(&self, p: Vec3, ground: Option<f64>, own: bool) -> (f64, [f64; 3]) {
@@ -204,17 +171,6 @@ impl Triangle {
             }
         }
         (s, d)
-    }
-
-    fn regularized_image_potentials(&self, p: Vec3, ground: Option<f64>, core: f64) -> [f64; 3] {
-        let mut d = self.regularized_potentials(p, core).1;
-        if let Some(h) = ground {
-            let di = self.regularized_potentials(mirror(p, h), core).1;
-            for k in 0..3 {
-                d[k] += di[k];
-            }
-        }
-        d
     }
 }
 
@@ -248,11 +204,55 @@ fn quadrature(t: &Triangle, depth: usize) -> Vec<Sample> {
 struct LinearWake {
     strip: usize,
     wing: usize,
+    /// trailing-edge ends A and B, Prandtl-Glauert coordinates
+    te: [Vec3; 2],
     /// DOFs at endpoints A and B on each side of the TE.
     upper: [usize; 2],
     lower: [usize; 2],
     /// Triangle, with the endpoint (A=0 or B=1) associated with each vertex.
     panels: Vec<(Triangle, [usize; 3])>,
+}
+
+impl LinearWake {
+    /// Velocity at `p` of the strip's wake with unit circulation at end A and
+    /// zero at B, and the reverse (Prandtl-Glauert coordinates, ground image
+    /// included).  The linear circulation is cut into steps, so the shed sheet
+    /// becomes a row of vortices that overlap within their cores.
+    fn velocity(&self, p: Vec3, ground: Option<f64>) -> [Vec3; 2] {
+        const STEPS: usize = 4;
+        let [a, b] = self.te;
+        let core = crate::vlm::foreign_core(b - a);
+        let at = |k: usize| a.lerp(b, k as f64 / STEPS as f64);
+        let direct = |p: Vec3| {
+            let mut v = [Vec3::ZERO; 2];
+            for k in 0..=STEPS {
+                let leg = crate::vlm::semi_infinite(p, at(k), Vec3::X, core);
+                // circulation of step k: (k + 1/2) / STEPS at end B, the rest at A
+                let g = |k: usize| (k as f64 + 0.5) / STEPS as f64;
+                let (mut shed, mut inner) = ([0.0; 2], [0.0; 2]);
+                if k > 0 {
+                    inner = [1.0 - g(k - 1), g(k - 1)];
+                }
+                if k < STEPS {
+                    shed = [1.0 - g(k), g(k)];
+                    let bound = crate::vlm::segment(p, at(k), at(k + 1), core);
+                    v[0] += bound * shed[0];
+                    v[1] += bound * shed[1];
+                }
+                v[0] += leg * (inner[0] - shed[0]);
+                v[1] += leg * (inner[1] - shed[1]);
+            }
+            v
+        };
+        let v = direct(p);
+        match ground {
+            None => v,
+            Some(h) => {
+                let image = direct(mirror(p, h)).map(|m| Vec3::new(m.x, m.y, -m.z));
+                [v[0] + image[0], v[1] + image[1]]
+            }
+        }
+    }
 }
 
 fn trace_dofs(mesh: &Mesh, ids: &[usize], a: Vec3, b: Vec3) -> Result<[usize; 2], PlaneError> {
@@ -290,6 +290,9 @@ pub struct LinearPanelSystem<'a> {
     /// Seven-point samples of each triangle, for loads.
     coarse: Vec<Vec<Sample>>,
     wake: Vec<LinearWake>,
+    /// per triangle: velocity of every wake of another surface, per unit
+    /// circulation at its ends A and B (empty when there is none)
+    onset: Vec<Vec<[Vec3; 2]>>,
     /// linear-solve diagnostics (empty when off)
     pub report: SolveReport,
 }
@@ -337,7 +340,7 @@ impl<'a> LinearPanelSystem<'a> {
         if !cog.is_finite() || !wake_length.is_finite() || wake_length <= 0.0 || wake_panels == 0 || !wake_ratio.is_finite() || wake_ratio <= 0.0 {
             return Err(PlaneError::Input("invalid linear-panel wake settings or centre of gravity".into()));
         }
-        let m_clamped = mach.clamp(0.0, 0.85);
+        let m_clamped = mach.clamp(0.0, crate::MACH_LIMIT);
         let beta = if m_clamped >= 0.05 { (1.0 - m_clamped * m_clamped).sqrt() } else { 1.0 };
         let inv_b = 1.0 / beta;
         let pg_scale = |p: &Panel| -> Panel {
@@ -354,11 +357,7 @@ impl<'a> LinearPanelSystem<'a> {
         } else {
             triangles.clone()
         };
-        if let Some(h) = ground {
-            if !h.is_finite() || phys_triangles.iter().flat_map(|t| t.nodes).any(|p| p.z <= -h) {
-                return Err(PlaneError::Input("the mesh must lie above the ground plane".into()));
-            }
-        }
+        mesh.check_above_ground(ground)?;
         let mut wake = Vec::new();
         for w in build_wake(mesh, wake_length, wake_panels, wake_ratio) {
             let s = &mesh.strips[w.strip];
@@ -382,7 +381,8 @@ impl<'a> LinearPanelSystem<'a> {
                     }
                 }
             }
-            wake.push(LinearWake { strip: w.strip, wing: s.wing, upper, lower, panels });
+            let te = [s.te_a, s.te_b].map(|v| Vec3::new(v.x * inv_b, v.y, v.z));
+            wake.push(LinearWake { strip: w.strip, wing: s.wing, te, upper, lower, panels });
         }
         let nt = triangles.len();
         let n = 3 * nt;
@@ -409,28 +409,47 @@ impl<'a> LinearPanelSystem<'a> {
                 })
             })
             .collect();
-        // Tested wake influence on each target: [wake][row][endpoint field].
-        // When a wake sheet approaches a *different* wing or fuselage, soften its
-        // solid-angle jump & edge log with a finite core so aft surfaces stay bounded.
+        // Wakes of other surfaces: onset velocity on each triangle (mean over its
+        // near-pair samples), and the source density it adds.
+        let foreign = |i: usize, w: &LinearWake| {
+            let p = &mesh.panels[i];
+            p.kind == PanelKind::Fuse || mesh.component(p.wing) != mesh.component(w.wing)
+        };
+        let any_foreign = (0..nt).any(|i| wake.iter().any(|w| foreign(i, w)));
+        let onset: Vec<Vec<[Vec3; 2]>> = if any_foreign {
+            (0..nt)
+                .into_par_iter()
+                .map(|i| {
+                    let mean = |w: &LinearWake| {
+                        coarse[i].iter().fold([Vec3::ZERO; 2], |v, q| {
+                            let u = w.velocity(q.p, ground);
+                            [v[0] + u[0] * q.weight, v[1] + u[1] * q.weight]
+                        })
+                    };
+                    wake.iter().map(|w| if foreign(i, w) { mean(w) } else { [Vec3::ZERO; 2] }).collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        prog.check()?;
+        // Tested influence of its own surface's wakes on each target:
+        // [target][wake][row][endpoint].
         let done = AtomicUsize::new(0);
-        let wake_rows: Vec<Vec<[[f64; 2]; 3]>> = (0..nt)
+        let mut wake_rows: Vec<Vec<[[f64; 2]; 3]>> = (0..nt)
             .into_par_iter()
             .map(|i| -> Result<_, PlaneError> {
                 prog.check()?;
-                let pi = &mesh.panels[i];
                 let rows = wake
                     .iter()
                     .map(|w| {
-                        let cross_surface = pi.kind == PanelKind::Fuse || pi.wing != w.wing;
                         let mut rows = [[0.0; 2]; 3];
+                        if foreign(i, w) {
+                            return rows;
+                        }
                         for (t, side) in &w.panels {
-                            let core = if cross_surface { 0.5 * t.size } else { 0.0 };
                             for sample in tested(i, t) {
-                                let d = if core > 0.0 {
-                                    t.regularized_image_potentials(sample.p, ground, core)
-                                } else {
-                                    t.image_potentials(sample.p, ground, false).1
-                                };
+                                let d = t.image_potentials(sample.p, ground, false).1;
                                 for (r, row) in rows.iter_mut().enumerate() {
                                     let wt = sample.weight * sample.basis[r];
                                     for k in 0..3 {
@@ -456,31 +475,47 @@ impl<'a> LinearPanelSystem<'a> {
             }
         }
         // Each worker owns the three columns of source j and loops over all
-        // targets; the six RHS columns are reduced from per-worker buffers.
+        // targets; the six RHS columns, and the rows of the sources the other
+        // surfaces' wakes add (two per wake), are reduced from per-worker buffers.
+        let nq = if any_foreign { 2 * wake.len() } else { 0 };
+        let min_len = (nt / (2 * rayon::current_num_threads())).max(1);
         let mut a = DenseMatrix::zeros(n, n);
         let done = AtomicUsize::new(0);
         let data = a
             .data
             .par_chunks_mut(3 * n)
             .enumerate()
+            .with_min_len(min_len)
             .try_fold(
-                || vec![0.0; 6 * n],
-                |mut rhs, (j, cols)| -> Result<Vec<f64>, PlaneError> {
+                || vec![0.0; (6 + nq) * n],
+                |mut acc, (j, cols)| -> Result<Vec<f64>, PlaneError> {
                     prog.check()?;
+                    let (rhs, added) = acc.split_at_mut(6 * n);
                     let source = &triangles[j];
+                    let density: Vec<f64> = onset.get(j).map_or(Vec::new(), |v| v.iter().flatten().map(|u| -source.normal.dot(*u)).collect());
                     for i in 0..nt {
                         if i % 32 == 0 {
                             prog.check()?;
                         }
+                        let mut tested_source = [0.0; 3];
                         for sample in tested(i, source) {
                             let (s, d) = source.image_potentials(sample.p, ground, i == j);
                             for r in 0..3 {
                                 let w = sample.weight * sample.basis[r];
+                                tested_source[r] += w * s;
                                 for k in 0..3 {
                                     cols[k * n + 3 * i + r] += w * d[k];
                                 }
                                 for k in 0..6 {
                                     rhs[k * n + 3 * i + r] -= w * s * sigma[j][k];
+                                }
+                            }
+                        }
+                        if nq > 0 {
+                            for (r, s) in tested_source.iter().enumerate() {
+                                let row = (3 * i + r) * nq;
+                                for (x, q) in added[row..row + nq].iter_mut().zip(&density) {
+                                    *x += s * q;
                                 }
                             }
                         }
@@ -490,26 +525,37 @@ impl<'a> LinearPanelSystem<'a> {
                             cols[k * n + 3 * j + r] -= if r == k { 1.0 / 12.0 } else { 1.0 / 24.0 };
                         }
                     }
-                    for &(k, iw, e, sign) in &trace[j] {
-                        for (col, rows) in cols[k * n..(k + 1) * n].chunks_mut(3).zip(&wake_rows) {
-                            for r in 0..3 {
-                                col[r] += sign * rows[iw][r][e];
-                            }
-                        }
-                    }
                     let count = done.fetch_add(1, Ordering::Relaxed) + 1;
                     prog.set(0.1 + 0.7 * count as f64 / nt as f64);
-                    Ok(rhs)
+                    Ok(acc)
                 },
             )
             .try_reduce(
-                || vec![0.0; 6 * n],
+                || vec![0.0; (6 + nq) * n],
                 |mut x, y| {
                     x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
                     Ok(x)
                 },
             )?;
         prog.check()?;
+        let mut data = data;
+        for (row, added) in data[6 * n..].chunks(nq.max(1)).enumerate() {
+            for (iw, q) in added.chunks(2).enumerate() {
+                let w = &mut wake_rows[row / 3][iw][row % 3];
+                w[0] += q[0];
+                w[1] += q[1];
+            }
+        }
+        data.truncate(6 * n);
+        a.data.par_chunks_mut(3 * n).zip(&trace).for_each(|(cols, trace)| {
+            for &(k, iw, e, sign) in trace {
+                for (col, rows) in cols[k * n..(k + 1) * n].chunks_mut(3).zip(&wake_rows) {
+                    for r in 0..3 {
+                        col[r] += sign * rows[iw][r][e];
+                    }
+                }
+            }
+        });
         let mut rhs = DenseMatrix { rows: n, cols: 6, data };
         prog.stage(format!("Factorising Galerkin system ({n} unknowns)"));
         let report = if diag == Diagnostics::Off && (512..=4096).contains(&n) {
@@ -573,7 +619,7 @@ impl<'a> LinearPanelSystem<'a> {
         }
         let unit_mu = std::array::from_fn(|k| rhs.col(k).to_vec());
         prog.set(1.0);
-        Ok(Self { mesh, cog, unit_mu, ground, beta, triangles: phys_triangles, coarse: phys_coarse, wake, report })
+        Ok(Self { mesh, cog, unit_mu, ground, beta, triangles: phys_triangles, coarse: phys_coarse, wake, onset, report })
     }
 
     pub fn solve(&self, vinf: Vec3, omega: Vec3) -> Vec<f64> {
@@ -593,12 +639,26 @@ impl<'a> LinearPanelSystem<'a> {
         let mut panel_force = Vec::with_capacity(self.triangles.len());
         let mut cp = Vec::with_capacity(self.triangles.len());
         let mut moment = Vec3::ZERO;
+        let mut ends = vec![[0.0; 2]; self.mesh.strips.len()];
+        for w in &self.wake {
+            ends[w.strip] = std::array::from_fn(|k| mu[w.upper[k]] - mu[w.lower[k]]);
+        }
+        let wakes: Vec<Vec3> = self
+            .onset
+            .par_iter()
+            .map(|v| {
+                let u = v.iter().zip(&self.wake).fold(Vec3::ZERO, |s, (v, w)| s + v[0] * ends[w.strip][0] + v[1] * ends[w.strip][1]);
+                Vec3::new(u.x / self.beta, u.y, u.z)
+            })
+            .collect();
         for (i, (t, q)) in self.triangles.iter().zip(&self.coarse).enumerate() {
             let mut force = Vec3::ZERO;
+            let wake = wakes.get(i).copied().unwrap_or_default();
             let mut c = 0.0;
             for sample in q {
                 let v = vinf - omega.cross(sample.p - self.cog);
-                let vt = v - t.normal * v.dot(t.normal) + grad[i];
+                let onset = v + wake;
+                let vt = onset - t.normal * onset.dot(t.normal) + grad[i];
                 // Bernoulli relative to the local onset speed, which includes
                 // the rotation of the body axes
                 let pressure = (v.norm2() - vt.norm2()) / v2 * sample.weight;
@@ -610,20 +670,34 @@ impl<'a> LinearPanelSystem<'a> {
             cp.push(c);
             panel_force.push(force);
         }
-        let mut ends = vec![[0.0; 2]; self.mesh.strips.len()];
-        for w in &self.wake {
-            ends[w.strip] = std::array::from_fn(|k| mu[w.upper[k]] - mu[w.lower[k]]);
-        }
         let sg: Vec<_> = ends.iter().map(|g| (g[0] + g[1]) * 0.5).collect();
         let wdir = vinf.normalized();
         let segs_carry = carry_segments(self.mesh, &ends);
         let mut segs: Vec<(Vec3, Vec3, [f64; 2])> = Vec::with_capacity(self.mesh.strips.len() + segs_carry.len());
         segs.extend(self.mesh.strips.iter().zip(&ends).map(|(s, g)| (s.te_a, s.te_b, *g)));
         segs.extend_from_slice(&segs_carry);
-        let trefftz = |m: Vec3| linear_trefftz_segs(&segs, m, wdir, self.ground);
-        let tre: Vec<Vec3> = self.mesh.strips.par_iter().map(|s| trefftz((s.te_a + s.te_b) * 0.5)).collect();
-        let carry: Vec<_> = segs_carry.into_iter().map(|(a, b, g)| (a, b, (g[0] + g[1]) * 0.5)).collect();
-        let induced_force = trefftz_force(self.mesh, &sg, &tre, wdir, &carry, trefftz);
+        // Own surface: at the strip's midpoint, where its own sheet's velocity is
+        // sampled best.  Other surfaces: the mean over the strip, which their
+        // wakes may cross anywhere (see `vlm::trefftz_strip_velocity`).
+        let component = |k: usize| self.mesh.component(self.mesh.strips.get(k).unwrap_or_else(|| &self.mesh.strips[self.mesh.carry[k - self.mesh.strips.len()].0]).wing);
+        let components: Vec<_> = (0..segs.len()).map(component).collect();
+        let trefftz = |k: usize| {
+            let (a, b, _) = segs[k];
+            let own = |j: &usize| components[*j] == components[k];
+            let (near, far): (Vec<_>, Vec<_>) = (0..segs.len()).partition(own);
+            let pick = |v: Vec<usize>| v.into_iter().map(|j| segs[j]).collect::<Vec<_>>();
+            let mut v = linear_trefftz_segs(&pick(near), (a + b) * 0.5, wdir, self.ground, false);
+            let far = pick(far);
+            if !far.is_empty() {
+                for (x, w) in GAUSS5 {
+                    v += linear_trefftz_segs(&far, a.lerp(b, 0.5 + 0.5 * x), wdir, self.ground, true) * (0.5 * w);
+                }
+            }
+            v
+        };
+        let tre: Vec<Vec3> = (0..self.mesh.strips.len()).into_par_iter().map(trefftz).collect();
+        let carry: Vec<_> = segs_carry.iter().enumerate().map(|(i, &(a, b, g))| (a, b, (g[0] + g[1]) * 0.5, trefftz(self.mesh.strips.len() + i))).collect();
+        let induced_force = trefftz_force(self.mesh, &sg, &tre, wdir, &carry);
         let pressure_force = panel_force.iter().fold(Vec3::ZERO, |a, f| a + *f);
         let mut strip_force = Vec::with_capacity(self.mesh.strips.len());
         let mut force = Vec3::ZERO;
@@ -631,6 +705,11 @@ impl<'a> LinearPanelSystem<'a> {
             let f = (vinf - omega.cross(s.c4 - self.cog)).cross(s.te_b - s.te_a) * sg[i];
             strip_force.push(f);
             force += f;
+        }
+        // the lift the body carries between trimmed wing roots, as in the
+        // induced drag
+        for &(a, b, g, _) in &carry {
+            force += (vinf - omega.cross((a + b) * 0.5 - self.cog)).cross(b - a) * g;
         }
         RawLoads {
             panel_force,
@@ -643,6 +722,7 @@ impl<'a> LinearPanelSystem<'a> {
             cp,
             mu,
             pressure_force,
+            near_force: pressure_force,
             wake_force: force,
         }
     }
@@ -660,12 +740,23 @@ fn carry_segments(mesh: &Mesh, ends: &[[f64; 2]]) -> Vec<(Vec3, Vec3, [f64; 2])>
 fn linear_trefftz(mesh: &Mesh, ends: &[[f64; 2]], p: Vec3, w: Vec3, ground: Option<f64>) -> Vec3 {
     let mut segments: Vec<_> = mesh.strips.iter().zip(ends).map(|(s, g)| (s.te_a, s.te_b, *g)).collect();
     segments.extend(carry_segments(mesh, ends));
-    linear_trefftz_segs(&segments, p, w, ground)
+    linear_trefftz_segs(&segments, p, w, ground, false)
 }
 
-/// Half-Trefftz velocity of a piecewise linear circulation over prebuilt segments.
-fn linear_trefftz_segs(segments: &[(Vec3, Vec3, [f64; 2])], p: Vec3, w: Vec3, ground: Option<f64>) -> Vec3 {
-    fn segment(a: Vec3, b: Vec3, g: [f64; 2], p: Vec3, w: Vec3) -> Vec3 {
+/// Five-point Gauss rule on [-1, 1]: (point, weight).
+const GAUSS5: [(f64, f64); 5] = [
+    (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    (-0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+    (0.0, 0.568_888_888_888_888_9),
+    (0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+    (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+];
+
+/// Half-Trefftz velocity of a piecewise linear circulation over prebuilt
+/// segments.  `smooth` spreads the vortices and the sheet over half a segment's
+/// width, for points on another surface that the sheet may cross.
+fn linear_trefftz_segs(segments: &[(Vec3, Vec3, [f64; 2])], p: Vec3, w: Vec3, ground: Option<f64>, smooth: bool) -> Vec3 {
+    fn segment(a: Vec3, b: Vec3, g: [f64; 2], p: Vec3, w: Vec3, smooth: bool) -> Vec3 {
         let proj = |v: Vec3| v - w * w.dot(v);
         let ra = proj(p - a);
         let rb = proj(p - b);
@@ -674,12 +765,13 @@ fn linear_trefftz_segs(segments: &[(Vec3, Vec3, [f64; 2])], p: Vec3, w: Vec3, gr
         if len < 1e-14 {
             return Vec3::ZERO;
         }
-        let kernel = |r: Vec3| if r.norm2() > 1e-28 { w.cross(r) / (FOUR_PI * r.norm2()) } else { Vec3::ZERO };
+        let core2 = if smooth { 0.25 * len * len } else { 0.0 };
+        let kernel = |r: Vec3| if r.norm2() > 1e-28 { w.cross(r) / (FOUR_PI * (r.norm2() + core2)) } else { Vec3::ZERO };
         let e = d / len;
         let u = ra.dot(e);
         let hvec = ra - e * u;
-        let h = hvec.norm();
-        let mut integral = e * (0.5 / len * (ra.norm2().max(1e-28) / rb.norm2().max(1e-28)).ln());
+        let h = (hvec.norm2() + core2).sqrt();
+        let mut integral = e * (0.5 / len * ((ra.norm2() + core2).max(1e-28) / (rb.norm2() + core2).max(1e-28)).ln());
         if h > 1e-12 * len {
             integral += hvec * ((u / h).atan() - ((u - len) / h).atan()) / (len * h);
         }
@@ -687,9 +779,9 @@ fn linear_trefftz_segs(segments: &[(Vec3, Vec3, [f64; 2])], p: Vec3, w: Vec3, gr
     }
     let mut v = Vec3::ZERO;
     for &(a, b, g) in segments {
-        v += segment(a, b, g, p, w);
+        v += segment(a, b, g, p, w, smooth);
         if let Some(h) = ground {
-            v -= segment(mirror(a, h), mirror(b, h), g, p, w);
+            v -= segment(mirror(a, h), mirror(b, h), g, p, w, smooth);
         }
     }
     v

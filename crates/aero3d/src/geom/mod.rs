@@ -142,7 +142,7 @@ impl Plane {
             }
             if w.mass > 0.0 {
                 let mut elems: Vec<(f64, Vec3)> = Vec::new();
-                for left in if w.two_sided { vec![false, true] } else { vec![false] } {
+                for &left in w.sides().iter().rev() {
                     let fr = w.frames(left);
                     for i in 0..fr.len() - 1 {
                         let (sa, sb) = (db.shape(w.foil(i, left)), db.shape(w.foil(i + 1, left)));

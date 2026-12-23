@@ -224,9 +224,11 @@ pub struct Range {
 impl Range {
     pub const TRIMMED_GLIDE_DEFAULT: Self = Self { from: 8.0, to: 20.0, step: 1.0 };
 
+    /// `from`, `from + step`, ... up to `to`; a step that does not divide the
+    /// range stops short of its end.
     pub fn values(&self) -> Vec<f64> {
         let s = if self.step == 0.0 { 1.0 } else { self.step.abs() };
-        let n = ((self.to - self.from).abs() / s + 0.5).floor() as usize;
+        let n = ((self.to - self.from).abs() / s * (1.0 + 1e-9) + 1e-6).floor() as usize;
         let d = if self.to >= self.from { 1.0 } else { -1.0 };
         (0..=n.min(10_000)).map(|i| self.from + d * s * i as f64).collect()
     }
@@ -540,6 +542,15 @@ impl PlanePolarDef {
         fin("range start", self.range.from)?;
         fin("range end", self.range.to)?;
         fin("range step", self.range.step)?;
+        if self.kind != PolarKind::List {
+            let Range { from, to, step } = self.range;
+            if step == 0.0 && from != to {
+                return Err(format!("the range {from}:{to} needs a step other than 0"));
+            }
+            if step != 0.0 && ((to - from) / step).abs() > 10_000.0 {
+                return Err(format!("the range {from}:{to}:{step} has more than 10000 points"));
+            }
+        }
         fin("fluid density", self.fluid.rho)?;
         fin("fluid viscosity", self.fluid.mu)?;
         fin("speed of sound", self.fluid.a)?;

@@ -21,6 +21,7 @@ mod free_wake;
 mod lattice;
 
 pub use crate::evaluator::WakeReport;
+pub(crate) use lattice::foreign_core;
 pub use free_wake::{FreeWake, RelaxedWake, WakeSettings};
 pub use lattice::{leishman_horseshoe, pg_horseshoe, segment, semi_infinite, Lattice};
 
@@ -113,6 +114,13 @@ impl<'a> VlmSystem<'a> {
     ) -> Result<Self, PlaneError> {
         if mesh.thick {
             return Err(PlaneError::Input("VLM needs a thin mesh".into()));
+        }
+        mesh.check_above_ground(ground)?;
+        if let Some(h) = ground {
+            let z_min = fuses.iter().map(|f| f.lowest_z()).fold(f64::INFINITY, f64::min);
+            if z_min <= -h {
+                return Err(PlaneError::Input("the fuselage must lie above the ground plane".into()));
+            }
         }
         let lat = Lattice::with_mach(mesh, rings, ground, mach);
         let n = mesh.panels.len();
@@ -249,6 +257,7 @@ impl<'a> VlmSystem<'a> {
         let mut panel_force = vec![Vec3::ZERO; mesh.panels.len()];
         let mut force = Vec3::ZERO;
         let mut moment = Vec3::ZERO;
+        let mut near_force = Vec3::ZERO;
         for (j, p) in mesh.panels.iter().enumerate() {
             let arm = (p.va + p.vb) * 0.5 - self.cog;
             let vortex = (p.vb - p.va) * bound[j];
@@ -256,7 +265,9 @@ impl<'a> VlmSystem<'a> {
             let f = vloc.cross(vortex);
             panel_force[j] = f;
             force += f;
-            moment += arm.cross((vloc + induced[j]).cross(vortex));
+            let f_near = (vloc + induced[j]).cross(vortex);
+            near_force += f_near;
+            moment += arm.cross(f_near);
         }
         if !self.body_segs.is_empty() {
             let (fb, mb) = crate::avl::lattice::slender_body_loads(&self.body_segs, self.cog, vinf, omega);
@@ -264,16 +275,13 @@ impl<'a> VlmSystem<'a> {
             moment += mb;
         }
         // Trefftz-plane induced velocities at the strip trailing edges
-        let carry = carry_segments(mesh, &sg);
-        let tre: Vec<Vec3> = mesh
-            .strips
-            .par_iter()
-            .map(|s| {
-                let m = (s.te_a + s.te_b) * 0.5;
-                trefftz_velocity_with_carry(mesh, &sg, &carry, m, wdir, self.lat.ground)
-            })
-            .collect();
-        crate::analysis::RawLoads::from_parts_with_ground(mesh, panel_force, force, moment, sg, tre, vinf, self.lat.ground)
+        let lines = trefftz_lines(mesh, &sg);
+        let (strips, carry) = lines.split_at(mesh.strips.len());
+        let velocity = |t: &TrefftzLine| trefftz_strip_velocity(&lines, t, wdir, self.lat.ground);
+        let tre: Vec<Vec3> = strips.par_iter().map(velocity).collect();
+        let carry: Vec<_> = carry.iter().map(|t| (t.a, t.b, t.gamma, velocity(t))).collect();
+        let raw = crate::analysis::RawLoads::from_parts(mesh, panel_force, force, moment, sg, tre, vinf, &carry);
+        crate::analysis::RawLoads { near_force, ..raw }
     }
 }
 
@@ -282,50 +290,99 @@ fn body_velocity(segs: &[crate::avl::lattice::BodySegment], lat: &Lattice<'_>, c
     crate::avl::lattice::slender_body_velocity(segs, cog, lat.beta, lat.ground.map(|h| (1.0, -h)), p, vinf, omega)
 }
 
+/// The trailing edge of a strip (or a carry-through across a fuselage) in the
+/// Trefftz plane: it sheds +`gamma` at `b` and -`gamma` at `a`.
+#[derive(Clone, Copy, Debug)]
+pub struct TrefftzLine {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub gamma: f64,
+    /// `WingMesh::component` of its wing
+    pub component: Option<usize>,
+}
+
+/// The lines of strip circulations `sg`: one per strip, then the fuselage
+/// carry-throughs (`Mesh::carry`).
+pub fn trefftz_lines(mesh: &Mesh, sg: &[f64]) -> Vec<TrefftzLine> {
+    let strips = mesh.strips.iter().zip(sg).map(|(s, &gamma)| TrefftzLine { a: s.te_a, b: s.te_b, gamma, component: mesh.component(s.wing) });
+    let carry = mesh.carry.iter().map(|&(l, r)| TrefftzLine {
+        a: mesh.strips[l].te_b,
+        b: mesh.strips[r].te_a,
+        gamma: 0.5 * (sg[l] + sg[r]),
+        component: mesh.component(mesh.strips[l].wing),
+    });
+    strips.chain(carry).collect()
+}
+
+/// `f(a, b, sign)` for a line and its ground image.
+pub(crate) fn with_ground_image(a: Vec3, b: Vec3, ground: Option<f64>, mut f: impl FnMut(Vec3, Vec3, f64)) {
+    f(a, b, 1.0);
+    if let Some(h) = ground {
+        let mir = |p: Vec3| Vec3::new(p.x, p.y, -p.z - 2.0 * h);
+        f(mir(a), mir(b), -1.0);
+    }
+}
+
 /// Half the Trefftz-plane induced velocity (= the velocity the trailing
 /// vortex sheet induces at the lifting line) at point `m`, for strip
 /// circulations `sg`, with the wake aligned with the wind `w`.
 pub fn trefftz_velocity(mesh: &Mesh, sg: &[f64], m: Vec3, w: Vec3, ground: Option<f64>) -> Vec3 {
-    let carry = carry_segments(mesh, sg);
-    trefftz_velocity_with_carry(mesh, sg, &carry, m, w, ground)
-}
-
-/// Allocation-free inner version of [`trefftz_velocity`] taking precomputed
-/// fuselage carry-through segments.
-pub fn trefftz_velocity_with_carry(mesh: &Mesh, sg: &[f64], carry: &[(Vec3, Vec3, f64)], m: Vec3, w: Vec3, ground: Option<f64>) -> Vec3 {
-    let proj = |p: Vec3| p - w * p.dot(w);
-    let pm = proj(m);
     let mut v = Vec3::ZERO;
-    let add = |v: &mut Vec3, at: Vec3, g: f64, sign: f64| {
-        let r = pm - proj(at);
-        let r2 = r.norm2();
-        if r2 > 1e-16 {
-            // infinite line along w with circulation g; half of it
-            *v += w.cross(r) * (sign * g / (2.0 * PI * r2) * 0.5);
-        }
-    };
-    let mut accum_seg = |a: Vec3, b: Vec3, g: f64| {
-        if g == 0.0 {
-            return;
-        }
-        add(&mut v, b, g, 1.0);
-        add(&mut v, a, g, -1.0);
-        if let Some(h) = ground {
-            let mir = |p: Vec3| Vec3::new(p.x, p.y, -p.z - 2.0 * h);
-            add(&mut v, mir(b), g, -1.0);
-            add(&mut v, mir(a), g, 1.0);
-        }
-    };
-    for (s, &g) in mesh.strips.iter().zip(sg) {
-        accum_seg(s.te_a, s.te_b, g);
-    }
-    for &(a, b, g) in carry {
-        accum_seg(a, b, g);
+    for l in trefftz_lines(mesh, sg) {
+        with_ground_image(l.a, l.b, ground, |a, b, sign| v += point_velocity(a, b, l.gamma * sign, m, w));
     }
     v
 }
 
-/// Carry-through segments across fuselages: (start, end, circulation).
-pub fn carry_segments(mesh: &Mesh, sg: &[f64]) -> Vec<(Vec3, Vec3, f64)> {
-    mesh.carry.iter().map(|&(l, r)| (mesh.strips[l].te_b, mesh.strips[r].te_a, 0.5 * (sg[l] + sg[r]))).collect()
+/// Half the velocity at `m` of a line's two vortices, infinite along `w`.
+fn point_velocity(a: Vec3, b: Vec3, g: f64, m: Vec3, w: Vec3) -> Vec3 {
+    let at = |c: Vec3| {
+        let r = (m - c) - w * (m - c).dot(w);
+        let r2 = r.norm2();
+        if r2 > 1e-16 { w.cross(r) * (0.5 * g / (2.0 * PI * r2)) } else { Vec3::ZERO }
+    };
+    at(b) - at(a)
+}
+
+/// Half the velocity of a line's two vortices, averaged over the target line
+/// `t`; the vortices are smoothed over half their own strip's width.
+fn mean_velocity(a: Vec3, b: Vec3, g: f64, t: &TrefftzLine, w: Vec3) -> Vec3 {
+    let proj = |p: Vec3| p - w * p.dot(w);
+    let d = proj(t.b - t.a);
+    let len = d.norm();
+    let core = 0.5 * proj(b - a).norm();
+    if len < 1e-12 || core < 1e-12 {
+        return point_velocity(a, b, g, (t.a + t.b) * 0.5, w);
+    }
+    let e = d / len;
+    // mean of r / (r^2 + core^2) along the target
+    let at = |c: Vec3| {
+        let r0 = proj(t.a - c);
+        let u0 = r0.dot(e);
+        let u1 = u0 + len;
+        let normal = r0 - e * u0;
+        let h2 = normal.norm2() + core * core;
+        let h = h2.sqrt();
+        let mean = e * (0.5 * ((u1 * u1 + h2) / (u0 * u0 + h2)).ln()) + normal * (((u1 / h).atan() - (u0 / h).atan()) / h);
+        w.cross(mean) * (0.5 * g / (2.0 * PI * len))
+    };
+    at(b) - at(a)
+}
+
+/// Half the Trefftz-plane velocity of all `lines` on one of them.
+///
+/// Vortices of the target's own surface act at its midpoint, half a strip from
+/// the nearest.  A wake of another surface can cross the target anywhere, and
+/// there a midpoint sample gave spikes in the induced drag that moved with the
+/// mesh, so its velocity is averaged over the target strip.
+pub fn trefftz_strip_velocity(lines: &[TrefftzLine], target: &TrefftzLine, w: Vec3, ground: Option<f64>) -> Vec3 {
+    let mid = (target.a + target.b) * 0.5;
+    let mut v = Vec3::ZERO;
+    for l in lines.iter().filter(|l| l.gamma != 0.0) {
+        let own = l.component == target.component;
+        with_ground_image(l.a, l.b, ground, |a, b, sign| {
+            v += if own { point_velocity(a, b, l.gamma * sign, mid, w) } else { mean_velocity(a, b, l.gamma * sign, target, w) };
+        });
+    }
+    v
 }

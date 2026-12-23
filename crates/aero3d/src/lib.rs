@@ -30,6 +30,11 @@ pub mod vlm;
 pub mod wake;
 pub mod xml;
 
+/// Highest Mach number the Prandtl-Glauert correction is used at.  Faster
+/// points are computed at this Mach number, with a warning; from Mach 1 they
+/// fail.
+pub const MACH_LIMIT: f64 = 0.85;
+
 pub use analysis::{run_polar, Method, PlaneOpp, PlanePolar, PlanePolarDef, PolarKind, StationPoint, WingStation};
 pub use foildb::{FamilyId, FamilySelector, FoilDb};
 pub use geom::{Fuse, NurbsBody, NurbsFrame, Plane, PointMass, Wing, WingKind, WingSection};

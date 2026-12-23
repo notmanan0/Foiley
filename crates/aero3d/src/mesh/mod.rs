@@ -150,6 +150,11 @@ pub struct WingMesh {
     pub name: String,
     pub kind: WingKind,
     pub strips: std::ops::Range<usize>,
+    /// Wings joined end to end (a wing entered in several pieces, a winglet)
+    /// share a component: their lattices are one surface, so their vortices
+    /// act on each other without a core.
+    #[serde(default)]
+    pub component: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,9 +224,70 @@ mod bvh;
 pub use build::build;
 
 impl Mesh {
+    /// Wings that still run through a body after the roots are cut: `(wing,
+    /// body)`.  Their panels inside the body carry load that is not there.
+    pub fn wings_in_bodies(&self, plane: &crate::geom::Plane) -> Vec<(usize, usize)> {
+        bvh::wings_in_bodies(&self.strips, &plane.fuses)
+    }
+
     /// Strip index range of a wing.
     pub fn wing_strips(&self, iw: usize) -> std::ops::Range<usize> {
         self.wings.get(iw).map(|w| w.strips.clone()).unwrap_or(0..0)
+    }
+
+    /// The component wing `iw` belongs to (None for fuselage panels).
+    pub fn component(&self, iw: usize) -> Option<usize> {
+        self.wings.get(iw).map(|w| w.component)
+    }
+
+    /// Give wings whose end trailing-edge points coincide the same component.
+    fn join_wings(&mut self) {
+        // trailing-edge ends of the runs of joined strips, with their strip width
+        let ends: Vec<Vec<(Vec3, f64)>> = self
+            .wings
+            .iter()
+            .map(|w| {
+                let strips = &self.strips[w.strips.clone()];
+                let mut out = Vec::new();
+                for (k, s) in strips.iter().enumerate() {
+                    let tol = 1e-6 * s.width;
+                    if k == 0 || (strips[k - 1].te_b - s.te_a).norm() > tol {
+                        out.push((s.te_a, s.width));
+                    }
+                    if k + 1 == strips.len() || (strips[k + 1].te_a - s.te_b).norm() > tol {
+                        out.push((s.te_b, s.width));
+                    }
+                }
+                out
+            })
+            .collect();
+        for w in 0..self.wings.len() {
+            self.wings[w].component = w;
+        }
+        for i in 1..ends.len() {
+            for j in 0..i {
+                let touch = ends[i].iter().any(|a| ends[j].iter().any(|b| (a.0 - b.0).norm() < 0.02 * a.1.min(b.1)));
+                let (ci, cj) = (self.wings[i].component, self.wings[j].component);
+                if touch && ci != cj {
+                    for w in &mut self.wings {
+                        if w.component == ci.max(cj) {
+                            w.component = ci.min(cj);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Error when any part of the mesh lies on or below the ground plane,
+    /// `h` below the origin.
+    pub(crate) fn check_above_ground(&self, ground: Option<f64>) -> Result<(), crate::PlaneError> {
+        match ground {
+            Some(h) if !h.is_finite() || self.panels.iter().flat_map(|p| p.nodes).any(|p| p.z <= -h) => {
+                Err(crate::PlaneError::Input("the mesh must lie above the ground plane".into()))
+            }
+            _ => Ok(()),
+        }
     }
 }
 

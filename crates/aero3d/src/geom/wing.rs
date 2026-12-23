@@ -69,8 +69,16 @@ pub struct Wing {
     pub rx: f64,
     /// tilt (incidence) about y, degrees (+ = nose up)
     pub ry: f64,
+    /// yaw about z, degrees, applied after rx and ry (xflr5 and flow5 turn
+    /// fins this way)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rz: f64,
     /// build both halves (mirror about the wing's xz plane)
     pub two_sided: bool,
+    /// a one-sided wing is the left (-y) half, as in xflr5 and flow5, not the
+    /// right one; rx = -90 then makes it point up
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_half: bool,
     /// left foils follow right foils
     pub symmetric: bool,
     /// close the root side with a panel patch (thick panel method)
@@ -79,6 +87,10 @@ pub struct Wing {
     pub mass: f64,
     #[serde(default)]
     pub point_masses: Vec<PointMass>,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// A section placed in space: quarter-chord point, chord vector (LE->TE,
@@ -107,7 +119,7 @@ impl SectionFrame {
 
 impl Wing {
     pub fn new(name: &str, kind: WingKind, sections: Vec<WingSection>) -> Self {
-        Wing { name: name.into(), kind, sections, position: Vec3::ZERO, rx: 0.0, ry: 0.0, two_sided: true, symmetric: true, close_inner: false, mass: 0.0, point_masses: vec![] }
+        Wing { name: name.into(), kind, sections, position: Vec3::ZERO, rx: 0.0, ry: 0.0, rz: 0.0, two_sided: true, left_half: false, symmetric: true, close_inner: false, mass: 0.0, point_masses: vec![] }
     }
 
     /// Basic validity checks with plain-language messages.
@@ -129,10 +141,50 @@ impl Wing {
                 return Err(format!("wing '{}': section {} span position {} is less than the previous one", self.name, i + 1, s.y));
             }
         }
+        if self.two_sided && self.sections[0].y < -1e-9 {
+            return Err(format!("wing '{}' has both sides, so its first section cannot be at a negative span position ({}): the halves would overlap", self.name, self.sections[0].y));
+        }
         if self.sections[n - 1].y - self.sections[0].y < 1e-6 {
             return Err(format!("wing '{}' has zero span", self.name));
         }
         Ok(())
+    }
+
+    /// Build only the left (-y) half, as flow5 and xflr5 build one-sided
+    /// wings: from the left foils, with the tilt angle turning it about z.
+    pub fn make_left_half(&mut self) {
+        self.two_sided = false;
+        self.left_half = true;
+        self.rz = std::mem::take(&mut self.ry);
+        self.symmetric = self.sections.iter().all(|s| s.foil_left == s.foil_right);
+    }
+
+    /// The halves that are built, `true` = left.
+    pub fn sides(&self) -> &'static [bool] {
+        match (self.two_sided, self.left_half) {
+            (true, _) => &[true, false],
+            (false, true) => &[true],
+            (false, false) => &[false],
+        }
+    }
+
+    /// Whether the left half is the mirror image of the right one about a
+    /// plane of constant y: same foils, and no roll or yaw.
+    pub fn halves_mirror(&self) -> bool {
+        self.two_sided && self.rx.abs() < 1e-12 && self.rz.abs() < 1e-12 && (0..self.sections.len()).all(|i| self.foil(i, true) == self.foil(i, false))
+    }
+
+    /// Incidence of section `i` in the sense of AVL, degrees: how far its
+    /// chord, given as `frame`, is turned nose up about its own span
+    /// direction.  The tilt `ry` of a rolled or upswept surface counts
+    /// only by its component along the span; a vertical fin has none.
+    pub fn incidence(&self, i: usize, frame: &SectionFrame) -> f64 {
+        let twist = self.sections[i].twist;
+        if self.rz == 0.0 && (self.ry == 0.0 || (self.rx == 0.0 && self.sections.iter().all(|s| s.dihedral == 0.0))) {
+            return twist + self.ry;
+        }
+        let up = Vec3::new(0.0, frame.cu.y, frame.cu.z).normalized();
+        (-frame.cx.dot(up)).atan2(frame.cx.x) / DEG
     }
 
     pub fn foil(&self, i: usize, left: bool) -> &str {
@@ -223,11 +275,11 @@ impl Wing {
     /// Wing-local -> plane axes.
     #[inline]
     pub fn to_plane(&self, p: Vec3) -> Vec3 {
-        self.position + p.rot_x(self.rx * DEG).rot_y(self.ry * DEG)
+        self.position + p.rot_x(self.rx * DEG).rot_y(self.ry * DEG).rot_z(self.rz * DEG)
     }
     #[inline]
     pub fn dir_to_plane(&self, d: Vec3) -> Vec3 {
-        d.rot_x(self.rx * DEG).rot_y(self.ry * DEG)
+        d.rot_x(self.rx * DEG).rot_y(self.ry * DEG).rot_z(self.rz * DEG)
     }
 
     /// Section frames in plane axes, for one side (`left` mirrors y).

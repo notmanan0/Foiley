@@ -188,5 +188,7 @@ fn f013_balances_track_mesh_quality() {
     );
     let (_, cdi, vlm) = at(Method::Vlm2, 8);
     assert!(vlm.cl_pressure_minus_wake.abs() < 1e-9, "{}", vlm.cl_pressure_minus_wake);
-    assert!((vlm.cd_near_minus_trefftz + cdi).abs() < 1e-9, "{} vs -{cdi}", vlm.cd_near_minus_trefftz);
+    // the near-field drag includes the induced velocities, so it is a real
+    // check on the Trefftz-plane value (it used to be zero, giving -CDi)
+    assert!(vlm.cd_near_minus_trefftz.abs() < 0.02 * cdi, "{} of CDi {cdi}", vlm.cd_near_minus_trefftz);
 }
