@@ -266,6 +266,7 @@ std::vector<std::string> Plane::controls() const {
 
 Inertia Plane::inertia(const FoilMap& foils) const {
     std::vector<std::pair<double, Vec3>> lumps;
+    std::map<std::string, double> areas;  // of the foils
     // spreads `mass` over weighted points
     auto spread = [&](double mass, const std::vector<std::pair<double, Vec3>>& pts) {
         double total = 0;
@@ -280,8 +281,9 @@ Inertia Plane::inertia(const FoilMap& foils) const {
         for (bool port : w.sides())
             for (size_t i = 0; i + 1 < w.sections.size(); i++) {
                 auto area = [&](size_t k) {
-                    auto f = foils.find(w.foil(k, port));
-                    return f == foils.end() ? 0.08 : std::max(f->second.props().area, 0.01);
+                    auto [at, added] = areas.emplace(w.foil(k, port), 0.08);
+                    if (auto f = foils.find(at->first); added && f != foils.end()) at->second = std::max(f->second.props().area, 0.01);
+                    return at->second;
                 };
                 double a = area(i), b = area(i + 1), l = w.sections[i + 1].y - w.sections[i].y;
                 for (int k = 0; k < 10; k++) {

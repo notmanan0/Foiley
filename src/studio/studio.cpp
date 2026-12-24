@@ -238,6 +238,7 @@ struct Studio {
     std::optional<Point> view_point;
     float yaw = 35, pitch = 25, zoom = 1;
     double view_alpha = 3;
+    bool view_skin = false;
     int point = 0;
     std::string respond;
 
@@ -595,7 +596,8 @@ void Studio::draw_view(ImVec2 size) {
         std::vector<Face> faces;
         const int nc = view->settings().chordwise;
         float peak = 0.2f;
-        if (view_point)
+        const bool skin = !view->skin().empty() && view_point;
+        if (view_point && !skin)
             for (size_t k = 0; k < view->strip_count(); k++)
                 for (int i = 1; i < nc; i++) peak = std::max(peak, std::abs(view_point->dcp[k * size_t(nc) + size_t(i)]));
         Vec3 lo{1e9, 1e9, 1e9}, hi{-1e9, -1e9, -1e9};
@@ -604,10 +606,18 @@ void Studio::draw_view(ImVec2 size) {
             for (Vec3 p : q)
                 for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], p[k]), hi[k] = std::max(hi[k], p[k]);
         };
-        for (size_t k = 0; k < view->strip_count(); k++)
+        if (skin) {
+            std::vector<float> sorted;  // the scale leaves out the few highest suctions
+            for (float c : view_point->cp) sorted.push_back(-c);
+            std::ranges::sort(sorted);
+            peak = std::max(0.3f, sorted[sorted.size() * 99 / 100]);
+            for (size_t i = 0; i < view->skin().size(); i++)
+                if (const auto& p = view->skin()[i]; !p.hidden) add(p.corner, heat(0.5 - 0.5 * view_point->cp[i] / (view_point->cp[i] > 0 ? 1 : peak)));
+        }
+        for (size_t k = 0; k < view->strip_count() && !skin; k++)
             for (int i = 0; i < nc; i++) add(view->panel(k, i), view_point ? heat(0.5 + 0.5 * view_point->dcp[k * size_t(nc) + size_t(i)] / peak) : IM_COL32(140, 170, 200, 255));
         for (const Body& b : view->plane().bodies)
-            for (int i = 0; i < 24; i++)
+            for (int i = 0; i < 24 && !skin; i++)
                 for (int k = 0; k < 16; k++) {
                     double x0 = b.frames[0].x + b.length() * i / 24, x1 = b.frames[0].x + b.length() * (i + 1) / 24, a0 = 2 * pi * k / 16, a1 = 2 * pi * (k + 1) / 16;
                     int g = int(120 + 70 * std::cos(a0));
@@ -619,7 +629,7 @@ void Studio::draw_view(ImVec2 size) {
         auto project_ = [&](Vec3 p, double& depth) {
             p = p - mid;
             double u = p.y * cy + p.x * sy, v = -p.y * sy + p.x * cy;
-            depth = v * cp - p.z * sp;
+            depth = -v * cp - p.z * sp;
             return ImVec2(at.x + size.x / 2 + float(u * scale), at.y + size.y / 2 + float((v * sp - p.z * cp) * scale));
         };
         for (Face& f : faces) {
@@ -639,7 +649,7 @@ void Studio::draw_view(ImVec2 size) {
         double z;
         ImVec2 g = project_(view->inertia().cog, z);
         d->AddCircle(g, 6, IM_COL32(255, 210, 60, 255), 0, 2), d->AddLine({g.x - 6, g.y}, {g.x + 6, g.y}, IM_COL32(255, 210, 60, 255)), d->AddLine({g.x, g.y - 6}, {g.x, g.y + 6}, IM_COL32(255, 210, 60, 255));
-        if (view_point) d->AddText({at.x + 10, at.y + 8}, IM_COL32(210, 215, 225, 255), fmt("pressure difference, -%.2f to %.2f      circle: centre of gravity", peak, peak).c_str());
+        if (view_point) d->AddText({at.x + 10, at.y + 8}, IM_COL32(210, 215, 225, 255), (skin ? fmt("pressure coefficient, %.2f (red) to 1 (blue)      circle: centre of gravity", -peak) : fmt("pressure difference, -%.2f to %.2f      circle: centre of gravity", peak, peak)).c_str());
     }
     d->PopClipRect();
 }
@@ -798,13 +808,14 @@ void Studio::aircraft() {
     static const double lo = -10, hi = 15;
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16);
     ImGui::SliderScalar("alpha of the picture (inviscid)", ImGuiDataType_Double, &view_alpha, &lo, &hi, "%.1f deg");
+    ImGui::SameLine(), ImGui::Checkbox("pressures on the surface", &view_skin);
     if (!ImGui::IsAnyItemActive() || view_key.empty() || ImGui::IsItemActive()) {
-        const std::string key = p.json().dump() + fmt("%g", view_alpha);
+        const std::string key = p.json().dump() + fmt("%g %d", view_alpha, view_skin);
         if (key != view_key) {
             view_key = key;
             try {
                 AeroSettings s;
-                s.viscous = false, s.strips = 16, s.chordwise = 6;
+                s.viscous = false, s.surface = view_skin, s.strips = 16, s.chordwise = 6;
                 view = std::make_shared<AeroModel>(p, project.foils, s);
                 State t;
                 t.alpha = view_alpha;
@@ -1006,6 +1017,8 @@ void Studio::studies() {
     number("altitude m", s.altitude), number("height above ground m", s.aero.height);
     ImGui::SetItemTooltip("of the centre of gravity; 0: away from the ground");
     ImGui::Checkbox("viscous (section polars)", &s.aero.viscous);
+    ImGui::Checkbox("panels on the real surface", &s.aero.surface);
+    ImGui::SetItemTooltip("slower than the vortex lattice; includes the thickness of wings and bodies");
     number("Ncrit", s.aero.ncrit), number("extra drag area m2", s.aero.extra_cda), number("mass kg (0: from the parts)", s.mass);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
     ImGui::InputInt("strips per side", &s.aero.strips), s.aero.strips = std::clamp(s.aero.strips, 3, 100);
@@ -1190,7 +1203,7 @@ int studio(const std::string& file, const std::string& shot, int page) {
         });
         ImGui_ImplGlfw_InitForOpenGL(window, true), ImGui_ImplOpenGL3_Init("#version 150");
         if (!shot.empty()) {
-            s.select_tab = page;
+            s.select_tab = page == 4 ? 2 : page, s.view_skin = page == 4;  // 4: the aircraft with pressures
             if (page == 1)
                 for (double re : {2e5, 5e5}) {
                     PolarSettings p;

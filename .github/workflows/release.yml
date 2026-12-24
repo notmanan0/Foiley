@@ -22,24 +22,18 @@ jobs:
         include:
           - { target: linux-x86_64, os: ubuntu-24.04, cxx: g++-14, args: "-DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'" }
           - { target: linux-aarch64, os: ubuntu-24.04-arm, cxx: g++-14, args: "-DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'" }
-          - { target: windows-x86_64, os: windows-latest }
+          - { target: windows-x86_64, os: windows-latest, cxx: clang++ }  # its program is half as fast again as MSVC's
           - { target: macos-arm64, os: macos-latest }
-    defaults:
-      run:
-        shell: bash
-    env:
-      CXX: ${{ matrix.cxx }}
     steps:
       - uses: actions/checkout@v7
-      - name: X11 headers
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorg-dev
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGLFW_BUILD_WAYLAND=OFF ${{ matrix.args }}
-      - run: cmake --build build --config Release --parallel 4
-      - run: ctest --test-dir build -C Release -j4 --output-on-failure
+      - uses: ./.github/actions/build
+        with:
+          cxx: ${{ matrix.cxx }}
+          args: ${{ matrix.args }}
       - name: Package
+        shell: bash
         run: |
-          exe=$(find build/bin -name 'foiley' -type f -o -name 'foiley.exe' | head -1)
+          exe=$FOILEY
           have=$("$exe" --version)
           if [[ "$GITHUB_REF" == refs/tags/v* && "$have" != "foiley ${GITHUB_REF_NAME#v}" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match '$have'"; exit 1

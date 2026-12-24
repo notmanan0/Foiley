@@ -1,8 +1,8 @@
-#include "aero/solver.hpp"
+#include "aero/influence.hpp"
 
 namespace foiley {
 
-// ---- lattice -------------------------------------------------------------------------------------------------------
+// ---- geometry ------------------------------------------------------------------------------------------------------
 
 AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSettings& s, std::shared_ptr<SectionTables> t)
     : pl(plane), foil(foils), cfg(s), in(plane.inertia(foils)), tab(t ? std::move(t) : std::make_shared<SectionTables>()), names(plane.controls()) {
@@ -63,7 +63,7 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
             for (size_t k = 0; k + 1 < ys.size(); k++) {
                 const Frame &A = port ? fr[k + 1] : fr[k], &B = port ? fr[k] : fr[k + 1];
                 Strip S;
-                S.wing = int(w), S.port = port, S.y = ym[k];
+                S.wing = int(w), S.port = port, S.y = ym[k], S.a = A, S.b = B;
                 S.centre = (ym[k] - ys[k]) / (ys[k + 1] - ys[k]);
                 if (port) S.centre = 1 - S.centre;
                 Vec3 le = lerp(A.le, B.le, S.centre), ch = lerp(A.chord, B.chord, S.centre);
@@ -79,6 +79,8 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
                 while (i + 2 < W.sections.size() && S.y > W.sections[i + 1].y) i++;
                 S.mix = (S.y - W.sections[i].y) / (W.sections[i + 1].y - W.sections[i].y);
                 S.inner = W.foil(i, port), S.outer = W.foil(i + 1, port);
+                auto mix = [&](double y) { return std::clamp((y - W.sections[i].y) / (W.sections[i + 1].y - W.sections[i].y), 0.0, 1.0); };
+                S.mix_a = mix(A.y), S.mix_b = mix(B.y);
                 const Vec &fa = slopes(S.inner), &fb = slopes(S.outer);
                 for (int j = 0; j < nc; j++) S.slope.push_back(fa[j] + S.mix * (fb[j] - fa[j]));
                 S.flap_part.assign(nc, 0);
@@ -108,6 +110,27 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
             stations.push_back({int(b), B.position + Vec3{f.x, 0, f.z}, x1 - x0, std::sqrt(ar / pi), ar, per * std::hypot(x1 - x0, dr)});
         }
     }
+    for (size_t k = 0; k < strips.size(); k++) wakes.push_back({strips[k].bound_a.back(), strips[k].bound_b.back(), strips[k].centre, k, k, false, {}});
+    if (cfg.surface) {
+        add_skin();
+        return;
+    }
+    // what the bodies answer to a unit cross-flow at each of their stations
+    const size_t n = strips.size() * size_t(nc), nb = stations.size();
+    body_normal.resize(2 * n * nb);
+    for (auto& v : body_velocity) v.resize(2 * n * nb);
+    parallel_for(nb ? strips.size() : 0, [&](size_t k) {
+        const Strip& S = strips[k];
+        for (size_t i = 0; i < size_t(nc); i++) {
+            const Vec3 nn = (S.up - S.back * S.slope[i]).unit();
+            for (size_t b = 0; b < 2 * nb; b++) {
+                const Vec3 unit = b < nb ? Vec3{0, 1, 0} : Vec3{0, 0, 1}, v = body_wash(b % nb, S.mid[i], unit, 0);
+                const size_t at = k * size_t(nc) + i + b * n;
+                body_normal[at] = body_wash(b % nb, S.control[i], unit, 0).dot(nn);
+                for (int d = 0; d < 3; d++) body_velocity[d][at] = float(v[d]);
+            }
+        }
+    });
 }
 
 std::array<Vec3, 4> AeroModel::panel(size_t k, int i) const {
@@ -148,12 +171,12 @@ Vec3 AeroModel::body_wash(size_t i, Vec3 at, Vec3 cross, double source) const {
     return v;
 }
 
-/// Air velocity at a point of the turning aircraft, with the flow about the bodies and the propeller slipstreams.
+/// Air velocity at a point of the turning aircraft, with (for the lattice) the flow about the bodies and the propeller slipstreams.
 Vec3 AeroModel::onset(const State& s, Vec3 at) const {
     const Vec3 omega{-s.p, s.q, -s.r};
     auto stream = [&](Vec3 p) { return wind(s) * s.speed - omega.cross(p - in.cog); };
     Vec3 v = stream(at);
-    for (size_t i = 0; i < stations.size(); i++) {
+    for (size_t i = 0; i < stations.size() && !cfg.surface; i++) {
         const BodyStation& b = stations[i];
         const bool first = i == 0 || stations[i - 1].body != b.body, last = i + 1 == stations.size() || stations[i + 1].body != b.body;
         const double s0 = first ? 0 : 0.5 * (stations[i - 1].area + b.area), s1 = last ? 0 : 0.5 * (stations[i + 1].area + b.area);
@@ -193,205 +216,141 @@ void AeroModel::prepare(const std::vector<State>& states, const Progress& prog) 
 
 // ---- influence coefficients ----------------------------------------------------------------------------------------
 
-struct AeroModel::Influence {
-    Lu lu;                      // normal velocity at the control points; extra columns: the response to turning each strip
-    std::vector<float> w[3];    // velocity at the bound vortices and body stations, column-major
-    size_t rows = 0;
-    Vec trefftz;                // [i + j ns]: normal wash times width at strip i in the far wake of strip j
-    Vec3 wind;
-};
-
-namespace {
-/// Points where velocities are wanted, with their mirror images.
-struct Targets {
-    Vec x, y, z, core, wing;
-    size_t size() const { return x.size(); }
-    void add(Vec3 p, double c, double w) { x.push_back(p.x), y.push_back(p.y), z.push_back(p.z), core.push_back(c), wing.push_back(w); }
-};
-constexpr size_t block = 128;
-
-/// Adds the velocity of a straight vortex of strength `g` from a to b.
-void vortex(Vec3 a, Vec3 b, double g, double wing, double core, const Targets& t, size_t lo, size_t n, double* __restrict u, double* __restrict v, double* __restrict w) {
-    const Vec3 l = b - a;
-    const double l2 = l.dot(l), k = g / (4 * pi), tiny = 1e-14 * l2;
-    const double *X = &t.x[lo], *Y = &t.y[lo], *Z = &t.z[lo], *C = &t.core[lo], *W = &t.wing[lo];
-    for (size_t i = 0; i < n; i++) {
-        const double ax = X[i] - a.x, ay = Y[i] - a.y, az = Z[i] - a.z, bx = X[i] - b.x, by = Y[i] - b.y, bz = Z[i] - b.z;
-        const double cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
-        const double ra = std::sqrt(ax * ax + ay * ay + az * az + 1e-300), rb = std::sqrt(bx * bx + by * by + bz * bz + 1e-300);
-        const double along = (l.x * ax + l.y * ay + l.z * az) / ra - (l.x * bx + l.y * by + l.z * bz) / rb;
-        const double f = k * along / (cx * cx + cy * cy + cz * cz + (tiny + C[i] + (W[i] == wing ? 0 : core)) * l2);
-        u[i] += f * cx, v[i] += f * cy, w[i] += f * cz;
+Factor::Factor(Vec rows, size_t n, const Mirror& m, const std::vector<std::vector<std::pair<size_t, double>>>& outputs) : mirror(m) {
+    if (mirror.partner.empty())
+        for (size_t i = 0; i < n; i++) mirror.partner.push_back(int(i)), mirror.sign.push_back(1);
+    for (int i = 0; i < int(n); i++) {
+        const int j = mirror.partner[size_t(i)];
+        for (int s = 0; s < 2; s++)
+            if (j > i || (j == i && (mirror.sign[size_t(i)] > 0) == (s == 0))) part[s].index.push_back(i);
+    }
+    const size_t no = outputs.size();
+    out.assign(no * n, 0);
+    Vec both[2];
+    for (int s = 0; s < 2; s++) {
+        const auto& index = part[s].index;
+        const size_t k = index.size();
+        const double side = s ? -1 : 1;
+        auto value = [&](const double* x, int j) { return mirror.partner[size_t(j)] == j ? x[j] : x[j] + side * mirror.sign[size_t(j)] * x[mirror.partner[size_t(j)]]; };
+        both[s].resize(k * (k + no));
+        parallel_for(k, [&](size_t i) {
+            for (size_t j = 0; j < k; j++) both[s][j + i * k] = value(&rows[size_t(index[i]) * n], index[j]);
+        }, 16);
+        Vec one(n);
+        for (size_t o = 0; o < no; o++) {
+            for (auto [j, w] : outputs[o]) one[j] += w;
+            for (size_t j = 0; j < k; j++) both[s][j + (k + o) * k] = value(one.data(), index[j]);
+            for (auto [j, w] : outputs[o]) one[j] = 0;
+        }
+    }
+    rows = {};
+    for (int s = 0; s < 2; s++) {
+        const auto& index = part[s].index;
+        if (index.empty()) continue;
+        part[s].lu = Lu(std::move(both[s]), index.size());
+        for (size_t i = 0; i < index.size(); i++) {
+            const size_t a = size_t(index[i]), b = size_t(mirror.partner[a]);
+            for (size_t o = 0; o < no; o++) {
+                const double z = part[s].lu.extra(o)[i];
+                if (a == b) out[o + a * no] += z;
+                else out[o + a * no] += 0.5 * z, out[o + b * no] += (s ? -0.5 : 0.5) * mirror.sign[a] * z;
+            }
+        }
     }
 }
-/// The same for a vortex that starts at a and runs downstream along the unit vector s for ever.
-void trailing(Vec3 a, Vec3 s, double g, double wing, double core, const Targets& t, size_t lo, size_t n, double* __restrict u, double* __restrict v, double* __restrict w) {
-    const double k = g / (4 * pi);
-    const double *X = &t.x[lo], *Y = &t.y[lo], *Z = &t.z[lo], *C = &t.core[lo], *W = &t.wing[lo];
-    for (size_t i = 0; i < n; i++) {
-        const double rx = X[i] - a.x, ry = Y[i] - a.y, rz = Z[i] - a.z;
-        const double cx = s.y * rz - s.z * ry, cy = s.z * rx - s.x * rz, cz = s.x * ry - s.y * rx;
-        const double r = std::sqrt(rx * rx + ry * ry + rz * rz + 1e-300), along = 1 + (s.x * rx + s.y * ry + s.z * rz) / r;
-        const double f = k * along / (cx * cx + cy * cy + cz * cz + C[i] + 1e-14 + (W[i] == wing ? 0 : core));
-        u[i] += f * cx, v[i] += f * cy, w[i] += f * cz;
-    }
-}
-}  // namespace
 
-std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st) const {
-    auto out = std::make_shared<Influence>();
-    const size_t ns = strips.size(), nc = size_t(cfg.chordwise), n = ns * nc, nb = stations.size();
-    const Vec3 s = out->wind = wind(st);
+void Factor::solve(Vec& b) const {
+    Vec x(b.size());
+    for (int s = 0; s < 2; s++) {
+        const auto& index = part[s].index;
+        const double side = s ? -1 : 1;
+        Vec r(index.size());
+        for (size_t i = 0; i < r.size(); i++) {
+            const size_t j = size_t(index[i]), k = size_t(mirror.partner[j]);
+            r[i] = j == k ? b[j] : 0.5 * (b[j] + side * mirror.sign[j] * b[k]);
+        }
+        if (!r.empty()) part[s].lu.solve_transposed(r.data());
+        for (size_t i = 0; i < r.size(); i++) {
+            const size_t j = size_t(index[i]), k = size_t(mirror.partner[j]);
+            x[j] += r[i];
+            if (j != k) x[k] += side * mirror.sign[j] * r[i];
+        }
+    }
+    b = std::move(x);
+}
+
+Vec AeroModel::Influence::load(const Vec& normal) const {
+    if (base->source.empty()) return normal;
+    const size_t n = normal.size();
+    Vec r(n);
+    parallel_for(n, [&](size_t i) { r[i] = dot(&base->source[i * n], normal.data(), n); }, 64);
+    return r;
+}
+
+Vec AeroModel::Influence::circulation(const Vec& normal) const {
+    const Vec& R = base->sense.empty() ? base->matrix.response() : base->sense;
+    const size_t n = normal.size(), ns = R.size() / std::max<size_t>(n, 1);
+    Vec g(ns);
+    for (size_t j = 0; j < n; j++)
+        for (size_t k = 0; k < ns; k++) g[k] += R[k + j * ns] * normal[j];
+    lu.solve(g.data());
+    return g;
+}
+
+Vec AeroModel::Influence::strengths(const Vec& normal, const Vec& g) const {
+    const size_t n = normal.size();
+    Vec b = load(normal);
+    for (size_t k = 0; k < g.size(); k++)
+        for (size_t i = 0; i < n; i++) b[i] -= wake[i + k * n] * g[k];
+    base->matrix.solve(b);
+    return b;
+}
+
+std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st, const Influence* last) const {
     const double mach = st.speed / cfg.air.a;
     if (mach > 0.95) throw Error("the solver covers subsonic flow only");
-    const double stretch = 1 / std::sqrt(1 - mach * mach);  // Prandtl-Glauert, along the wind
-    auto pg = [&](Vec3 v) { return v + s * (s.dot(v) * (stretch - 1)); };
-    // the ground is a mirror parallel to the wind
-    const bool ground = cfg.height > 0;
-    const Vec3 up{-std::sin(st.alpha * rad), 0, std::cos(st.alpha * rad)};
-    auto mirror = [&](Vec3 p) { return p - up * (2 * (up.dot(p - in.cog) + cfg.height)); };
-
-    Targets real, image;
-    std::vector<Vec3> normal(n);
-    for (size_t k = 0; k < ns; k++)
-        for (size_t i = 0; i < nc; i++) {
-            normal[k * nc + i] = pg((strips[k].up - strips[k].back * strips[k].slope[i]).unit());
-            real.add(strips[k].control[i], 0, strips[k].wing);
-        }
-    for (const Strip& k : strips)
-        for (size_t i = 0; i < nc; i++) real.add(k.mid[i], 0, k.wing);
-    for (const BodyStation& b : stations) real.add(b.position, b.radius * b.radius + 1e-12, -1);
-    const size_t nt = real.size();
-    for (size_t i = 0; i < nt; i++) {
-        Vec3 p{real.x[i], real.y[i], real.z[i]}, q = pg(p);
-        if (ground) {
-            Vec3 m = pg(mirror(p));
-            image.add(m, real.core[i], -2);
-        }
-        real.x[i] = q.x, real.y[i] = q.y, real.z[i] = q.z;
+    const double stretch = 1 / std::sqrt(1 - mach * mach), alpha = cfg.height > 0 ? st.alpha : 0;
+    auto out = std::make_shared<Influence>();
+    out->wind = wind(st);
+    if (last && last->base->alpha == alpha && std::abs(last->base->stretch - stretch) < 2e-5) out->base = last->base;
+    if (!out->base) {
+        std::lock_guard g(lock);
+        if (recent && recent->alpha == alpha && recent->stretch == stretch) out->base = recent;
     }
-
-    const size_t extra = cfg.viscous ? ns : 0;  // only the coupling to section polars turns strips
-    Vec a(n * (n + extra));
-    out->rows = n + nb;
-    for (auto& w : out->w) w.assign(out->rows * n, 0);
-    parallel_for((nt + block - 1) / block, [&](size_t chunk) {
-        const size_t lo = chunk * block, m = std::min(block, nt - lo);
-        alignas(32) double q[3][block], r[3][block];
-        auto add = [&](size_t panel, double sign) {  // into the column of one ring
-            const size_t split = std::clamp(n, lo, lo + m) - lo;
-            double* c = &a[panel * n];
-            for (size_t i = 0; i < split; i++) {
-                const Vec3& nn = normal[lo + i];
-                c[lo + i] += sign * (q[0][i] * nn.x + q[1][i] * nn.y + q[2][i] * nn.z);
-            }
-            for (int d = 0; d < 3; d++) {
-                float* f = &out->w[d][panel * out->rows];
-                for (size_t i = split; i < m; i++) f[lo + i - n] += float(sign * q[d][i]);
-            }
-        };
-        auto evaluate = [&](auto element) {
-            for (auto& x : q) std::fill_n(x, m, 0.0);
-            element(real, q);
-            if (ground) {
-                for (auto& x : r) std::fill_n(x, m, 0.0);
-                element(image, r);
-                for (size_t i = 0; i < m; i++) {
-                    double f = 2 * (up.x * r[0][i] + up.y * r[1][i] + up.z * r[2][i]);
-                    q[0][i] += r[0][i] - f * up.x, q[1][i] += r[1][i] - f * up.y, q[2][i] += r[2][i] - f * up.z;
-                }
-            }
-            if (stretch > 1)
-                for (size_t i = 0; i < m; i++) {
-                    double f = (s.x * q[0][i] + s.y * q[1][i] + s.z * q[2][i]) * (stretch - 1);
-                    q[0][i] += f * s.x, q[1][i] += f * s.y, q[2][i] += f * s.z;
-                }
-        };
-        for (size_t k = 0; k < ns; k++) {
-            const Strip& S = strips[k];
-            const double core = sq2(0.3 * S.width);
-            for (size_t i = 0; i < nc; i++) {
-                evaluate([&](const Targets& t, double (*o)[block]) { vortex(pg(S.bound_a[i]), pg(S.bound_b[i]), 1, S.wing, core, t, lo, m, o[0], o[1], o[2]); });
-                add(k * nc + i, 1);
-                if (i) add(k * nc + i - 1, -1);
-            }
-            // chordwise legs, shared by neighbouring strips
-            auto legs = [&](const std::vector<Vec3>& e, long left, long right) {
-                for (size_t i = 0; i < nc; i++) {
-                    evaluate([&](const Targets& t, double (*o)[block]) {
-                        vortex(pg(e[i]), pg(e[i + 1]), 1, S.wing, core, t, lo, m, o[0], o[1], o[2]);
-                        if (i + 1 == nc) trailing(pg(e[nc]), s, 1, S.wing, core, t, lo, m, o[0], o[1], o[2]);
-                    });
-                    if (left >= 0) add(size_t(left) * nc + i, 1);
-                    if (right >= 0) add(size_t(right) * nc + i, -1);
-                }
-            };
-            auto touches = [&](size_t j) { return j < ns && strips[j].wing == S.wing && strips[j].port == S.port; };
-            // starboard strips run outwards (a inside), port strips are stored outwards too but with a outside
-            const long self = long(k);
-            if (!S.port) {
-                if (!(k > 0 && touches(k - 1))) legs(S.bound_a, -1, self);
-                legs(S.bound_b, self, touches(k + 1) ? self + 1 : -1);
-            } else {
-                if (!(k > 0 && touches(k - 1))) legs(S.bound_b, self, -1);
-                legs(S.bound_a, touches(k + 1) ? self + 1 : -1, self);
-            }
-        }
-    });
-    if (nb) {
-        // the wings bend the cross-flow that the bodies meet, and the bodies answer with their doublets
-        std::vector<float> wash[2][3];
-        Vec normal_wash[2];
-        for (int c = 0; c < 2; c++) {
-            normal_wash[c].resize(n * nb);
-            for (auto& w : wash[c]) w.resize(n * nb);
-            const Vec3 unit = c ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
-            parallel_for(ns, [&](size_t k) {
-                for (size_t i = k * nc; i < (k + 1) * nc; i++)
-                    for (size_t b = 0; b < nb; b++) {
-                        const Vec3 nn = (strips[k].up - strips[k].back * strips[k].slope[i % nc]).unit(), v = body_wash(b, strips[k].mid[i % nc], unit, 0);
-                        normal_wash[c][i + b * n] = body_wash(b, strips[k].control[i % nc], unit, 0).dot(nn);
-                        for (int d = 0; d < 3; d++) wash[c][d][i + b * n] = float(v[d]);
-                    }
-            });
-        }
-        parallel_for(n, [&](size_t j) {
-            double* col = &a[j * n];
-            for (size_t b = 0; b < nb; b++)
-                for (int c = 0; c < 2; c++) {
-                    const float f = out->w[c + 1][j * out->rows + n + b];
-                    for (size_t i = 0; i < n; i++) col[i] += f * normal_wash[c][i + b * n];
-                    for (int d = 0; d < 3; d++) {
-                        float* w = &out->w[d][j * out->rows];
-                        const float* q = &wash[c][d][b * n];
-                        for (size_t i = 0; i < n; i++) w[i] += f * q[i];
-                    }
-                }
-        }, 16);
+    if (!out->base) {
+        out->base = cfg.surface ? skin_base(stretch, alpha) : lattice_base(stretch, alpha);
+        std::lock_guard g(lock);
+        recent = out->base;
     }
-    for (size_t k = 0; k < extra; k++)
-        for (size_t i = 0; i < nc; i++) a[(n + k) * n + k * nc + i] = -1;
-    out->lu = Lu(std::move(a), n);
+    cfg.surface ? skin_wake(*out, st.alpha) : lattice_wake(*out, st.alpha);
+    const size_t ns = strips.size(), n = ns ? out->wake.size() / ns : 0;
+    Vec m(ns * ns);
+    for (size_t k = 0; k < ns; k++) m[k + k * ns] = 1;
+    for (size_t i = 0; i < out->wake.size(); i++) out->wake[i] = out->base->wake[i] - out->wake[i];
+    subtract_product(m.data(), out->base->matrix.response().data(), out->wake.data(), ns, ns, n, ns, ns, n);
+    for (double& x : out->wake) x = -x;
+    out->lu = Lu(std::move(m), ns);
 
-    // far wake: every trailing pair as two infinite lines
+    // far wake: every trailing pair as two infinite lines; the ground is a mirror parallel to the wind
+    const Vec3 s = out->wind, up{-std::sin(st.alpha * rad), 0, std::cos(st.alpha * rad)};
     out->trefftz.assign(ns * ns, 0);
-    auto flat = [&](Vec3 p) { return p - s * s.dot(p); };
-    parallel_for(ns, [&](size_t j) {
-        const Strip& J = strips[j];
-        const Vec3 A = flat(J.bound_a.back()), B = flat(J.bound_b.back());
-        for (size_t i = 0; i < ns; i++) {
-            const Strip& I = strips[i];
-            const Vec3 l = flat(I.bound_b.back()) - flat(I.bound_a.back()), nl = s.cross(l), m = flat(lerp(I.bound_a.back(), I.bound_b.back(), I.centre));
-            const double core = I.wing == J.wing ? 0 : sq2(0.3 * J.width);
+    auto flatten = [&](Vec3 p) { return p - s * s.dot(p); };
+    for (const WakeStrip& J : wakes) {
+        const Vec3 A = flatten(J.a), B = flatten(J.b);
+        const double width = (B - A).norm();
+        for (const WakeStrip& I : wakes) {
+            const Vec3 l = flatten(I.b) - flatten(I.a), nl = s.cross(l), m = lerp(I.a, I.b, I.centre);
+            const double core = strips[I.strip].wing == strips[J.strip].wing ? 0 : sq2(0.3 * width);
             auto wash = [&](Vec3 p, Vec3 nn) {
                 Vec3 ra = p - A, rb = p - B;
                 return (s.cross(rb) / (rb.dot(rb) + core + 1e-14) - s.cross(ra) / (ra.dot(ra) + core + 1e-14)).dot(nn) / (2 * pi);
             };
-            double w = wash(m, nl);
-            if (ground) w += wash(flat(mirror(m)), nl - up * (2 * up.dot(nl)));
-            out->trefftz[i + j * ns] = w;
+            double w = wash(flatten(m), nl);
+            if (cfg.height > 0) w += wash(flatten(m - up * (2 * (up.dot(m - in.cog) + cfg.height))), nl - up * (2 * up.dot(nl)));
+            for (size_t i : {I.strip, I.twin})
+                for (size_t j : {J.strip, J.twin}) out->trefftz[i + j * ns] += 0.25 * w;
         }
-    });
+    }
     return out;
 }
 
@@ -401,29 +360,44 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
     std::shared_ptr<const Influence> own;
     if (!shared) own = influence(st), shared = own.get();
     const Influence& I = *shared;
-    const size_t ns = strips.size(), nc = size_t(cfg.chordwise), n = ns * nc, nb = stations.size();
+    const size_t ns = strips.size(), nc = size_t(cfg.chordwise), per = cfg.surface ? around : nc, n = cfg.surface ? panels.size() : ns * nc;
     const Vec3 s = wind(st);
     const double rho = cfg.air.rho, q0 = 0.5 * rho * st.speed * st.speed;
 
-    // onset flow, and the angle of zero lift of each strip as the lattice sees it
-    std::vector<Vec3> mid(n), wash(ns);
-    Vec b(n), speed(ns), turn(ns), a0(ns), cosine(ns), flap(ns), lift0(ns), cm0(ns);
+    // onset flow, and the angle of zero lift of each strip as the panels see it
+    std::vector<Vec3> wash(ns);
+    Vec normal(n), tilt(ns * per);  // -V.n, and its change when a strip is turned nose up by a radian
+    Vec speed(ns), a0(ns), slope(ns), stretch(ns), cm0(ns), cosine(ns), flap(ns), lift0(ns);
     parallel_for(ns, [&](size_t k) {
         const Strip& S = strips[k];
         flap[k] = deflection(S, st);
         const Vec3 v = wash[k] = onset(st, S.quarter);
         speed[k] = std::max(v.norm(), 1e-6), cosine[k] = std::max((v / speed[k]).cross((S.bound_b[0] - S.bound_a[0]).unit()).norm(), 0.2);
-        turn[k] = v.dot(S.back);
+        stretch[k] = 1 / std::sqrt(1 - sq2(st.speed / cfg.air.a * cosine[k]));  // compressible flow raises a section's lift slope
+        slope[k] = (cfg.surface ? flat[k].slope : slope2d) * stretch[k];
+        if (cfg.surface) {
+            const Vec3 turned = S.up * v.dot(S.back) - S.back * v.dot(S.up);
+            for (size_t i = k * per; i < (k + 1) * per; i++) {
+                if (panels[i].hidden) continue;
+                const Vec3 nn = panels[i].normal.rotated(S.span, flap[k] * rad * skin_flap[i]);
+                normal[i] = -onset(st, panels[i].centre).dot(nn), tilt[i] = -turned.dot(nn);
+            }
+            a0[k] = -(flat[k].lift0 + flat[k].flap * flap[k] * rad) / flat[k].slope;
+            return;
+        }
         for (size_t i = 0; i < nc; i++) {
             double sl = std::atan(S.slope[i]) - flap[k] * rad * S.flap_part[i];
             Vec3 nn = S.up * std::cos(sl) - S.back * std::sin(sl);
-            b[k * nc + i] = -onset(st, S.control[i]).dot(nn);
-            mid[k * nc + i] = onset(st, S.mid[i]);
-            a0[k] += gcl[i] * std::sin(sl) / slope2d, cm0[k] -= gcm[i] * std::sin(sl);
+            normal[k * nc + i] = -onset(st, S.control[i]).dot(nn), tilt[k * nc + i] = -v.dot(S.back);
+            a0[k] += gcl[i] * std::sin(sl) / slope2d, cm0[k] -= gcm[i] * std::sin(sl) * stretch[k];
         }
     }, 8);
-    I.lu.solve(b.data());
-    for (size_t k = 0; k < ns; k++) lift0[k] = 2 * b[k * nc + nc - 1] / (speed[k] * strips[k].chord * cosine[k]);
+    parallel_for(n - ns * per, [&](size_t i) {
+        const SkinPanel& p = panels[ns * per + i];
+        if (!p.hidden) normal[ns * per + i] = -onset(st, p.centre).dot(p.normal);
+    }, 64);
+    Vec circulation = I.circulation(normal);
+    for (size_t k = 0; k < ns; k++) lift0[k] = 2 * circulation[k] / (speed[k] * strips[k].chord * cosine[k]);
 
     Point out;
     out.state = st, out.strips.resize(ns);
@@ -449,26 +423,31 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
     Vec cl = lift0, d(ns);
     if (cfg.viscous) {
         // Turn each strip by an angle d until its circulation equals the lift that its viscous section polar gives at the
-        // effective angle.  The lattice is linear in d, so Newton works on one unknown per strip.
-        std::vector<double> C(ns * ns);
-        for (size_t j = 0; j < ns; j++)
-            for (size_t k = 0; k < ns; k++) C[k + j * ns] = 2 * I.lu.extra(j)[k * nc + nc - 1] * turn[j] / (speed[k] * strips[k].chord * cosine[k]);
-        Vec slope(ns), res(ns), trial(ns), ctrial(ns);
+        // effective angle.  The circulation is linear in d, so Newton works on one unknown per strip.
+        const Vec& R = I.base->sense.empty() ? I.base->matrix.response() : I.base->sense;
+        Vec C(ns * ns);
+        for (size_t j = 0; j < ns; j++) {
+            for (size_t i = j * per; i < (j + 1) * per; i++)
+                for (size_t k = 0; k < ns; k++) C[k + j * ns] += R[k + i * ns] * tilt[i];
+            I.lu.solve(&C[j * ns]);
+            for (size_t k = 0; k < ns; k++) C[k + j * ns] *= 2 / (speed[k] * strips[k].chord * cosine[k]);
+        }
+        Vec falls(ns), res(ns), trial(ns), ctrial(ns);
         auto neighbour = [&](size_t k, int step) -> long {
             long j = long(k) + step;
             return j >= 0 && j < long(ns) && strips[size_t(j)].wing == strips[k].wing && strips[size_t(j)].port == strips[k].port ? j : -1;
         };
         // where lift falls with angle, neighbours are tied together over a third of a chord; without it the span breaks up
         // into arbitrary stalled cells
-        auto stiffness = [&](size_t k) { return std::max(0.0, -slope[k]) * sq2(0.33 * strips[k].chord / strips[k].width); };
+        auto stiffness = [&](size_t k) { return std::max(0.0, -falls[k]) * sq2(0.33 * strips[k].chord / strips[k].width); };
         auto residual = [&](const Vec& dd, Vec& c, Vec& r, bool slopes) {
             c = lift0;
             for (size_t j = 0; j < ns; j++)
                 for (size_t k = 0; k < ns; k++) c[k] += C[k + j * ns] * dd[j];
             double e = 0;
             for (size_t k = 0; k < ns; k++) {
-                double a = a0[k] + c[k] / slope2d - dd[k];
-                if (slopes) slope[k] = (polar(k, a + 0.004).cl - polar(k, a - 0.004).cl) / 0.008;
+                double a = a0[k] + c[k] / slope[k] - dd[k];
+                if (slopes) falls[k] = (polar(k, a + 0.004).cl - polar(k, a - 0.004).cl) / 0.008;
                 r[k] = c[k] - polar(k, a).cl;
             }
             for (size_t k = 0; k < ns; k++) {
@@ -483,8 +462,8 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
         for (int it = 0; it < 60 && !out.converged; it++) {
             Vec J(ns * (ns + 1));
             for (size_t j = 0; j < ns; j++) {
-                for (size_t k = 0; k < ns; k++) J[k + j * ns] = C[k + j * ns] * (1 - slope[k] / slope2d);
-                J[j + j * ns] += slope[j];
+                for (size_t k = 0; k < ns; k++) J[k + j * ns] = C[k + j * ns] * (1 - falls[k] / slope[k]);
+                J[j + j * ns] += falls[j];
                 for (int step : {-1, 1})
                     if (long k = neighbour(j, step); k >= 0) J[j + j * ns] += stiffness(j), J[j + size_t(k) * ns] -= stiffness(j);
                 J[j + ns * ns] = -res[j];
@@ -505,40 +484,40 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
             out.converged = err < 1e-4;
         }
         out.converged |= err < 5e-3;  // between two straight pieces of a table the residual may stop slightly above zero
-        for (size_t j = 0; j < ns; j++)
-            for (size_t i = 0; i < n; i++) b[i] += I.lu.extra(j)[i] * turn[j] * d[j];
-    }
-
-    // velocities at the bound vortices and along the bodies
-    std::vector<Vec3> induced(I.rows);
-    for (size_t j = 0; j < n; j++) {
-        const float *u = &I.w[0][j * I.rows], *v = &I.w[1][j * I.rows], *w = &I.w[2][j * I.rows];
-        for (size_t i = 0; i < I.rows; i++) induced[i].x += u[i] * b[j], induced[i].y += v[i] * b[j], induced[i].z += w[i] * b[j];
+        for (size_t i = 0; i < ns * per; i++) normal[i] += tilt[i] * d[i / per];
+        circulation = I.circulation(normal);
     }
     double di = 0;
     for (size_t j = 0; j < ns; j++)
-        for (size_t i = 0; i < ns; i++) di -= 0.5 * rho * b[i * nc + nc - 1] * b[j * nc + nc - 1] * I.trefftz[i + j * ns];
+        for (size_t i = 0; i < ns; i++) di -= 0.5 * rho * circulation[i] * circulation[j] * I.trefftz[i + j * ns];
 
-    out.wing_force.resize(pl.wings.size()), out.wing_moment.resize(pl.wings.size()), out.dcp.resize(n);
-    Vec3 F, M, viscous;
+    const Vec strength = I.strengths(normal, circulation);
+    Loads loads = cfg.surface ? skin_loads(st, I, strength, circulation, out) : lattice_loads(st, I, strength, circulation, out);
+    out.wing_force.resize(pl.wings.size()), out.wing_moment.resize(pl.wings.size());
+    Vec3 F = loads.body_force, M = loads.body_moment, viscous;
     for (size_t k = 0; k < ns; k++) {
         const Strip& S = strips[k];
-        Vec3 f, m;
-        double w = 0;
-        auto put = [&](Vec3 df, Vec3 at) { f += df, m += (at - in.cog).cross(df); };
-        for (size_t i = 0; i < nc; i++) {
-            const double ring = b[k * nc + i], g = ring - (i ? b[k * nc + i - 1] : 0);
-            const Vec3 u = induced[k * nc + i], v = mid[k * nc + i];
-            put((v + u).cross(S.bound_b[i] - S.bound_a[i]) * (rho * g), lerp(S.bound_a[i], S.bound_b[i], 0.5));
-            put(v.cross(S.bound_b[i + 1] - S.bound_b[i]) * (rho * ring), lerp(S.bound_b[i], S.bound_b[i + 1], 0.5));
-            put(v.cross(S.bound_a[i] - S.bound_a[i + 1]) * (rho * ring), lerp(S.bound_a[i], S.bound_a[i + 1], 0.5));
-            w += u.dot(S.up) * g;
-            out.dcp[k * nc + i] = float(2 * g * speed[k] / (sq2(st.speed) * S.chord * (grid[i + 1] - grid[i])));
-        }
+        Vec3 f = loads.force[k], m = loads.moment[k];
         StripResult& r = out.strips[k];
-        const double total = b[k * nc + nc - 1], q = 0.5 * rho * speed[k] * speed[k], angle = a0[k] + cl[k] / slope2d - d[k];
+        const double q = 0.5 * rho * speed[k] * speed[k], inviscid = a0[k] + cl[k] / slope[k], angle = inviscid - d[k];
         r.wing = S.wing, r.port = S.port, r.y = S.y, r.chord = S.chord, r.quarter = S.quarter, r.re = speed[k] * S.chord / cfg.air.nu;
-        r.cl = cl[k] * cosine[k], r.alpha = angle / rad, r.downwash = total != 0 ? -w / total / speed[k] / rad : 0;
+        r.cl = cl[k] * cosine[k], r.alpha = angle / rad;
+        if (cfg.surface) {
+            r.downwash = (std::atan2(wash[k].dot(S.up), wash[k].dot(S.back)) - angle) / rad;
+            // the same section in two dimensions: its moment about the quarter chord, and what the sum of its pressures lacks to
+            // the lift of its circulation without drag. The strip has that error too, so it is taken off
+            Vec3 sum;
+            const double c = std::cos(inviscid), z = std::sin(inviscid);
+            for (size_t i = 0; i < per; i++) {
+                const auto& v = flat[k].speed[i];
+                const Vec3 arm = flat[k].arm[i];
+                const double stream = (c * arm.z - z * arm.x) / std::hypot(arm.x, arm.z), u = v[0] * c + v[1] * z + v[2] * flap[k] * rad;
+                sum -= arm * pressure(1 - sq2(stream + stretch[k] * (u - stream)), st.speed / cfg.air.a * cosine[k]);
+            }
+            cm0[k] = -sum.y;
+            const Vec3 error = (S.back * (-z * cl[k] - sum.x) + S.up * (c * cl[k] - sum.z)) * (q * S.chord * S.width * sq2(cosine[k]));
+            f += error, m += (S.quarter - in.cog).cross(error), loads.force[k] = f;
+        }
         if (cfg.viscous) {
             auto p = polar(k, angle);
             r.cd = p.cd, r.cm = p.cm, r.xtr_top = p.xtr_top, r.xtr_bot = p.xtr_bot, r.extrapolated = p.extrapolated;
@@ -548,7 +527,7 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
             out.stalled |= r.stalled;
             const double A = S.chord * S.width;
             Vec3 dv = wash[k] * (0.5 * rho * speed[k] * A * p.cd);
-            put(dv, S.quarter), viscous += dv;
+            f += dv, m += (S.quarter - in.cog).cross(dv), viscous += dv;
             m += S.span * (q * A * S.chord * (p.cm - cm0[k]) * cosine[k]);
         } else {
             r.cm = cm0[k];
@@ -558,21 +537,26 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
         F += f, M += m;
     }
 
-    // bodies: slender-body lift in the flow bent by the wings, separated cross-flow, skin friction
-    Vec3 friction = s * (q0 * cfg.extra_cda);
-    std::vector<Vec3> cross(nb);
-    for (size_t i = 0; i < nb; i++) {
-        const Vec3 omega{-st.p, st.q, -st.r}, v = s * st.speed - omega.cross(stations[i].position - in.cog) + induced[n + i];
-        cross[i] = {0, v.y, v.z};
+    if (std::ranges::any_of(wakes, [](auto& w) { return w.inside; })) {
+        // The pressures on a body are rough beside the wing root. The wake knows the lift of the whole aircraft, so the bodies
+        // are made to carry what the wings do not, where the wings enter them.
+        Vec3 lift, point;
+        double share = 0;
+        for (const WakeStrip& w : wakes) {
+            const Vec3 df = wash[w.strip].cross(w.b - w.a) * (0.5 * rho * (circulation[w.strip] + circulation[w.twin]));
+            lift += df;
+            if (w.inside) share += df.norm(), point += strips[w.strip].quarter * df.norm();
+        }
+        for (const Vec3& f : loads.force) lift -= f;
+        lift = lift - loads.body_force;
+        lift = lift - s * lift.dot(s);
+        if (share > 0) F += lift, M += (point / share - in.cog).cross(lift);
     }
-    for (size_t i = 0; i < nb; i++) {
-        const BodyStation& B = stations[i];
+
+    // skin friction and separated cross-flow of the bodies
+    Vec3 friction = s * (q0 * cfg.extra_cda);
+    for (const BodyStation& B : stations) {
         const Body& body = pl.bodies[size_t(B.body)];
-        auto flux = [&](size_t a, size_t c) { return (cross[a] * stations[a].area + cross[c] * stations[c].area) * 0.5; };
-        const bool first = i == 0 || stations[i - 1].body != B.body, last = i + 1 == nb || stations[i + 1].body != B.body;
-        const Vec3 f0 = first ? Vec3{} : flux(i - 1, i), f1 = last ? cross[i] * (body.frames.back().half_width > 0.02 * B.radius ? B.area : 0) : flux(i, i + 1);
-        Vec3 f = (f1 - f0) * (rho * st.speed * wind(st).x) + cross[i] * (cross[i].norm() * 0.5 * rho * 0.7 * 1.2 * 2 * B.radius * B.length);
-        F += f, M += (B.position - in.cog).cross(f);
         const double re = std::max(st.speed * body.length() / cfg.air.nu, 1e3), lam = 1.328 / std::sqrt(re);
         const double cf = re < 5e5 ? lam : std::max(lam, 0.455 / std::pow(std::log10(re), 2.58) - 1700 / re);
         double widest = 0;

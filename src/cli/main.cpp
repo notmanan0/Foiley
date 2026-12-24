@@ -34,6 +34,7 @@ foiley plane run FILE                          one study; FILE is a .foiley proj
     --plane NAME  --alpha RANGE | --beta RANGE | --speed-sweep RANGE | --sweep CONTROL=RANGE
     --speed V  --at-alpha A  --at-beta B  --set CONTROL=DEG,...  --level  --trim CONTROL  --stability
     --inviscid  --ncrit N  --altitude H  --height H  --mass M  --cog X,Y,Z  --extra-cda A  --strips N  --chordwise N
+    --surface  --pressures FILE.csv|FILE.vtk    panels on the real surface instead of a vortex lattice, and their pressures
     --strips-out FILE.csv  --respond CONTROL=DEG[:HOLD]  --json FILE  -o FILE.csv
 foiley plane fuselage FILE STL --scale K --mass M --at X,Y,Z -o PROJECT   adds a body from an STL surface
 foiley plane export FILE --avl FILE --stl FILE
@@ -43,7 +44,7 @@ foiley prop run FILE.json --speed RANGE --rpm N | --motor KV,OHM,AMP0,VOLT[,GEAR
 foiley new FILE.foiley                         a project with an example aircraft
 foiley convert FILE OUT.foiley                 older projects, xflr5 .xfl, flow5 .fl5 and plane .xml
 foiley run PROJECT [STUDY...] [-o DIRECTORY]   the studies stored in a project
-foiley studio [PROJECT]                        the desktop application (--shot FILE.bmp --page 0..3 writes a picture)
+foiley studio [PROJECT]                        the desktop application (--shot FILE.bmp --page 0..4 writes a picture)
 
 FOIL is a NACA designation ("2412", "23012", "0012-64", "64(2)-415", "2412 closed TE") or a coordinate file.
 RANGE is FROM:TO:STEP or a comma-separated list. --threads N limits the processor cores.
@@ -333,6 +334,37 @@ std::string strips_csv(const StudyResult& r, const Plane& plane) {
     return s;
 }
 
+/// Pressures of the surface method: a table, or a .vtk file of one point for ParaView.
+std::string pressures(const StudyResult& r, const Plane& plane, const FoilMap& foils, bool vtk) {
+    AeroSettings s = r.study.aero;
+    s.air = atmosphere(r.study.altitude);
+    const AeroModel m(plane, foils, s);
+    std::vector<size_t> shown;
+    for (size_t i = 0; i < m.skin().size(); i++)
+        if (!m.skin()[i].hidden) shown.push_back(i);
+    std::string t;
+    if (!vtk) {
+        t = "alpha,beta,speed,part,x,y,z,nx,ny,nz,area,cp\n";
+        for (auto& p : r.points)
+            for (size_t i : shown) {
+                const auto& k = m.skin()[i];
+                t += fmt("%.3f,%.3f,%.3f,%s,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f,%.6g,%.5f\n", p.state.alpha, p.state.beta, p.state.speed, m.part(i).c_str(), k.centre.x, k.centre.y, k.centre.z, k.normal.x, k.normal.y,
+                         k.normal.z, k.area, double(p.cp[i]));
+            }
+        return t;
+    }
+    if (r.points.size() != 1) throw Error("a .vtk file holds one point; this study has " + std::to_string(r.points.size()));
+    const int n = int(shown.size());
+    t = fmt("# vtk DataFile Version 3.0\n%s, alpha %.3f\nASCII\nDATASET POLYDATA\nPOINTS %d double\n", stem(plane.name).c_str(), r.points[0].state.alpha, 4 * n);
+    for (size_t i : shown)
+        for (Vec3 c : m.skin()[i].corner) t += fmt("%.7g %.7g %.7g\n", c.x, c.y, c.z);
+    t += fmt("POLYGONS %d %d\n", n, 5 * n);
+    for (int i = 0; i < n; i++) t += fmt("4 %d %d %d %d\n", 4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3);
+    t += fmt("CELL_DATA %d\nSCALARS cp double 1\nLOOKUP_TABLE default\n", n);
+    for (size_t i : shown) t += fmt("%.5f\n", double(r.points[0].cp[i]));
+    return t;
+}
+
 Json result_json(const StudyResult& r) {
     Json::Array pts;
     for (auto& p : r.points) {
@@ -418,12 +450,13 @@ void plane_command(Args& a, const std::string& what) {
             s.state.controls[c] = Args::number(x, "--set");
         }
     s.level = a.flag("--level"), s.trim = a.text("--trim").value_or(""), s.stability = a.flag("--stability");
-    s.aero.viscous = !a.flag("--inviscid"), s.aero.ncrit = a.num("--ncrit", 9), s.altitude = a.num("--altitude", 0), s.aero.height = a.num("--height", 0);
+    s.aero.surface = a.flag("--surface"), s.aero.viscous = !a.flag("--inviscid"), s.aero.ncrit = a.num("--ncrit", 9), s.altitude = a.num("--altitude", 0), s.aero.height = a.num("--height", 0);
     s.aero.extra_cda = a.num("--extra-cda", 0), s.mass = a.num("--mass", 0);
     s.aero.strips = int(a.num("--strips", s.aero.strips)), s.aero.chordwise = int(a.num("--chordwise", s.aero.chordwise));
     if (auto c = a.nums("--cog", 3)) s.cog = Vec3{(*c)[0], (*c)[1], (*c)[2]};
-    auto strips = a.text("--strips-out"), json = a.text("--json"), respond = a.text("--respond");
+    auto strips = a.text("--strips-out"), json = a.text("--json"), cp = a.text("--pressures"), respond = a.text("--respond");
     if (respond) s.stability = true;
+    if (cp) s.aero.surface = true;
     Project p = Project::load(a.rest(1)[0]);
     const Plane& q = p.plane(name.value_or(""));
     s.plane = q.name;
@@ -433,6 +466,7 @@ void plane_command(Args& a, const std::string& what) {
     print_log(prog);
     if (out) output(out, r.csv());
     if (strips) output(strips, strips_csv(r, q));
+    if (cp) output(cp, pressures(r, q, p.foils, lower(*cp).ends_with(".vtk")));
     if (json) output(json, result_json(r).dump(1) + "\n");
     if (respond && !r.points.empty()) {
         auto [c, x] = assignment(*respond);
@@ -508,6 +542,7 @@ void run_command(Args& a) {
         report(r);
         print_log(prog);
         if (out) output(*out + "/" + stem(s.name) + ".csv", r.csv()), output(*out + "/" + stem(s.name) + "_strips.csv", strips_csv(r, q)), output(*out + "/" + stem(s.name) + ".json", result_json(r).dump(1) + "\n");
+        if (out && s.aero.surface) output(*out + "/" + stem(s.name) + "_pressures.csv", pressures(r, q, p.foils, false));
     }
 }
 

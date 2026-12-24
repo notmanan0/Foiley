@@ -316,6 +316,123 @@ static void wings() {
     check(cl > 0.82 * section && cl < section, fmt("maximum lift of a wing %.3f, of its section %.3f", cl, section));
 }
 
+// ---- surface method ------------------------------------------------------------------------------------------------
+
+static void surface() {
+    AeroSettings s, l;
+    s.viscous = l.viscous = false, s.surface = true;
+    // the middle of a very long wing has the pressures of its section
+    PolarSettings two;
+    two.flow.viscous = false;
+    const auto section = run_point(Foil::naca("2412"), two, 4, true).value();
+    const size_t nose = size_t(std::min_element(section.x.begin(), section.x.end()) - section.x.begin());
+    AeroModel m(wing(200, 1, 1, 0, "2412"), foils(), s);
+    auto r = m.solve(at(4));
+    const size_t mid = m.strip_count() / 2, around = size_t(4 * s.chordwise);
+    near(r.strips[mid].cl, section.point.cl, 0.01, "lift of a long wing's section");
+    double error = 0;
+    for (size_t i = 0; i < around; i++) {
+        const auto& p = m.skin()[mid * around + i];
+        Vec X, C;
+        if (p.normal.z > 0)
+            for (size_t k = nose + 1; k-- > 0;) X.push_back(section.x[k]), C.push_back(section.cp[k]);
+        else
+            for (size_t k = nose; k < section.x.size(); k++) X.push_back(section.x[k]), C.push_back(section.cp[k]);
+        if (p.centre.x > 0.03 && p.centre.x < 0.97) error = std::max(error, std::abs(r.cp[mid * around + i] - interp(X, C, p.centre.x)));
+    }
+    check(error < 0.05, fmt("pressures of a long wing's section, error %.3f", error));
+
+    // the pressures and the far wake give the same drag, and the result hardly depends on the number of panels
+    const Vec3 w{std::cos(4 * rad), 0, std::sin(4 * rad)};
+    const auto a = AeroModel(wing(6, 1, 1, 0), foils(), s).solve(at(4)), thin = AeroModel(wing(6, 1, 1, 0), foils(), l).solve(at(4));
+    near(a.wing_force[0].dot(w) / a.drag, 1, 0.03, "drag of the pressures and of the far wake");
+    check(a.cl > 1.05 * thin.cl && a.cl < 1.1 * thin.cl, fmt("thickness raises the lift slope: %.4f and %.4f", a.cl, thin.cl));
+    s.strips = 12, s.chordwise = 5;
+    near(AeroModel(wing(6, 1, 1, 0), foils(), s).solve(at(4)).cl, a.cl, 0.003, "lift with fewer panels");
+    s.strips = 20, s.chordwise = 8;
+    // Goethert: the section in the stretched space is thinner, so thickness adds less
+    const double beta = std::sqrt(0.75);
+    near(AeroModel(wing(1000, 1, 1, 0), foils(), s).solve(at(1, 0.5 * 340.294)).cl / AeroModel(wing(1000, 1, 1, 0), foils(), s).solve(at(1)).cl, (1 / beta + 0.77 * 0.12) / (1 + 0.77 * 0.12), 0.01, "Goethert's rule");
+
+    // spheroids: their highest speed and Munk's moment (Lamb's inertia coefficients)
+    for (auto [radius, speed, munk] : {std::tuple{0.5, 1.2101, 0.4932}, {0.1, 1.0207, 0.9391}}) {
+        Plane b = wing(0.02, 0.01, 0.01, 0);
+        b.wings[0].position = {1, 0, 3};
+        Body body;
+        for (double x : distribution(Spacing::Cosine, 60)) body.frames.push_back({2 * x, 0, 2 * radius * std::sqrt(x * (1 - x)), 2 * radius * std::sqrt(x * (1 - x))});
+        b.bodies = {body};
+        AeroModel k(b, foils(), s);
+        k.set_cog({1, 0, 0});
+        const auto level = k.solve(at(0)), up = k.solve(at(2));
+        double low = 0;
+        for (size_t i = 0; i < level.cp.size(); i++)
+            if (k.skin()[i].body >= 0) low = std::min(low, double(level.cp[i]));
+        near(std::sqrt(1 - low), speed, 0.003, "highest speed on a spheroid");
+        near(up.moment.y / (0.5 * 1.225 * 225 * 2 * 2 * rad * 4 / 3 * pi * radius * radius), munk, 0.01, "Munk moment of a spheroid");
+    }
+
+    // symmetry, with the fast symmetric solution and, for a plane that is a hair off, without it
+    Project p = Project::starter();
+    Plane g = p.planes[0];
+    State x = at(3), y = x;
+    x.beta = 5, y.beta = -5, x.controls = {{"aileron", 4}, {"rudder", 3}}, y.controls = {{"aileron", -4}, {"rudder", -3}};
+    for (bool skin : {false, true}) {
+        s.surface = skin;
+        AeroModel k(g, p.foils, s);
+        const auto c = k.solve(x), d = k.solve(y);
+        near(c.cl, d.cl, 1e-8, "lift in mirrored sideslip"), near(c.cr, -d.cr, 1e-8, "roll in mirrored sideslip"), near(c.cn, -d.cn, 1e-8, "yaw in mirrored sideslip");
+        Plane off = g;
+        off.wings[1].position.y = 1e-6;
+        const auto e = AeroModel(off, p.foils, s).solve(x);
+        near(e.cl, c.cl, 2e-5, "lift without use of the symmetry"), near(e.cn, c.cn, 1e-5, "yaw without use of the symmetry"), near(e.cdi, c.cdi, 2e-6, "drag without use of the symmetry");
+    }
+    // the wake of the wing passes above, through and below the tail and the fin without a jump in the pitching moment
+    AeroModel k(g, p.foils, s);
+    Vec cm;
+    for (double q = 0; q <= 9; q += 0.5) cm.push_back(k.solve(at(q)).cm);
+    double jump = 0;
+    for (size_t i = 1; i + 1 < cm.size(); i++) jump = std::max(jump, std::abs(cm[i - 1] - 2 * cm[i] + cm[i + 1]));
+    check(jump < 0.0015, fmt("the pitching moment is smooth in angle: %.4f", jump));
+    // trimmed viscous flight agrees with the lattice
+    Study t;
+    t.vary = Vary::Speed, t.values = {11}, t.level = true, t.trim = "elevator", t.stability = true;
+    auto tables = std::make_shared<SectionTables>();
+    const auto lat = run_study(g, p.foils, t, {}, tables);
+    t.aero.surface = true;
+    const auto sur = run_study(g, p.foils, t, {}, tables);
+    check(lat.points.size() == 1 && sur.points.size() == 1, "trimmed flight with the surface method");
+    near(sur.points.at(0).cd, lat.points.at(0).cd, 3e-4, "drag of both methods"), near(sur.points[0].stability->static_margin, lat.points[0].stability->static_margin, 0.04, "static margin of both methods");
+    check(study_from_json(to_json(t)).aero.surface, "the method is saved with a study");
+
+    // a fuselage that wing and tail enter: the wing's wake runs inside it and leaves it at some angles
+    Body f;
+    for (double q : distribution(Spacing::Cosine, 18)) {
+        const double w = std::max(0.05, q < 0.35 ? std::sqrt(1 - sq2(1 - q / 0.35)) : 1 - 0.8 * sq2((q - 0.35) / 0.65));
+        f.frames.push_back({1.5 * q, 0.03 * q, 0.055 * w, 0.066 * w});
+    }
+    f.position = {-0.3, 0, -0.01};
+    g.bodies = {f}, g.wings[2].position.z = 0.03;
+    AeroModel n(g, p.foils, s);
+    cm.clear();
+    Vec cl;
+    for (double q = -2; q <= 6; q += 0.5) {
+        const auto e = n.solve(at(q));
+        cl.push_back(e.cl), cm.push_back(e.cm);
+    }
+    jump = 0;
+    double bend = 0;
+    for (size_t i = 1; i + 1 < cm.size(); i++) jump = std::max(jump, std::abs(cm[i - 1] - 2 * cm[i] + cm[i + 1])), bend = std::max(bend, std::abs(cl[i - 1] - 2 * cl[i] + cl[i + 1]));
+    check(jump < 0.006 && bend < 0.001, fmt("lift and moment with a fuselage are smooth in angle: %.4f, %.4f", bend, jump));
+    const auto c = n.solve(x), d = n.solve(y);
+    near(c.cl, d.cl, 1e-8, "lift with a fuselage in mirrored sideslip"), near(c.cr, -d.cr, 1e-8, "roll with a fuselage in mirrored sideslip"), near(c.cn, -d.cn, 1e-8, "yaw with a fuselage in mirrored sideslip");
+    for (int strips : {12, 30}) {
+        AeroSettings o = s;
+        o.strips = strips;
+        const auto e = AeroModel(g, p.foils, o).solve(at(2));
+        near(e.cl, cl[8], 0.006, fmt("lift with a fuselage and %.0f strips", double(strips))), near(e.cm, cm[8], 0.006, fmt("moment with a fuselage and %.0f strips", double(strips)));
+    }
+}
+
 // ---- wind tunnels ----------------------------------------------------------------------------------------------------
 
 static void tunnel() {
@@ -326,16 +443,19 @@ static void tunnel() {
     Plane p = wing(36 * ft, c, c, 0, "23012");
     AeroSettings s;
     s.ncrit = 5;
-    AeroModel m(p, f, s);
-    m.set_cog({(0.25 - 0.0191) * c, 0, 0.0887 * c});
+    const Vec3 centre{(0.25 - 0.0191) * c, 0, 0.0887 * c};
     const std::array<double, 3> measured[] = {{-2.6, -0.1, -0.005}, {0.3, 0.1, -0.006}, {3.1, 0.3, -0.006}, {5.8, 0.5, -0.008}, {8.4, 0.7, -0.008}};
     std::vector<State> st;
     for (auto& x : measured) st.push_back(at(x[0], 85.5 * ft));
-    m.prepare(st);
-    for (size_t i = 0; i < st.size(); i++) {
-        auto r = m.solve(st[i]);
-        near(r.cl, measured[i][1], 0.025, fmt("23012 wing, lift at %.1f deg", measured[i][0]));
-        near(r.cm, measured[i][2], 0.008, fmt("23012 wing, moment at %.1f deg", measured[i][0]));
+    for (bool skin : {false, true}) {
+        s.surface = skin;
+        AeroModel m(p, f, s);
+        m.set_cog(centre), m.prepare(st);
+        for (size_t i = 0; i < st.size(); i++) {
+            auto r = m.solve(st[i]);
+            near(r.cl, measured[i][1], skin ? 0.03 : 0.025, fmt("23012 wing, lift at %.1f deg", measured[i][0]));
+            near(r.cm, measured[i][2], 0.008, fmt("23012 wing, moment at %.1f deg", measured[i][0]));
+        }
     }
     // NACA Report 540, table V: lift slope of a 5 by 30 inch NACA 0012 wing with a round fuselage, over that of the wing
     // alone; the wing's quarter chord lies `ahead` chords in front of the fuselage's
@@ -353,9 +473,12 @@ static void tunnel() {
         }
         return AeroModel(q, f, s).solve(at(2)).cl;
     };
-    const double alone = cl({});
-    for (auto [ahead, slope] : {std::pair{0.64, 0.078}, {0.25, 0.079}, {0.0, 0.080}, {-0.25, 0.081}, {-0.75, 0.082}})
-        near(cl(ahead) / alone, slope / 0.077, 0.045, fmt("lift with a fuselage %.2f chords back", ahead));
+    for (bool skin : {false, true}) {
+        s.surface = skin;
+        const double alone = cl({});
+        for (auto [ahead, slope] : {std::pair{0.64, 0.078}, {0.25, 0.079}, {0.0, 0.080}, {-0.25, 0.081}, {-0.75, 0.082}})
+            near(cl(ahead) / alone, slope / 0.077, 0.045, fmt("lift with a fuselage %.2f chords back", ahead));
+    }
 }
 
 // ---- aircraft --------------------------------------------------------------------------------------------------------
@@ -407,7 +530,8 @@ static void aircraft() {
     // trimmed level flight and its modes
     Study s;
     s.vary = Vary::Speed, s.values = {9, 12}, s.level = true, s.trim = "elevator", s.stability = true;
-    auto r = run_study(g, p.foils, s);
+    auto tables = std::make_shared<SectionTables>();
+    auto r = run_study(g, p.foils, s, {}, tables);
     check(r.points.size() == 2, "trimmed points");
     for (auto& x : r.points) {
         near(x.lift, r.mass * 9.80665, 0.01, "lift carries the weight"), near(x.cm, 0, 1e-4, "trimmed moment");
@@ -434,14 +558,23 @@ static void aircraft() {
             if (k.name == "phugoid") near(k.frequency() * pi * std::sqrt(2.0) * 40 / 9.80665, 0.93, 0.08, "Lanchester's phugoid");
     }
     // the same study a second time, with the section polars at hand, is identical
-    auto r2 = run_study(g, p.foils, s);
+    auto r2 = run_study(g, p.foils, s, {}, tables);
     near(r2.points[0].cd, r.points[0].cd, 1e-12, "repeatable");
     s.values = {2};
-    check(run_study(g, p.foils, s).failed.size() == 1, "flight below the stalling speed is reported as impossible");
+    check(run_study(g, p.foils, s, {}, tables).failed.size() == 1, "flight below the stalling speed is reported as impossible");
     s.trim = "nothing";
     throws([&] { run_study(g, p.foils, s); }, "an unknown control");
 
-    // propellers: the momentum bound, and a design that does at its design point what was asked
+    // a slipstream raises the lift of the wing in it
+    Plane blown = g;
+    blown.propellers = {{"p", {-0.3, 0, 0}, 0.4, 8, 6000, 0.7, true}};
+    check(AeroModel(blown, p.foils, i).solve(at(3)).cl > base.cl * 1.01, "slipstream lift");
+}
+
+// ---- propellers ------------------------------------------------------------------------------------------------------
+
+static void propeller() {
+    // the momentum bound, and a design that does at its design point what was asked
     RotorModel prop({{"4412", Foil::naca("4412")}}, Air{});
     RotorDesign d;
     d.foil = "4412", d.thrust = 5;
@@ -451,16 +584,12 @@ static void aircraft() {
     const double w = 0.5 * (std::sqrt(225 + 2 * 5 / (1.225 * pi * 0.0225)) - 15);
     check(o.efficiency > 0.5 && o.efficiency < 15 / (15 + w), fmt("propeller efficiency %.3f", o.efficiency));
     check(prop.at(rotor, 30, d.rpm).thrust < 0, "a propeller far beyond its pitch brakes");
-    // a slipstream raises the lift of the wing in it
-    Plane blown = g;
-    blown.propellers = {{"p", {-0.3, 0, 0}, 0.4, 8, 6000, 0.7, true}};
-    check(AeroModel(blown, p.foils, i).solve(at(3)).cl > base.cl * 1.01, "slipstream lift");
 }
 
 // ---- files -----------------------------------------------------------------------------------------------------------
 
 static void files() {
-    const std::string data = TEST_DATA, tmp = (std::filesystem::temp_directory_path() / "foiley_test.foiley").string();
+    const std::string data = TEST_DATA, tmp = (std::filesystem::temp_directory_path() / ("foiley_test_" + std::to_string(std::random_device{}()) + ".foiley")).string();
     int read = 0;
     for (auto& e : std::filesystem::directory_iterator(data + "/projects")) {
         if (e.path().extension() != ".foiley") continue;
@@ -557,7 +686,7 @@ static void files() {
 }
 
 int main(int argc, char** argv) {
-    const std::pair<const char*, void (*)()> groups[] = {{"core", core}, {"foil", foil}, {"viscous", viscous}, {"wing", wings}, {"tunnel", tunnel}, {"aircraft", aircraft}, {"files", files}};
+    const std::pair<const char*, void (*)()> groups[] = {{"core", core}, {"foil", foil}, {"viscous", viscous}, {"wing", wings}, {"surface", surface}, {"tunnel", tunnel}, {"aircraft", aircraft}, {"propeller", propeller}, {"files", files}};
     for (auto& [name, run] : groups) {
         bool wanted = argc < 2;
         for (int i = 1; i < argc; i++) wanted |= !std::strcmp(argv[i], name);

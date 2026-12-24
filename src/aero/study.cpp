@@ -68,7 +68,7 @@ Stability stability(const AeroModel& m, const State& s0, double mass) {
         const Wing& main = pl.main_wing();
         auto quarter = [](const Wing& w) { return w.position.x + w.sections[0].offset + 0.25 * w.sections[0].chord; };
         AeroSettings inviscid = m.settings();
-        inviscid.viscous = false;
+        inviscid.viscous = inviscid.surface = false;
         const FoilMap& foils = m.foils();
         Plane tail = pl;
         std::vector<size_t> aft;
@@ -218,9 +218,10 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
             return e;
         };
         Point p;
+        std::shared_ptr<const AeroModel::Influence> w;
         for (int it = 0; it < 15; it++) {
             prog.check();
-            auto w = model.influence(t);
+            w = model.influence(t, w.get());
             p = model.solve(t, w.get());
             if (!unknowns) return p;
             Vec e = error(p);
@@ -255,7 +256,7 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
         std::vector<State> expect = start;
         if (s.level || !s.trim.empty()) {
             AeroSettings plain = aero;
-            plain.viscous = false;
+            plain.viscous = plain.surface = false;
             AeroModel quick(plane, foils, plain);
             quick.set_cog(m.inertia().cog);
             parallel_for(start.size(), [&](size_t i) {
@@ -289,7 +290,8 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
     prog.stage("aircraft");
     std::vector<std::optional<StudyPoint>> pts(start.size());
     std::atomic<size_t> done{0};
-    parallel_for(start.size(), [&](size_t i) {
+    m.influence(start[0]);  // on every core; the points then share its factorisation
+    auto one = [&](size_t i) {
         prog.check();
         if (auto p = solve(m, start[i])) {
             pts[i].emplace();
@@ -297,7 +299,11 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
             if (s.stability) pts[i]->stability = stability(m, pts[i]->state, out.mass);
         }
         prog.set(double(++done) / double(start.size()));
-    });
+    };
+    // the matrices of the surface method are too large to hold one per core
+    if (aero.surface)
+        for (size_t i = 0; i < start.size(); i++) one(i);
+    else parallel_for(start.size(), one);
     size_t loose = 0;
     for (size_t i = 0; i < pts.size(); i++) {
         if (!pts[i]) {
@@ -361,7 +367,7 @@ Json to_json(const Study& s) {
     for (auto& [c, v] : s.state.controls) controls.emplace_back(c, v);
     Json j = Json::Object{{"name", s.name}, {"plane", s.plane}, {"vary", varies[int(s.vary)]}, {"values", s.values}, {"speed", s.state.speed}, {"alpha", s.state.alpha},
                           {"beta", s.state.beta}, {"p", s.state.p}, {"q", s.state.q}, {"r", s.state.r}, {"controls", controls}, {"level", s.level}, {"trim", s.trim},
-                          {"stability", s.stability}, {"viscous", s.aero.viscous}, {"ncrit", s.aero.ncrit}, {"xtr_top", s.aero.xtr_top}, {"xtr_bot", s.aero.xtr_bot},
+                          {"stability", s.stability}, {"surface", s.aero.surface}, {"viscous", s.aero.viscous}, {"ncrit", s.aero.ncrit}, {"xtr_top", s.aero.xtr_top}, {"xtr_bot", s.aero.xtr_bot},
                           {"height", s.aero.height}, {"extra_cda", s.aero.extra_cda}, {"strips", s.aero.strips}, {"chordwise", s.aero.chordwise},
                           {"altitude", s.altitude}, {"mass", s.mass}};
     if (s.vary == Vary::Control) j.set("control", s.control);
@@ -371,7 +377,7 @@ Json to_json(const Study& s) {
 
 Study study_from_json(const Json& j) {
     Study s;
-    static const std::vector<std::string> keys{"name", "plane", "vary", "values", "range", "speed", "alpha", "beta", "p", "q", "r", "controls", "level", "trim", "stability", "viscous", "ncrit",
+    static const std::vector<std::string> keys{"name", "plane", "vary", "values", "range", "speed", "alpha", "beta", "p", "q", "r", "controls", "level", "trim", "stability", "surface", "viscous", "ncrit",
                                                "xtr_top", "xtr_bot", "height", "extra_cda", "strips", "chordwise", "altitude", "mass", "control", "cog"};
     for (auto& [k, v] : j.members())
         if (std::find(keys.begin(), keys.end(), k) == keys.end()) throw Error("study: unknown setting '" + k + "'");
@@ -386,7 +392,7 @@ Study study_from_json(const Json& j) {
     s.state.p = j["p"].number(0), s.state.q = j["q"].number(0), s.state.r = j["r"].number(0);
     for (auto& [c, x] : j["controls"].members()) s.state.controls[c] = x.number(0);
     s.level = j["level"].boolean(false), s.trim = j["trim"].string(), s.stability = j["stability"].boolean(false);
-    s.aero.viscous = j["viscous"].boolean(true), s.aero.ncrit = j["ncrit"].number(9), s.aero.xtr_top = j["xtr_top"].number(1), s.aero.xtr_bot = j["xtr_bot"].number(1);
+    s.aero.surface = j["surface"].boolean(false), s.aero.viscous = j["viscous"].boolean(true), s.aero.ncrit = j["ncrit"].number(9), s.aero.xtr_top = j["xtr_top"].number(1), s.aero.xtr_bot = j["xtr_bot"].number(1);
     s.aero.height = j["height"].number(0), s.aero.extra_cda = j["extra_cda"].number(0);
     s.aero.strips = std::clamp(j["strips"].integer(s.aero.strips), 3, 200), s.aero.chordwise = std::clamp(j["chordwise"].integer(s.aero.chordwise), 1, 40);
     s.altitude = j["altitude"].number(0), s.mass = j["mass"].number(0);

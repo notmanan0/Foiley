@@ -12,6 +12,8 @@ public:
     /// `a` holds n columns of the matrix and then any number of right-hand sides, which come back solved.
     Lu(Vec a, size_t n);
     void solve(double* b) const;
+    /// Solves with the transposed matrix.
+    void solve_transposed(double* b) const;
     const double* extra(size_t k) const { return &a[(n + k) * n]; }
 
 private:
@@ -19,6 +21,12 @@ private:
     size_t n = 0;
     std::vector<size_t> pivot;
 };
+
+/// c -= l u for column-major blocks: c is rows x cols, `inner` the columns of l; the last three are the column strides.
+template <class T>
+void subtract_product(double* c, const T* l, const double* u, size_t rows, size_t cols, size_t inner, size_t ldc, size_t ldl, size_t ldu);
+template <class T>
+double dot(const T* a, const double* b, size_t n);
 
 using Complex = std::complex<double>;
 struct Eigen {

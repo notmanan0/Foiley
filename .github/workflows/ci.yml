@@ -20,31 +20,25 @@ jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux GCC, os: ubuntu-24.04, cxx: g++-14, args: -DFOILEY_STUDIO=ON }
-          - { name: Linux Clang with sanitizers, os: ubuntu-24.04, cxx: clang++-18, args: "-DFOILEY_STUDIO=OFF -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=undefined'" }
-          - { name: Windows, os: windows-latest, args: -DFOILEY_STUDIO=ON }
-          - { name: macOS, os: macos-latest, args: -DFOILEY_STUDIO=ON }
-    defaults:
-      run:
-        shell: bash
-    env:
-      CXX: ${{ matrix.cxx }}
+          - { name: Linux GCC, os: ubuntu-24.04, cxx: g++-14 }
+          - { name: Windows Clang, os: windows-latest, cxx: clang++ }
+          - { name: Windows MSVC, os: windows-latest, cxx: msvc, args: -DFOILEY_STUDIO=OFF }
+          - { name: macOS, os: macos-latest }
+          # also without the precompiled header, which would hide a missing #include
+          - name: Linux Clang with sanitizers
+            os: ubuntu-24.04
+            cxx: clang++-18
+            args: >-
+              -DFOILEY_STUDIO=OFF -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON
+              -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=undefined'
     steps:
       - uses: actions/checkout@v7
-      - name: X11 headers
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorg-dev
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGLFW_BUILD_WAYLAND=OFF ${{ matrix.args }}
-      - run: cmake --build build --config Release --parallel 4
-      - run: ctest --test-dir build -C Release -j4 --output-on-failure
-      - name: Smoke test
-        run: |
-          exe=$(find build/bin -name 'foiley' -type f -o -name 'foiley.exe' | head -1)
-          "$exe" --version
-          "$exe" foil polar 2412 --re 1e6 --alpha 0:4:2
-          "$exe" new example.foiley && "$exe" run example.foiley
+      - uses: ./.github/actions/build
+        with:
+          cxx: ${{ matrix.cxx }}
+          args: ${{ matrix.args }}

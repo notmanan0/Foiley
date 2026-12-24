@@ -28,6 +28,8 @@ add_library(foiley_core STATIC ${sources})
 target_include_directories(foiley_core PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(foiley_core PUBLIC Threads::Threads)
 target_compile_definitions(foiley_core PUBLIC FOILEY_VERSION="${PROJECT_VERSION}")
+# half of the time to compile goes into the standard library
+target_precompile_headers(foiley_core PRIVATE src/core/core.hpp src/core/json.hpp)
 
 # AVX2 and FMA, which processors have had since about 2013, more than halve the run time.
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
@@ -36,6 +38,8 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC" OR (MSVC AND NOT CMAKE_CX
 else()
   target_compile_options(foiley_core PUBLIC -Wall -Wextra $<$<CONFIG:Release>:-O3>
     -fno-math-errno -fno-trapping-math -fno-signed-zeros -fassociative-math)
+  # its loops are written in vectors; compilers that may reorder sums vectorise them once more, which is slower
+  set_source_files_properties(src/core/linalg.cpp PROPERTIES COMPILE_OPTIONS -fno-associative-math SKIP_PRECOMPILE_HEADERS ON)
   if(MSVC OR WIN32)
     target_compile_definitions(foiley_core PUBLIC _CRT_SECURE_NO_WARNINGS)
   endif()
@@ -86,7 +90,7 @@ if(FOILEY_TESTS)
   add_executable(foiley_tests tests/tests.cpp)
   target_link_libraries(foiley_tests PRIVATE foiley_core)
   target_compile_definitions(foiley_tests PRIVATE TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
-  foreach(group core foil viscous wing tunnel aircraft files)
+  foreach(group core foil viscous wing surface tunnel aircraft propeller files)
     add_test(NAME ${group} COMMAND foiley_tests ${group})
   endforeach()
 endif()
