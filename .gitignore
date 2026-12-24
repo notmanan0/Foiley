@@ -1,17 +1,13 @@
-/target
-/build-ref-sp
-/build-ref-dp
-/build-ref-src
-/build-ref-v2
-/xfoil-ref
-/bench/out
-/work
-/refsrc
-*.foiley.tmp
-/bench/*.log
-# Keep removed local study files out of the repository.
-/spitfire/
+/build
 __pycache__/
-/companions/*/target
-/companions/*/Cargo.lock.bak
-/crates/*/work
+# local reference sources and outputs
+/refsrc
+/xfoil-ref
+/build-ref-*
+/work
+/spitfire
+/bench
+# left over from the Rust version, up to 2.1
+/target
+/companions
+/crates

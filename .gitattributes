@@ -1,2 +1,3 @@
-tests/data/cad/pw5_fuse.stl binary
 *.bin binary
+*.xfl binary
+*.fl5 binary
