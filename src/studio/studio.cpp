@@ -17,7 +17,9 @@
 #include <thread>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 // after windows.h
 #include <commdlg.h>
@@ -397,7 +399,7 @@ void Studio::polar_tab() {
     ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 4);
     ImGui::SliderScalar("alpha", ImGuiDataType_Double, &live_alpha, &lo, &hi, "%.2f");
     if (project.foils.contains(foil)) {
-        std::string key = foil + fmt("|%g %g %g %g %g %g|%zu", live_alpha, re, mach, ncrit, xtr[0], xtr[1], now);
+        std::string key = foil + fmt("|%g %g %g %g %g %g|%d", live_alpha, re, mach, ncrit, xtr[0], xtr[1], int(now));
         if (key != live_key && !job.busy()) attempt([&] {
             live_key = key;
             PolarSettings s;

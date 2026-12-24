@@ -146,7 +146,7 @@ Polar run_polar(const Foil& foil, const PolarSettings& st, const Progress& prog)
             p.failed.push_back(v[i]);
         }
     }
-    if (!p.failed.empty()) prog.warn(fmt("%s %s: %zu of %zu points did not converge", foil.name.c_str(), st.label().c_str(), p.failed.size(), v.size()));
+    if (!p.failed.empty()) prog.warn(fmt("%s %s: %d of %d points did not converge", foil.name.c_str(), st.label().c_str(), int(p.failed.size()), int(v.size())));
     prog.set(1);
     return p;
 }
@@ -287,7 +287,7 @@ void SectionTables::prepare(const FoilMap& foils, const std::vector<Need>& needs
         Polar p = run_polar(f, s);
         if (p.points.size() < 8) s.thorough = true, s.flow.max_iter = 100, p = run_polar(f, s);
         curve.emplace(p);
-        prog.stage(fmt("section polar %zu of %zu", ++done, list.size()));
+        prog.stage(fmt("section polar %d of %d", int(++done), int(list.size())));
         prog.set(double(done) / double(list.size()));
     });
     for (auto& [k, c] : todo) curves.emplace(k, std::move(*c));

@@ -63,7 +63,7 @@ static void core() {
     check(j["b"]["c"].string() == "h\xC3\xA9\"\n\xF0\x9F\x98\x80", "JSON escapes");
     check(Json::parse(j.dump()).dump(2) == j.dump(2), "JSON round trip");
     check(Json::parse(Json(0.1 + 0.2).dump()).number(0) == 0.1 + 0.2, "JSON keeps every bit of a number");
-    for (auto s : {"[1,", "{\"a\" 1}", "[1] x", "\"abc", "", "nul", "[01x]"}) throws([&] { Json::parse(s); }, std::string("JSON ") + s);
+    for (auto s : {"[1,", "{\"a\" 1}", "[1] x", "\"abc", "", "nul", "[01x]", "[0x10]", "[+1]", "[1.2.3]", "[inf]"}) throws([&] { Json::parse(s); }, std::string("JSON ") + s);
 
     // automatic derivatives against differences
     auto f = [](auto x) { return exp(-1.3 * x) * log(x) / sqrt(x) + tanh(x) * pow(x, 1.7); };
@@ -295,6 +295,48 @@ static void wings() {
     check(cl > 0.82 * section && cl < section, fmt("maximum lift of a wing %.3f, of its section %.3f", cl, section));
 }
 
+// ---- wind tunnels ----------------------------------------------------------------------------------------------------
+
+static void tunnel() {
+    // NACA Report 530, table VI: rectangular NACA 23012 wing of 6 by 36 ft at 85.5 ft/s in the full-scale tunnel;
+    // CL, and Cm about the measured aerodynamic centre
+    const double ft = 0.3048, c = 6 * ft;
+    FoilMap f{{"23012", Foil::naca("23012")}, {"0012", Foil::naca("0012")}};
+    Plane p = wing(36 * ft, c, c, 0, "23012");
+    AeroSettings s;
+    s.ncrit = 5;
+    AeroModel m(p, f, s);
+    m.set_cog({(0.25 - 0.0191) * c, 0, 0.0887 * c});
+    const std::array<double, 3> measured[] = {{-2.6, -0.1, -0.005}, {0.3, 0.1, -0.006}, {3.1, 0.3, -0.006}, {5.8, 0.5, -0.008}, {8.4, 0.7, -0.008}};
+    std::vector<State> st;
+    for (auto& x : measured) st.push_back(at(x[0], 85.5 * ft));
+    m.prepare(st);
+    for (size_t i = 0; i < st.size(); i++) {
+        auto r = m.solve(st[i]);
+        near(r.cl, measured[i][1], 0.025, fmt("23012 wing, lift at %.1f deg", measured[i][0]));
+        near(r.cm, measured[i][2], 0.008, fmt("23012 wing, moment at %.1f deg", measured[i][0]));
+    }
+    // NACA Report 540, table V: lift slope of a 5 by 30 inch NACA 0012 wing with a round fuselage, over that of the wing
+    // alone; the wing's quarter chord lies `ahead` chords in front of the fuselage's
+    const double radius = std::sqrt(9.29 / pi) / 5, length = 20.156 / 5;
+    s.viscous = false;
+    auto cl = [&](std::optional<double> ahead) {
+        Plane q = wing(6, 1, 1, 0);
+        if (ahead) {
+            Body b;
+            for (double t : distribution(Spacing::Cosine, 24)) {
+                double y = radius * std::max(0.02, t < 0.4 ? std::sqrt(1 - sq2(1 - t / 0.4)) : 1 - sq2((t - 0.4) / 0.6));  // a guess: the report gives no ordinates
+                b.frames.push_back({t * length, 0, y, y});
+            }
+            b.position = {0.25 + *ahead - 0.25 * length, 0, 0}, q.bodies = {b};
+        }
+        return AeroModel(q, f, s).solve(at(2)).cl;
+    };
+    const double alone = cl({});
+    for (auto [ahead, slope] : {std::pair{0.64, 0.078}, {0.25, 0.079}, {0.0, 0.080}, {-0.25, 0.081}, {-0.75, 0.082}})
+        near(cl(ahead) / alone, slope / 0.077, 0.045, fmt("lift with a fuselage %.2f chords back", ahead));
+}
+
 // ---- aircraft --------------------------------------------------------------------------------------------------------
 
 static void aircraft() {
@@ -446,7 +488,7 @@ static void files() {
 }
 
 int main(int argc, char** argv) {
-    const std::pair<const char*, void (*)()> groups[] = {{"core", core}, {"foil", foil}, {"viscous", viscous}, {"wing", wings}, {"aircraft", aircraft}, {"files", files}};
+    const std::pair<const char*, void (*)()> groups[] = {{"core", core}, {"foil", foil}, {"viscous", viscous}, {"wing", wings}, {"tunnel", tunnel}, {"aircraft", aircraft}, {"files", files}};
     for (auto& [name, run] : groups) {
         bool wanted = argc < 2;
         for (int i = 1; i < argc; i++) wanted |= !std::strcmp(argv[i], name);
@@ -458,6 +500,7 @@ int main(int argc, char** argv) {
             failures++, std::printf("  FAILED %s: %s\n", name, e.what());
         }
         std::printf("%-9s %d checks, %d failed\n", name, checks - before, failures - bad);
+        std::fflush(stdout);
     }
     return failures ? 1 : 0;
 }

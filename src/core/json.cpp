@@ -94,10 +94,12 @@ struct Parser {
         } else if (s.substr(i, 4) == "null") {
             i += 4;
         } else {
-            double x = 0;
-            auto q = std::from_chars(s.data() + i, s.data() + s.size(), x);
-            if (q.ec != std::errc()) fail("expected a value");
-            i = size_t(q.ptr - s.data());
+            const size_t e = std::min(s.find_first_not_of("+-.0123456789eE", i), s.size());
+            const std::string t(s.substr(i, e - i));
+            char* end = nullptr;
+            const double x = std::strtod(t.c_str(), &end);
+            if (t.empty() || t[0] == '+' || *end) fail("expected a value");
+            i = e;
             r = x;
         }
         depth--;

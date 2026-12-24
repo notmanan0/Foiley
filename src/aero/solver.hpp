@@ -95,6 +95,7 @@ private:
     double slope2d = 0;
     double deflection(const Strip& s, const State& st) const;
     Vec3 onset(const State& s, Vec3 at) const;
+    Vec3 body_wash(size_t station, Vec3 at, Vec3 cross, double source) const;
     static Vec3 wind(const State& s);
 };
 

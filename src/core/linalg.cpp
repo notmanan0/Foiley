@@ -11,8 +11,7 @@ static void subtract_product(double* c, const double* l, const double* u, size_t
     constexpr size_t strip = 192;
     parallel_for((rows + strip - 1) / strip, [&](size_t s) {
         const size_t i0 = s * strip, m = std::min(strip, rows - i0);
-        thread_local std::vector<double> pack;
-        pack.resize((m + MR) * k);
+        std::vector<double> pack((m + MR) * k);  // not thread_local: MinGW crashes when it destroys such objects
         for (size_t i = 0; i < m; i += MR)
             for (size_t p = 0; p < k; p++)
                 for (size_t r = 0; r < MR; r++) pack[i * k + p * MR + r] = i + r < m ? l[i0 + i + r + p * ld] : 0;

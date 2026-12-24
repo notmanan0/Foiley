@@ -91,8 +91,8 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
     }
     for (size_t b = 0; b < pl.bodies.size(); b++) {
         const Body& B = pl.bodies[b];
-        Vec x = distribution(Spacing::Cosine, 40);
-        for (int i = 0; i < 40; i++) {
+        Vec x = distribution(Spacing::Cosine, 30);
+        for (int i = 0; i < 30; i++) {
             double x0 = B.frames[0].x + x[i] * B.length(), x1 = B.frames[0].x + x[i + 1] * B.length();
             BodyFrame f = B.at(0.5 * (x0 + x1));
             auto [per, ar] = B.section(f);
@@ -124,30 +124,34 @@ Vec3 AeroModel::wind(const State& s) {
     return {std::cos(a) * std::cos(b), -std::sin(b), std::sin(a) * std::cos(b)};
 }
 
+/// Velocity at a point due to one slice of a body: a doublet for the cross-flow it meets and a source for its change of area.
+Vec3 AeroModel::body_wash(size_t i, Vec3 at, Vec3 cross, double source) const {
+    const BodyStation& b = stations[i];
+    Vec3 v;
+    // the part of a wing inside a body stands for the lift that the body carries over; it feels no body
+    const double across = std::hypot(at.y - b.position.y, at.z - b.position.z);
+    if (across < b.radius && std::abs(at.x - b.position.x) < 3 * b.radius + b.length) return v;
+    const int n = 1 + int(b.length / (0.5 * b.radius + 0.002 * mac));
+    const Vec3 D = cross * (2 * b.area * b.length / n);
+    for (int k = 0; k < n; k++) {
+        const Vec3 r = at - (b.position + Vec3{b.length * ((k + 0.5) / n - 0.5), 0, 0});
+        const double d2 = r.dot(r), f = 1 / (4 * pi * d2 * std::sqrt(d2));
+        v += (r * (source / n) + D - r * (3 * D.dot(r) / d2)) * f;
+    }
+    return v;
+}
+
 /// Air velocity at a point of the turning aircraft, with the flow about the bodies and the propeller slipstreams.
 Vec3 AeroModel::onset(const State& s, Vec3 at) const {
     const Vec3 omega{-s.p, s.q, -s.r};
     auto stream = [&](Vec3 p) { return wind(s) * s.speed - omega.cross(p - in.cog); };
     Vec3 v = stream(at);
-    // bodies: sources for their thickness and doublets for the cross-flow
     for (size_t i = 0; i < stations.size(); i++) {
         const BodyStation& b = stations[i];
         const bool first = i == 0 || stations[i - 1].body != b.body, last = i + 1 == stations.size() || stations[i + 1].body != b.body;
-        const Vec3 u = stream(b.position);
         const double s0 = first ? 0 : 0.5 * (stations[i - 1].area + b.area), s1 = last ? 0 : 0.5 * (stations[i + 1].area + b.area);
-        const Vec3 cross{0, u.y, u.z};
-        const int n = 1 + int(b.length / (0.5 * b.radius + 0.002 * mac));
-        for (int k = 0; k < n; k++) {
-            Vec3 r = at - (b.position + Vec3{b.length * ((k + 0.5) / n - 0.5), 0, 0});
-            double h = std::hypot(r.y, r.z);
-            if (h < b.radius) {  // inside: as on the surface
-                double g = h > 1e-9 ? b.radius / h : 0;
-                r.y *= g, r.z = g > 0 ? r.z * g : b.radius;
-            }
-            double d2 = r.dot(r), d3 = d2 * std::sqrt(d2);
-            Vec3 D = cross * (2 * b.area * b.length / n);
-            v += r * (u.x * (s1 - s0) / n / (4 * pi * d3)) + (D - r * (3 * D.dot(r) / d2)) * (1 / (4 * pi * d3));
-        }
+        const Vec3 u = stream(b.position);
+        v += body_wash(i, at, {0, u.y, u.z}, u.x * (s1 - s0));
     }
     // propellers: actuator discs with a contracting, rotating slipstream
     for (const Propeller& p : pl.propellers) {
@@ -326,6 +330,37 @@ std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st
             }
         }
     });
+    if (nb) {
+        // the wings bend the cross-flow that the bodies meet, and the bodies answer with their doublets
+        std::vector<float> wash[2][3];
+        Vec normal_wash[2];
+        for (int c = 0; c < 2; c++) {
+            normal_wash[c].resize(n * nb);
+            for (auto& w : wash[c]) w.resize(n * nb);
+            const Vec3 unit = c ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+            parallel_for(ns, [&](size_t k) {
+                for (size_t i = k * nc; i < (k + 1) * nc; i++)
+                    for (size_t b = 0; b < nb; b++) {
+                        const Vec3 nn = (strips[k].up - strips[k].back * strips[k].slope[i % nc]).unit(), v = body_wash(b, strips[k].mid[i % nc], unit, 0);
+                        normal_wash[c][i + b * n] = body_wash(b, strips[k].control[i % nc], unit, 0).dot(nn);
+                        for (int d = 0; d < 3; d++) wash[c][d][i + b * n] = float(v[d]);
+                    }
+            });
+        }
+        parallel_for(n, [&](size_t j) {
+            double* col = &a[j * n];
+            for (size_t b = 0; b < nb; b++)
+                for (int c = 0; c < 2; c++) {
+                    const float f = out->w[c + 1][j * out->rows + n + b];
+                    for (size_t i = 0; i < n; i++) col[i] += f * normal_wash[c][i + b * n];
+                    for (int d = 0; d < 3; d++) {
+                        float* w = &out->w[d][j * out->rows];
+                        const float* q = &wash[c][d][b * n];
+                        for (size_t i = 0; i < n; i++) w[i] += f * q[i];
+                    }
+                }
+        }, 16);
+    }
     for (size_t k = 0; k < ns; k++)
         for (size_t i = 0; i < nc; i++) a[(n + k) * n + k * nc + i] = -1;
     out->lu = Lu(std::move(a), n);

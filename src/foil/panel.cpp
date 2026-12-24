@@ -216,14 +216,15 @@ PanelFoil::PanelFoil(const Vec& xb, const Vec& yb, const Paneling& p) {
     ld = n + 2;
     lu.assign(size_t(ld) * ld, 0), surf.assign(size_t(ld) * (n + 1), 0), piv.assign(ld, 0);
     g1.assign(ld, 0), g2.assign(ld, 0);
-    parallel_for(n, [&](size_t k) {
-        static thread_local Influence o;
-        int i = int(k) + 1;
-        surface_influence(i, x[i], y[i], nx[i], ny[i], o);
-        for (int j = 1; j <= n; j++) lu[i * ld + j] = o.psi_g[j], surf[j * ld + i] = -o.psi_m[j];
-        lu[i * ld + n + 1] = -1;
-        g1[i] = -y[i], g2[i] = x[i];
-    }, 8);
+    parallel_for((n + 7) / 8, [&](size_t k) {
+        Influence o;
+        for (int i = int(k) * 8 + 1; i <= std::min(n, int(k) * 8 + 8); i++) {
+            surface_influence(i, x[i], y[i], nx[i], ny[i], o);
+            for (int j = 1; j <= n; j++) lu[i * ld + j] = o.psi_g[j], surf[j * ld + i] = -o.psi_m[j];
+            lu[i * ld + n + 1] = -1;
+            g1[i] = -y[i], g2[i] = x[i];
+        }
+    });
     lu[(n + 1) * ld + 1] = lu[(n + 1) * ld + n] = 1;
     if (sharp) {
         // zero speed just inside the trailing edge, along its bisector

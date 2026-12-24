@@ -550,7 +550,9 @@ int run(std::vector<std::string> v) {
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 // after windows.h
 #include <shellapi.h>
