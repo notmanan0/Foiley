@@ -17,12 +17,12 @@ runs:
       shell: bash
       run: |
         sudo apt-get -qq update
-        sudo apt-get -qq install -y --no-install-recommends libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl1 libgl1-mesa-dri libglx-mesa0 xvfb > /dev/null
+        sudo apt-get -qq install -y --no-install-recommends libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev libgl1-mesa-dri libglx-mesa0 xvfb > /dev/null
     - name: Configure
       shell: bash
       run: |
         if [ "${{ inputs.cxx }}" = msvc ]; then
-          echo "CL=/MP" >> "$GITHUB_ENV"  # compile files in parallel
+          echo "CL=-MP" >> "$GITHUB_ENV"  # compile files in parallel
         else
           export CMAKE_GENERATOR=Ninja
           if [ -n "${{ inputs.cxx }}" ]; then export CXX=${{ inputs.cxx }}; fi

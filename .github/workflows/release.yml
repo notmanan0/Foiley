@@ -22,7 +22,7 @@ jobs:
         include:
           - { target: linux-x86_64, os: ubuntu-24.04, cxx: g++-14, args: "-DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'" }
           - { target: linux-aarch64, os: ubuntu-24.04-arm, cxx: g++-14, args: "-DCMAKE_EXE_LINKER_FLAGS='-static-libstdc++ -static-libgcc'" }
-          - { target: windows-x86_64, os: windows-latest, cxx: clang++ }  # its program is half as fast again as MSVC's
+          - { target: windows-x86_64, os: windows-2022, cxx: clang++ }  # its program is half as fast again as MSVC's
           - { target: macos-arm64, os: macos-latest }
     steps:
       - uses: actions/checkout@v7
