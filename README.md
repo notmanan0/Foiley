@@ -132,7 +132,7 @@ Limits to keep in mind:
   panels: in 6 of 4500 combinations of a sliding fin, a tail, a wing and a fuselage.
 
 Times on a 24-thread desktop, program start included: a polar of 41 points 0.05 s; an aircraft at 13 angles with
-all its section polars 0.6 s; the same without viscosity 0.03 s, with the surface method 0.2 s.
+all its section polars 0.8 s; the same without viscosity 0.06 s, with the surface method 0.4 s.
 
 ## Source
 
