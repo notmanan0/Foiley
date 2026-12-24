@@ -13,8 +13,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <set>
 #include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -23,6 +25,9 @@
 #include <windows.h>
 // after windows.h
 #include <commdlg.h>
+#else
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 using namespace foiley;
@@ -105,6 +110,59 @@ std::string file_dialog([[maybe_unused]] bool save, [[maybe_unused]] const char*
 #endif
 }
 
+/// Copies of unsaved work, one file per running window: the project's path on the first line, then the project.
+namespace recovery {
+namespace fs = std::filesystem;
+fs::path folder() {
+#ifdef _WIN32
+    const wchar_t* base = _wgetenv(L"LOCALAPPDATA");
+    return base ? fs::path(base) / L"Foiley" / L"recovery" : fs::path();
+#else
+    if (const char* x = std::getenv("XDG_STATE_HOME"); x && *x) return fs::path(x) / "foiley";
+    const char* home = std::getenv("HOME");
+    return home ? fs::path(home) / ".local/state/foiley" : fs::path();
+#endif
+}
+long self() {
+#ifdef _WIN32
+    return long(GetCurrentProcessId());
+#else
+    return long(getpid());
+#endif
+}
+bool running(long id) {
+#ifdef _WIN32
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, DWORD(id));
+    const bool alive = h && WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    if (h) CloseHandle(h);
+    return alive;
+#else
+    return kill(pid_t(id), 0) == 0;
+#endif
+}
+std::string text(const fs::path& p) {
+    auto u = p.u8string();
+    return {u.begin(), u.end()};
+}
+std::string own() { return folder().empty() ? "" : text(folder() / (std::to_string(self()) + ".recovery")); }
+/// The newest file left by a window that no longer runs.
+std::string left_over() {
+    std::error_code e;
+    fs::path best;
+    for (auto& f : fs::directory_iterator(folder(), e)) {
+        if (f.path().extension() != ".recovery") continue;
+        const long id = std::strtol(f.path().stem().string().c_str(), nullptr, 10);
+        if (id <= 0 || id == self() || running(id)) continue;
+        if (best.empty() || fs::last_write_time(f, e) > fs::last_write_time(best, e)) best = f.path();
+    }
+    return best.empty() ? "" : text(best);
+}
+void remove(const std::string& file) {
+    std::error_code e;
+    if (!file.empty()) fs::remove(fs::path(std::u8string(file.begin(), file.end())), e);
+}
+}  // namespace recovery
+
 struct Studio {
     Project project = Project::starter();
     std::string path, message, notes;
@@ -115,6 +173,46 @@ struct Studio {
     std::vector<std::string> history;
     size_t now = 0;
     std::string saved;
+
+    // unsaved work
+    std::string found, copied;       // a recovery file of an earlier run; what this run's own file holds
+    double copy_time = -1e9;
+    std::function<void()> pending;   // waits for the answer to "save the changes?"
+    bool closing = false;
+    bool dirty() const { return history[now] != saved; }
+    /// Does `f` now, or after asking what to do with unsaved changes.
+    void guard(std::function<void()> f) {
+        track_edits(true);
+        if (dirty()) pending = std::move(f);
+        else f();
+    }
+    void copy_unsaved(double time) {
+        if (!dirty()) {
+            if (!copied.empty()) recovery::remove(recovery::own()), copied.clear();
+            return;
+        }
+        if (history[now] == copied || time - copy_time < 20) return;
+        copy_time = time;
+        const std::string file = recovery::own();
+        if (file.empty()) return;
+        try {
+            std::filesystem::create_directories(recovery::folder());
+            write_file(file, path + "\n" + history[now]), copied = history[now];
+        } catch (const std::exception& e) {
+            notes = std::string("no recovery copy could be written: ") + e.what();
+        }
+    }
+    void recover() {
+        attempt([&] {
+            const std::string t = read_file(found);
+            const size_t n = t.find('\n');
+            if (n == t.npos) throw Error("the recovery file is damaged");
+            project = Project::from_json(Json::parse(std::string_view(t).substr(n + 1))), path = t.substr(0, n);
+            reset(), saved.clear(), copy_time = -1e9, copy_unsaved(0);
+            recovery::remove(found);
+        });
+        found.clear();
+    }
 
     // airfoils and polars
     std::string foil = "NACA 2412", designation = "NACA 4412";
@@ -160,9 +258,15 @@ struct Studio {
     void open(const std::string& file) {
         attempt([&] {
             const std::string low = lower(file);
-            if (low.ends_with(".foiley") || low.ends_with(".xml")) {
-                project = Project::load(file), path = low.ends_with(".xml") ? "" : file;
-                reset();
+            const bool own = low.ends_with(".foiley");
+            if (own || low.ends_with(".xml") || low.ends_with(".xfl") || low.ends_with(".fl5")) {
+                guard([this, file, own] {
+                    attempt([&] {
+                        project = Project::load(file), path = own ? file : "";
+                        reset();
+                        for (auto& n : project.notes) message += (message.empty() ? "" : "\n") + n;
+                    });
+                });
             } else if (low.ends_with(".stl")) {
                 if (project.planes.empty()) throw Error("add an aircraft first");
                 project.planes[plane].bodies.push_back(Body::from_stl(file, 1));
@@ -174,15 +278,17 @@ struct Studio {
         for (int i = 2; project.foils.contains(f.name); i++) f.name = base + fmt(" (%d)", i);
         foil = f.name, shown.insert(foil), project.foils[foil] = std::move(f);
     }
-    void save(bool as) {
+    bool save(bool as) {
+        track_edits(true);
         std::string file = path;
         if (as || file.empty()) file = file_dialog(true, "Foiley project\0*.foiley\0\0");
-        if (file.empty()) return;
+        if (file.empty()) return false;
         if (!lower(file).ends_with(".foiley")) file += ".foiley";
         attempt([&] { project.save(file), path = file, saved = project.json().dump(); });
+        return !dirty();
     }
-    void track_edits() {
-        if (ImGui::IsAnyItemActive()) return;
+    void track_edits(bool always = false) {
+        if (!always && ImGui::IsAnyItemActive()) return;
         std::string t = project.json().dump();
         if (t == history[now]) return;
         history.resize(now + 1), history.push_back(std::move(t));
@@ -945,7 +1051,7 @@ void Studio::menu() {
     }
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("New")) project = Project::starter(), path.clear(), reset();
+            if (ImGui::MenuItem("New")) guard([this] { project = Project::starter(), path.clear(), reset(); });
             open_ |= ImGui::MenuItem("Open...", "Ctrl+O"), save_ |= ImGui::MenuItem("Save", "Ctrl+S");
             if (ImGui::MenuItem("Save as...")) save(true);
             if (ImGui::BeginMenu("Export aircraft", !project.planes.empty())) {
@@ -962,7 +1068,7 @@ void Studio::menu() {
             if (ImGui::MenuItem("Redo", "Ctrl+Y", false, now + 1 < history.size())) travel(1);
             ImGui::EndMenu();
         }
-        ImGui::TextDisabled("  %s%s", path.empty() ? "unsaved project" : path.c_str(), history[now] == saved ? "" : " *");
+        ImGui::TextDisabled("  %s%s", path.empty() ? "unsaved project" : path.c_str(), dirty() ? " *" : "");
         if (job.busy()) {
             ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetFontSize() * 30);
             ImGui::ProgressBar(float(job.progress.fraction()), {ImGui::GetFontSize() * 22, 0}, (job.title + "  " + job.progress.stage()).c_str());
@@ -971,7 +1077,7 @@ void Studio::menu() {
         ImGui::EndMainMenuBar();
     }
     if (open_)
-        if (auto f = file_dialog(false, "Foiley project, xflr5 plane\0*.foiley;*.xml\0All files\0*.*\0\0"); !f.empty()) open(f);
+        if (auto f = file_dialog(false, "Projects and planes\0*.foiley;*.xfl;*.fl5;*.xml\0All files\0*.*\0\0"); !f.empty()) open(f);
     if (save_) save(false);
 }
 
@@ -1000,7 +1106,33 @@ void Studio::frame() {
         if (ImGui::Button("OK") || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_Enter)) message.clear(), ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
+    if (pending) ImGui::OpenPopup("Unsaved changes");
+    ImGui::SetNextWindowPos(v->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted(path.empty() ? "Save the changes to this project?" : ("Save the changes to " + path + "?").c_str());
+        const bool keep = ImGui::Button("Save"), drop = (ImGui::SameLine(), ImGui::Button("Don't save"));
+        ImGui::SameLine();
+        const bool back = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape);
+        if (keep || drop || back) {
+            auto f = std::exchange(pending, nullptr);
+            ImGui::CloseCurrentPopup();
+            if ((keep && save(false)) || drop) f();
+        }
+        ImGui::EndPopup();
+    }
+    if (!found.empty() && !pending) ImGui::OpenPopup("Recover");
+    ImGui::SetNextWindowPos(v->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    if (ImGui::BeginPopupModal("Recover", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Foiley was closed with unsaved work. Open the copy?");
+        if (ImGui::Button("Open it")) ImGui::CloseCurrentPopup(), recover();
+        ImGui::SameLine();
+        if (ImGui::Button("Delete it")) ImGui::CloseCurrentPopup(), recovery::remove(found), found.clear();
+        ImGui::SameLine();
+        if (ImGui::Button("Ask again next time")) ImGui::CloseCurrentPopup(), found.clear();
+        ImGui::EndPopup();
+    }
     track_edits();
+    copy_unsaved(ImGui::GetTime());
 }
 
 void look(float scale) {
@@ -1051,6 +1183,7 @@ int studio(const std::string& file, const std::string& shot, int page) {
     {
         Studio s;
         if (!file.empty()) s.open(file);
+        if (shot.empty()) s.found = recovery::left_over();
         glfwSetWindowUserPointer(window, &s);
         glfwSetDropCallback(window, [](GLFWwindow* w, int n, const char** f) {
             for (int i = 0; i < n; i++) static_cast<Studio*>(glfwGetWindowUserPointer(w))->open(f[i]);
@@ -1066,7 +1199,12 @@ int studio(const std::string& file, const std::string& shot, int page) {
             if (page == 3)
                 for (auto& q : s.project.studies) s.results.push_back(run_study(s.project.plane(q.plane), s.project.foils, q));
         }
-        for (int n = 0; !glfwWindowShouldClose(window); n++) {
+        for (int n = 0;; n++) {
+            if (glfwWindowShouldClose(window)) {
+                glfwSetWindowShouldClose(window, GLFW_FALSE);
+                s.guard([&s] { s.closing = true; });
+            }
+            if (s.closing) break;
             if (!shot.empty()) glfwPollEvents();
             else glfwWaitEventsTimeout(s.job.busy() ? 0.1 : 0.5);
             ImGui_ImplOpenGL3_NewFrame(), ImGui_ImplGlfw_NewFrame(), ImGui::NewFrame();
@@ -1083,6 +1221,7 @@ int studio(const std::string& file, const std::string& shot, int page) {
             }
             glfwSwapBuffers(window);
         }
+        if (!s.copied.empty()) recovery::remove(recovery::own());
     }
     ImGui_ImplOpenGL3_Shutdown(), ImGui_ImplGlfw_Shutdown();
     ImPlot::DestroyContext(), ImGui::DestroyContext();

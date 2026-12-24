@@ -33,7 +33,8 @@ the command line alone, with no dependencies.
 ## Use
 
 `foiley studio [project]` opens the desktop application. It edits airfoils, computes polars, edits aircraft with a live
-3D view and runs studies in the background. Files can be dropped on the window.
+3D view and runs studies in the background. Files can be dropped on the window. Unsaved work is copied every 20 seconds
+and offered again after a crash.
 
 ```
 foiley foil polar 2412 --re 1e5,1e6 --alpha=-4:14:0.5 -o polars
@@ -47,8 +48,11 @@ foiley run glider.foiley -o results                            # every study sto
 
 `foiley --help` lists every command and option.
 
-**Files.** A project is one JSON file, `.foiley`, with the airfoils, aircraft and studies. Projects of Foiley 1 and 2
-and xflr5 plane `.xml` files open directly. Airfoils are read and written as coordinate files; polars as CSV or XFoil
+**Files.** A project is one JSON file, `.foiley`, with the airfoils, aircraft and studies. Projects of Foiley 1 and 2,
+xflr5 `.xfl` and flow5 `.fl5` projects, and their plane `.xml` files open directly; `foiley convert` turns them into
+`.foiley`. From `.xfl` and `.fl5` come the airfoils, the aircraft and the plane polars as studies, without their computed
+results; what cannot be kept is listed. The readers follow the source code of both programs, but have only been tried on
+files made for the tests, not on ones that xflr5 or flow5 saved. Airfoils are read and written as coordinate files; polars as CSV or XFoil
 polar files; aircraft go out to AVL and STL, and a fuselage can come in from STL. Angles are in degrees, everything else
 in SI units.
 
@@ -81,8 +85,9 @@ The tests compare the methods with exact solutions and with wind tunnels:
 
 | case | result |
 |---|---|
+| XFOIL 6.99, four polars at Re 1e6, 0 to 8 degrees | lift, drag, moment and transition equal but for the last printed digit |
 | Karman-Trefftz sections, exact lift | within 0.004 + 0.3 % |
-| NACA 23012 wing of aspect ratio 6, NACA Report 530, -3 to 8 degrees | CL within 0.025, Cm within 0.008 |
+| NACA 23012 wing of aspect ratio 6, NACA Report 530, -3 to 8 degrees | CL within 0.021, Cm within 0.006 |
 | wing with a fuselage, NACA Report 540 | lift slope over that of the wing alone: 1.05 to 1.08, measured 1.01 to 1.06 |
 | rectangular wing of aspect ratio 2, elliptic wing, ground effect, phugoid | agree with theory |
 
@@ -107,8 +112,8 @@ all its section polars 0.6 s; the same without viscosity 0.06 s.
 | `src/cli`, `src/studio` | the two front ends |
 | `tests` | the tests; `foiley_tests wing tunnel` runs single groups |
 
-Versions up to 2.1 were written in Rust; they are in the history, at the tag `v2.1.0`. Only they read xflr5 `.xfl` and
-flow5 `.fl5` archives and STEP bodies: convert those to a `.foiley` project with 2.1.0 first.
+Versions up to 2.1 were written in Rust; they are in the history, at the tag `v2.1.0`. Only they have a surface panel
+method and read STEP bodies.
 
 ## Licence
 

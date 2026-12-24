@@ -41,7 +41,7 @@ foiley prop design --thrust N | --power W      --diameter D --speed V --rpm N --
 foiley prop run FILE.json --speed RANGE --rpm N | --motor KV,OHM,AMP0,VOLT[,GEAR] --throttle T   -o FILE.csv
 
 foiley new FILE.foiley                         a project with an example aircraft
-foiley convert FILE OUT.foiley                 older projects and plane XML to the current format
+foiley convert FILE OUT.foiley                 older projects, xflr5 .xfl, flow5 .fl5 and plane .xml
 foiley run PROJECT [STUDY...] [-o DIRECTORY]   the studies stored in a project
 foiley studio [PROJECT]                        the desktop application (--shot FILE.bmp --page 0..3 writes a picture)
 
@@ -541,7 +541,9 @@ int run(std::vector<std::string> v) {
     else if (group == "new") Project::starter().save(a.rest(1)[0]);
     else if (group == "convert") {
         auto f = a.rest(2);
-        Project::load(f[0]).save(f[1]);
+        const Project p = Project::load(f[0]);
+        for (auto& n : p.notes) std::printf("%s\n", n.c_str());
+        p.save(f[1]);
     } else throw Error("unknown command '" + group + "'; 'foiley help' lists them");
     return 0;
 }

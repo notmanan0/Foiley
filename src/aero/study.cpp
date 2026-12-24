@@ -426,21 +426,26 @@ Project Project::from_json(const Json& j) {
     }
     for (const Json& q : j["planes"].items()) p.planes.push_back(Plane::from_json(q));
     for (const Json& q : j["studies"].items()) p.studies.push_back(study_from_json(q));
-    if (j["format"].number(0) < 5)  // older versions put control surfaces between sections whose foils have a hinge
-        for (Plane& a : p.planes)
-            for (Wing& w : a.wings) {
-                const std::string control = w.kind == WingKind::Main ? "aileron" : w.kind == WingKind::Elevator ? "elevator" : w.kind == WingKind::Fin ? "rudder" : "flap";
-                for (size_t i = 0; i + 1 < w.sections.size(); i++) {
-                    auto x = p.foils.find(w.foil(i, false)), y = p.foils.find(w.foil(i + 1, false));
-                    if (x != p.foils.end() && y != p.foils.end() && x->second.hinge && y->second.hinge)
-                        w.flaps.push_back({control, w.sections[i].y, w.sections[i + 1].y, x->second.hinge->first, 1, w.kind == WingKind::Main});
-                }
-            }
+    if (j["format"].number(0) < 5) p.controls_from_hinges();
     return p;
+}
+
+void Project::controls_from_hinges() {
+    for (Plane& a : planes)
+        for (Wing& w : a.wings) {
+            const std::string control = w.kind == WingKind::Main ? "aileron" : w.kind == WingKind::Elevator ? "elevator" : w.kind == WingKind::Fin ? "rudder" : "flap";
+            for (size_t i = 0; i + 1 < w.sections.size(); i++) {
+                auto x = foils.find(w.foil(i, false)), y = foils.find(w.foil(i + 1, false));
+                if (x != foils.end() && y != foils.end() && x->second.hinge && y->second.hinge)
+                    w.flaps.push_back({control, w.sections[i].y, w.sections[i + 1].y, x->second.hinge->first, 1, w.kind == WingKind::Main});
+            }
+        }
 }
 
 Project Project::load(const std::string& path) {
     std::string t = read_file(path);
+    if (lower(path).ends_with(".xfl")) return read_xfl(t);
+    if (lower(path).ends_with(".fl5")) return read_fl5(t);
     if (lower(path).ends_with(".xml")) {
         Project p;
         p.planes.push_back(Plane::from_xml(t));

@@ -1,6 +1,7 @@
 #include "aero/plane.hpp"
 
 #include <cstring>
+#include <ranges>
 #include <set>
 
 namespace foiley {
@@ -16,6 +17,8 @@ const std::string& Wing::foil(size_t i, bool port) const {
     return port && !s.foil_left.empty() ? s.foil_left : s.foil;
 }
 Vec3 Wing::to_plane(Vec3 p) const { return p.rotated(X, rx * rad).rotated(Y, ry * rad).rotated(Z, rz * rad); }
+
+void Wing::make_left_half() { two_sided = false, left_half = true, rz += ry, ry = 0; }
 
 Frame Wing::frame(double y, bool port) const {
     const size_t n = sections.size();
@@ -127,6 +130,60 @@ Body Body::from_points(std::string name, const std::vector<std::array<Vec3, 3>>&
     return b;
 }
 
+Body Body::from_nurbs(std::string name, Vec3 position, std::vector<std::vector<Vec3>> frames, int du, int dv) {
+    std::erase_if(frames, [](auto& f) { return f.empty() || !std::ranges::all_of(f, [](Vec3 p) { return std::isfinite(p.x + p.y + p.z); }); });
+    std::ranges::stable_sort(frames, {}, [](auto& f) { return f[0].x; });
+    if (frames.size() < 2) throw Error("'" + name + "' needs two frames");
+    // basis functions over clamped uniform knots
+    auto basis = [](int count, int degree, double t) {
+        degree = std::clamp(degree, 1, count - 1);
+        const int spans = count - degree;
+        auto knot = [&](int k) { return double(std::clamp(k - degree, 0, spans)) / spans; };
+        const int span = std::min(int(t * spans), spans - 1) + degree;
+        Vec n(size_t(count), 0.0), b(size_t(degree) + 1, 0.0);
+        b[0] = 1;
+        for (int d = 1; d <= degree; d++)
+            for (int k = d; k >= 0; k--) {
+                const int i = span - d + k;  // b[k] belongs to the control point i
+                double v = 0;
+                if (k > 0) v += b[size_t(k - 1)] * (t - knot(i)) / (knot(i + d) - knot(i));
+                if (k < d) v += b[size_t(k)] * (knot(i + d + 1) - t) / (knot(i + d + 1) - knot(i + 1));
+                b[size_t(k)] = v;
+            }
+        for (int k = 0; k <= degree; k++) n[size_t(span - degree + k)] = b[size_t(k)];
+        return n;
+    };
+    size_t points = frames[0].size();
+    for (auto& f : frames) points = std::max(points, f.size());
+    for (auto& f : frames) f.resize(points, f.back());  // a nose is often a single point
+    Body b;
+    b.name = std::move(name), b.position = position;
+    b.exponent = du <= 1 && dv <= 1 && points > 3 ? 4 : 2;
+    const Vec at = du <= 1 ? Vec{} : distribution(Spacing::Cosine, 24);
+    auto add = [&](const Vec& nu) {
+        BodyFrame f;
+        double lo = 1e30, hi = -1e30;
+        for (int k = 0; k <= 32; k++) {
+            const Vec nv = points < 2 ? Vec{1} : basis(int(points), dv, k / 32.0);
+            Vec3 p;
+            for (size_t i = 0; i < frames.size(); i++)
+                if (nu[i] != 0)
+                    for (size_t j = 0; j < points; j++) p += frames[i][j] * (nu[i] * nv[j]);
+            f.x = p.x, f.half_width = std::max(f.half_width, std::abs(p.y)), lo = std::min(lo, p.z), hi = std::max(hi, p.z);
+        }
+        f.z = 0.5 * (lo + hi), f.half_height = 0.5 * (hi - lo);
+        if (b.frames.empty() || f.x > b.frames.back().x + 1e-9) b.frames.push_back(f);
+    };
+    if (at.empty())
+        for (size_t i = 0; i < frames.size(); i++) {
+            Vec nu(frames.size(), 0.0);
+            nu[i] = 1, add(nu);
+        }
+    for (double t : at) add(basis(int(frames.size()), du, t));
+    if (b.frames.size() < 2) throw Error("'" + b.name + "' has no length");
+    return b;
+}
+
 Body Body::from_stl(const std::string& path, double scale) {
     std::string s = read_file(path);
     std::vector<std::array<Vec3, 3>> tris;
@@ -150,6 +207,23 @@ Body Body::from_stl(const std::string& path, double scale) {
     size_t a = path.find_last_of("/\\"), b = path.rfind('.');
     a = a == path.npos ? 0 : a + 1;
     return from_points(path.substr(a, b == path.npos || b < a ? path.npos : b - a), tris);
+}
+
+void Plane::add_fin(Wing fin, bool pair, bool symmetric) {
+    fin.rx = -90;
+    if (symmetric) return fin.two_sided = true, wings.push_back(std::move(fin));
+    Wing right = fin;
+    right.two_sided = false, right.rx = 90, right.rz = -fin.ry, right.ry = 0;
+    fin.make_left_half();
+    if (pair) {
+        for (Wing* w : {&fin, &right}) {
+            w->mass *= 0.5;
+            for (auto& m : w->point_masses) m.mass *= 0.5;
+        }
+        fin.position.y = -right.position.y, fin.name += " (left)", right.name += " (right)";
+    }
+    wings.push_back(std::move(fin));
+    if (pair) wings.push_back(std::move(right));
 }
 
 void Plane::check(const FoilMap& foils) const {
@@ -301,6 +375,14 @@ Json Plane::json() const {
     return Json::Object{{"name", name}, {"description", description}, {"wings", ws}, {"bodies", bs}, {"propellers", ps}, {"point_masses", masses(point_masses)}};
 }
 
+static Body from_nurbs_or_empty(std::vector<std::vector<Vec3>> frames, int du, int dv) {
+    try {
+        return Body::from_nurbs("", {}, std::move(frames), du, dv);
+    } catch (const Error&) {
+        return {};
+    }
+}
+
 Plane Plane::from_json(const Json& j) {
     Plane p;
     p.name = j["name"].string("Plane"), p.description = j["description"].string();
@@ -338,14 +420,12 @@ Plane Plane::from_json(const Json& j) {
             for (const Json& k : q["triangles"].items()) t.push_back({k.items().at(0).point(), k.items().at(1).point(), k.items().at(2).point()});
             b = Body::from_points("Fuselage", t);
         } else if (!q["nurbs"].is_null()) {
+            std::vector<std::vector<Vec3>> frames;
             for (const Json& f : q["nurbs"]["frames"].items()) {
-                double lo = 1e30, hi = -1e30, wide = 0;
-                for (const Json& k : f["points"].items()) {
-                    Vec3 v = k.point();
-                    lo = std::min(lo, v.z), hi = std::max(hi, v.z), wide = std::max(wide, std::abs(v.y));
-                }
-                if (hi >= lo) b.frames.push_back({f["x"].number(0), 0.5 * (lo + hi), wide, 0.5 * (hi - lo)});
+                auto& r = frames.emplace_back();
+                for (const Json& k : f["points"].items()) r.push_back(k.point()), r.back().x = f["x"].number(0);
             }
+            b = from_nurbs_or_empty(std::move(frames), q["nurbs"]["degree_u"].integer(3), q["nurbs"]["degree_v"].integer(3));
         } else {
             for (const Json& f : q["frames"].items()) b.frames.push_back({f["x"].number(0), f["z"].number(0), f["half_width"].number(0), f["half_height"].number(0)});
         }
@@ -423,16 +503,22 @@ struct Xml {
 }  // namespace
 
 Plane Plane::from_xml(const std::string& text) {
-    Xml doc = Xml::parse(text);
+    const Xml doc = Xml::parse(text);
     const Xml* x = doc.deep("plane");
+    if (!x) x = doc.deep("wing") && !doc.children.empty() ? &doc.children.back() : nullptr;  // a file of one wing
     if (!x) throw Error("the XML file holds no plane");
+    const bool flow5 = doc.find("xflplane") != nullptr;
     double L = 1, M = 1;
-    if (auto* u = doc.deep("units")) L = u->num("length_unit_to_meter", 1), M = u->num("mass_unit_to_kg", 1);
+    if (auto* u = doc.deep("units")) {
+        // flow5 writes the same factor under the opposite name
+        L = u->num("meter_to_length_unit", u->num("length_unit_to_meter", 1)), M = u->num("kg_to_mass_unit", u->num("mass_unit_to_kg", 1));
+        if (!(L > 0 && M > 0)) throw Error("XML: the unit factors must be positive");
+    }
     auto mass_list = [&](const Xml* n, std::vector<PointMass>& out) {
         if (!n) return 0.0;
         for (auto& c : n->children)
             if (c.tag == "point_mass") out.push_back({c.str("tag"), c.num("mass") * M, c.point("coordinates") * L});
-        return n->num("volume_mass") * M;
+        return n->num("volume_mass", n->num("mass") * M);  // the volume mass is in kg whatever the unit
     };
     Plane p;
     p.name = x->str("name", "Plane"), p.description = x->str("description");
@@ -440,39 +526,46 @@ Plane Plane::from_xml(const std::string& text) {
     for (auto& c : x->children) {
         if (c.tag == "wing") {
             Wing w;
-            std::string type = lower(c.str("type"));
-            bool fin = c.flag("isfin") || type == "fin";
-            w.kind = fin ? WingKind::Fin : type == "elevator" ? WingKind::Elevator : type == "mainwing" ? WingKind::Main : WingKind::Other;
+            const std::string type = lower(c.str("type"));
+            w.kind = type == "fin" ? WingKind::Fin : type == "elevator" ? WingKind::Elevator : type == "mainwing" ? WingKind::Main : WingKind::Other;
             w.name = c.str("name", "Wing"), w.position = c.point("position") * L, w.ry = c.num("tilt_angle");
             w.mass = mass_list(c.find("inertia"), w.point_masses);
-            if (fin) w.rx = 90, w.two_sided = c.flag("issymfin");
-            bool same = c.flag("symetric", true);
+            auto file = [](std::string f) { return f.ends_with(".dat") ? f.substr(0, f.size() - 4) : f; };
             if (auto* ss = c.find("sections"))
                 for (auto& s : ss->children)
                     if (s.tag == "section") {
-                        std::string r = s.str("right_side_foilname"), l = s.str("left_side_foilname");
-                        w.sections.push_back({s.num("y_position") * L, s.num("chord") * L, s.num("xoffset") * L, s.num("dihedral"), s.num("twist"), r, same || l == r ? "" : l});
+                        std::string l = file(s.str("left_side_foilname", s.str("left_side_foil_file"))), r = file(s.str("right_side_foilname", s.str("right_side_foil_file")));
+                        if (r.empty()) r = l;
+                        w.sections.push_back({s.num("y_position") * L, s.num("chord") * L, s.num("xoffset") * L, s.num("dihedral"), s.num("twist"), r, l == r ? "" : l});
                     }
-            p.wings.push_back(w);
-            if (fin && c.flag("isdoublefin")) w.position.y = -w.position.y, w.name += " 2", p.wings.push_back(w);
+            if (flow5) {
+                w.rx = c.num("rx_angle"), w.ry = c.num("ry_angle");
+                if (!c.flag("two_sided", true)) w.make_left_half();
+                p.wings.push_back(w);
+            } else if (c.flag("isfin", w.kind == WingKind::Fin)) {
+                w.kind = WingKind::Fin, p.add_fin(w, c.flag("isdoublefin"), c.flag("issymfin"));
+            } else p.wings.push_back(w);
         } else if (c.tag == "body") {
-            Body b;
-            b.name = c.str("name", "Fuselage"), b.position = c.point("position") * L;
+            const Vec3 at = c.point("position") * L;
             std::vector<PointMass> extra;
-            b.mass = mass_list(c.find("inertia"), extra);
-            for (auto& m : extra) m.position += b.position, p.point_masses.push_back(m);
-            for (auto& f : c.children) {
+            const double mass = mass_list(c.find("inertia"), extra);
+            for (auto& m : extra) m.position += at, p.point_masses.push_back(m);
+            const Xml& surface = c.find("nurbs") ? *c.find("nurbs") : c;
+            std::vector<std::vector<Vec3>> frames;
+            for (auto& f : surface.children) {
                 if (f.tag != "frame") continue;
-                double px = 0, lo = 1e30, hi = -1e30, wide = 0;
-                for (auto& q : f.children) {
-                    if (q.tag != "point") continue;
-                    auto t = split(q.text, ", \t");
-                    if (t.size() < 3) continue;
-                    double y = std::strtod(t[1].c_str(), nullptr) * L, z = std::strtod(t[2].c_str(), nullptr) * L;
-                    px = std::strtod(t[0].c_str(), nullptr) * L, lo = std::min(lo, z), hi = std::max(hi, z), wide = std::max(wide, std::abs(y));
-                }
-                if (hi >= lo) b.frames.push_back({px, 0.5 * (lo + hi), wide, 0.5 * (hi - lo)});
+                auto& r = frames.emplace_back();
+                for (auto& q : f.children)
+                    if (auto t = split(q.text, ", \t\r\n"); q.tag == "point" && t.size() >= 3)
+                        r.push_back(Vec3{std::strtod(t[0].c_str(), nullptr), std::abs(std::strtod(t[1].c_str(), nullptr)), std::strtod(t[2].c_str(), nullptr)} * L);
+                const bool placed = std::ranges::any_of(r, [](Vec3 q) { return q.x != 0; });
+                const double fx = placed ? r[0].x : f.point("position").x * L;
+                for (Vec3& q : r) q.x = fx;
             }
+            const bool flat = lower(c.str("type")).find("flat") != std::string::npos;
+            const int du = int(c.num("x_degree", surface.num("u_degree", 3))), dv = int(c.num("hoop_degree", surface.num("v_degree", 3)));
+            Body b = from_nurbs_or_empty(std::move(frames), flat ? 1 : du, flat ? 1 : dv);
+            b.name = c.str("name", "Fuselage"), b.position = at, b.mass = mass;
             if (b.frames.size() >= 2) p.bodies.push_back(b);
         }
     }

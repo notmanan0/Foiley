@@ -49,6 +49,8 @@ struct Wing {
     /// The frame at developed span position y.
     Frame frame(double y, bool port) const;
     Vec3 to_plane(Vec3 p) const;
+    /// Builds the port half only, turned about z by the tilt, as xflr5 and flow5 do with one-sided wings.
+    void make_left_half();
     double span(bool projected = false) const;
     double area(bool projected = false) const;
     double mac() const;
@@ -72,6 +74,8 @@ struct Body {
     double wetted_area() const;
     Vec3 surface(double x, double angle) const;
     static Body from_stl(const std::string& path, double scale);
+    /// From the control points of a NURBS surface, frame by frame along x, as xflr5 and flow5 store bodies.
+    static Body from_nurbs(std::string name, Vec3 position, std::vector<std::vector<Vec3>> frames, int degree_x, int degree_round);
     static Body from_points(std::string name, const std::vector<std::array<Vec3, 3>>& triangles);
 };
 
@@ -99,6 +103,8 @@ struct Plane {
 
     void check(const FoilMap& foils) const;
     const Wing& main_wing() const;
+    /// Adds an xflr5 fin: one, a pair at -y and +y that shares the mass, or one above and below the plane.
+    void add_fin(Wing fin, bool pair, bool symmetric);
     std::vector<std::string> controls() const;
     Inertia inertia(const FoilMap& foils) const;
     static Plane glider(const std::string& wing_foil, const std::string& tail_foil);

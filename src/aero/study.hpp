@@ -67,15 +67,20 @@ struct Project {
     FoilMap foils;
     std::vector<Plane> planes;
     std::vector<Study> studies;
+    std::vector<std::string> notes;  // what an import changed or left out; not saved
 
     const Plane& plane(const std::string& name) const;
     Json json() const;
     void save(const std::string& path) const { write_file(path, json().dump(1) + "\n"); }
-    /// Reads every version of the format, and xflr5 plane XML. Results of older versions are left out: they are quick to run again.
+    /// Control surfaces between sections whose foils both have a hinge, as older files define them.
+    void controls_from_hinges();
+    /// Reads every version of the format, xflr5 .xfl and flow5 .fl5 projects, and their plane XML. Results of older versions are left out: they are quick to run again.
     static Project load(const std::string& path);
     static Project from_json(const Json& j);
     static Project starter();
 };
+Project read_xfl(std::string_view bytes);
+Project read_fl5(std::string_view bytes);
 Json to_json(const Study& s);
 Study study_from_json(const Json& j);
 

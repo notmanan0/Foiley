@@ -142,6 +142,25 @@ static void foil() {
 
 static void viscous() {
     PolarSettings s;
+    // polars of XFOIL 6.99, digit for digit but for the last one
+    for (auto [file, foil, top, bottom, wake] : {std::tuple{"n0012", "0012", 9.0, 9.0, 1.0}, {"n23012", "23012", 9.0, 9.0, 1.0}, {"n2412_split", "2412", 5.0, 11.0, 1.0}, {"n2412_wake", "2412", 9.0, 9.0, 2.5}}) {
+        s.flow = {}, s.flow.ncrit = top, s.flow.ncrit_bot = bottom, s.flow.wake_length = wake, s.values = range(0, 8, 2);
+        const Polar p = run_polar(Foil::naca(foil), s);
+        size_t rows = 0;
+        for (auto& l : split(read_file(std::string(TEST_DATA "/xfoil/") + file + ".pol"), "\r\n")) {
+            auto w = split(l, " ");
+            if (w.size() != 9 || !std::isdigit(w[0][0])) continue;
+            Vec v;
+            for (auto& x : w) v.push_back(std::strtod(x.c_str(), nullptr));
+            if (rows >= p.points.size()) break;
+            const auto& q = p.points[rows++];
+            const std::string id = fmt("XFOIL %s at %g deg: ", file, v[0]);
+            near(q.alpha, v[0], 1e-9, id + "angle"), near(q.cl, v[1], 2e-4, id + "lift"), near(q.cd, v[2], 1.6e-5, id + "drag"), near(q.cm, v[4], 2e-4, id + "moment");
+            near(q.xtr_top, v[5], 2e-4, id + "upper transition"), near(q.xtr_bot, v[6], 2e-4, id + "lower transition");
+        }
+        check(rows == 5, std::string("all points of ") + file);
+    }
+    s = {};
     s.flow.re = 1e6;
     // a very thin section with a tripped, or a wholly laminar, layer is close to a flat plate
     const Foil thin = Foil::naca("0003");
@@ -485,6 +504,54 @@ static void files() {
     check(b.length() > 1, "STL read back");
     throws([] { Project::from_json(Json::parse("{}")); }, "a file that is not a project");
     throws([] { study_from_json(Json::parse(R"({"alfa": 1})")); }, "a misspelt setting");
+    // projects of xflr5 and flow5
+    auto x5 = Project::load(data + "/import/xflr5_all.xfl");
+    const Plane& xp = x5.planes.at(0);
+    check(x5.planes.size() == 1 && xp.name == "Glider" && x5.foils.size() == 2 && xp.wings.size() == 4 && xp.bodies.size() == 1, "xflr5 project: aircraft and foils");
+    near(xp.wings[0].ry, 1.5, 1e-12, "xflr5 incidence"), near(xp.wings[0].sections[1].chord, 0.15, 1e-12, "xflr5 chord"), near(xp.wings[1].position.x, 0.9, 1e-12, "xflr5 tail position");
+    {   // the two fins mirror each other and stand up
+        const Frame a = xp.wings[2].frame(0.2, true), b = xp.wings[3].frame(0.2, false);
+        near(a.le.y, -b.le.y, 1e-12, "xflr5 fins, y"), near(a.le.z, b.le.z, 1e-12, "xflr5 fins, z"), near(a.le.z, 0.2, 1e-12, "xflr5 fins stand up"), near(a.le.y, -0.15, 1e-12, "left fin");
+    }
+    near(xp.bodies[0].length(), 0.9, 1e-9, "xflr5 body length"), near(xp.inertia(x5.foils).mass, 0.5 + 0.05 + 0.03 + 0.3 + 0.6 + 3 * 0.05, 1e-9, "xflr5 mass");
+    auto xs = Project::load(data + "/import/xflr5_polar.xfl").studies;
+    check(xs.size() == 1 && xs[0].level && xs[0].aero.viscous, "xflr5 fixed-lift polar"), near(xs.at(0).state.speed, 12, 1e-12, "xflr5 polar speed"), near(xs[0].aero.extra_cda, 0.005, 1e-12, "xflr5 extra drag");
+    near(xs[0].mass, 1.1, 1e-12, "xflr5 polar mass"), near(xs[0].cog.value().x, 0.08, 1e-12, "xflr5 polar CoG"), near(atmosphere(xs[0].altitude).rho, 1.2, 1e-3, "xflr5 air density");
+    auto f5 = Project::load(data + "/import/flow5_all.fl5");
+    const Plane& fp = f5.planes.at(0);
+    check(fp.name == "Flow plane" && fp.wings.size() == 2 && fp.wings[1].kind == WingKind::Fin && fp.bodies.size() == 1, "flow5 project: aircraft");
+    near(fp.wings[0].ry, 2, 1e-12, "flow5 incidence"), check(fp.wings[1].frame(0.3, true).le.z > 0.29, "flow5 fin stands up"), near(fp.bodies[0].position.x, -0.25, 1e-12, "flow5 body");
+    check(Project::load(data + "/import/flow5_polar.fl5").studies.size() == 1, "flow5 plane polar");
+    // damaged files end in an error, never in a crash
+    for (auto name : {"xflr5_all.xfl", "xflr5_polar.xfl", "flow5_all.fl5", "flow5_polar.fl5"}) {
+        const std::string whole = read_file(data + "/import/" + name);
+        const bool flow5 = name[0] == 'f';
+        auto read_it = [&](std::string_view b) {
+            try {
+                (void)(flow5 ? read_fl5(b) : read_xfl(b));
+            } catch (const Error&) {
+            }
+        };
+        for (size_t n = 0; n < whole.size(); n += 5) read_it(std::string_view(whole).substr(0, n));
+        uint32_t seed = 1;
+        for (int k = 0; k < 1500; k++) {
+            std::string b = whole;
+            for (int j = 0; j < 1 + k % 3; j++) seed = seed * 1664525 + 1013904223, b[seed % b.size()] = char(seed >> 24);
+            read_it(b);
+        }
+    }
+    // a NURBS body stays inside the net of its control points: this one is a parabola of half the width
+    const std::vector<Vec3> net{{0, 0, 0.1}, {0, 0.1, 0}, {0, 0, -0.1}};
+    auto far = net;
+    for (Vec3& q : far) q.x = 1;
+    const Body tube = Body::from_nurbs("tube", {}, {net, far}, 1, 2);
+    near(tube.frames[0].half_height, 0.1, 1e-12, "NURBS body height"), near(tube.frames[0].half_width, 0.05, 1e-12, "NURBS body width"), near(tube.length(), 1, 1e-12, "NURBS body length");
+    // flow5's plane XML keeps its angles
+    const Plane fx = Plane::from_xml("<xflplane><Units><meter_to_length_unit>0.001</meter_to_length_unit></Units><Plane><Name>P</Name><wing><Name>W</Name><Type>MAINWING</Type><Rx_angle>0</Rx_angle>"
+                                     "<Ry_angle>3</Ry_angle><Two_sided>true</Two_sided><Sections><Section><y_position>0</y_position><Chord>200</Chord><Left_Side_FoilName>A</Left_Side_FoilName></Section>"
+                                     "<Section><y_position>1000</y_position><Chord>100</Chord><Left_Side_FoilName>A</Left_Side_FoilName></Section></Sections></wing></Plane></xflplane>");
+    near(fx.wings.at(0).ry, 3, 1e-12, "flow5 XML incidence"), near(fx.wings[0].span(), 2, 1e-12, "flow5 XML units"), check(fx.wings[0].sections[0].foil == "A", "flow5 XML foil");
+
     throws([&] { Project::load(data + "/none.foiley"); }, "a missing file");
     std::filesystem::remove(tmp);
 }
