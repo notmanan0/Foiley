@@ -9,7 +9,7 @@
 using namespace foiley;
 
 #ifdef FOILEY_STUDIO
-int studio(const std::string& file);
+int studio(const std::string& file, const std::string& shot, int page);
 #endif
 
 namespace {
@@ -43,7 +43,7 @@ foiley prop run FILE.json --speed RANGE --rpm N | --motor KV,OHM,AMP0,VOLT[,GEAR
 foiley new FILE.foiley                         a project with an example aircraft
 foiley convert FILE OUT.foiley                 older projects and plane XML to the current format
 foiley run PROJECT [STUDY...] [-o DIRECTORY]   the studies stored in a project
-foiley studio [PROJECT]                        the desktop application
+foiley studio [PROJECT]                        the desktop application (--shot FILE.bmp --page 0..3 writes a picture)
 
 FOIL is a NACA designation ("2412", "23012", "0012-64", "64(2)-415", "2412 closed TE") or a coordinate file.
 RANGE is FROM:TO:STEP or a comma-separated list. --threads N limits the processor cores.
@@ -516,7 +516,11 @@ int run(std::vector<std::string> v) {
     if (v[0] == "--version" || v[0] == "version") return std::printf("foiley %s\n", FOILEY_VERSION), 0;
     if (v[0] == "studio" || (v.size() == 1 && lower(v[0]).ends_with(".foiley"))) {
 #ifdef FOILEY_STUDIO
-        return studio(v[0] != "studio" ? v[0] : v.size() > 1 ? v[1] : "");
+        Args a(std::vector<std::string>(v.begin() + (v[0] == "studio"), v.end()));
+        const std::string shot = a.text("--shot").value_or("");
+        const int page = int(a.num("--page", 0));
+        auto f = a.rest();
+        return studio(f.empty() ? "" : f[0], shot, page);
 #else
         throw Error("this build has no desktop application (configure with -DFOILEY_STUDIO=ON)");
 #endif
