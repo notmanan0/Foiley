@@ -445,6 +445,33 @@ std::string StudyResult::summary() const {
         if (mass > 0) s += fmt(" (level flight at %.2f m/s)", std::sqrt(2 * mass * g0 / (atmosphere(study.altitude).rho * area * std::max(top->cl, 1e-6))));
         s += "\n";
     }
+    // the largest moment about each hinge
+    std::vector<std::pair<Point::Hinge, const StudyPoint*>> hinges;
+    for (auto& p : points)
+        for (auto& h : p.hinges) {
+            auto at = std::ranges::find_if(hinges, [&](auto& o) { return o.first.control == h.control; });
+            if (at == hinges.end()) hinges.push_back({h, &p});
+            else if (std::abs(h.moment) > std::abs(at->first.moment)) *at = {h, &p};
+        }
+    for (auto& [h, p] : hinges) s += fmt("largest hinge moment of the %s %.4g N m at alpha %.2f, %.2f m/s\n", h.control.c_str(), h.moment, p->state.alpha, p->state.speed);
+    const StudyPoint* bent = nullptr;
+    double far = 0;
+    for (auto& p : points)
+        if (p.bent)
+            for (auto& w : p.bent->wings)
+                for (auto& b : w.bend)
+                    if (!b.move.empty() && b.move.back().norm() >= far) far = b.move.back().norm(), bent = &p;
+    if (bent) {
+        double turn = 0;
+        for (auto& w : bent->bent->wings)
+            for (auto& b : w.bend)
+                if (!b.turn.empty() && std::abs(b.turn.back().y) > std::abs(turn)) turn = b.turn.back().y;
+        s += fmt("a wing tip moves by up to %.4g m and twists by %.3g deg, at %.2f m/s", far, turn / rad, bent->state.speed);
+        double least = 1e30;
+        for (auto& p : points)
+            if (p.divergence > 0) least = std::min(least, p.divergence);
+        s += least < 1e30 ? fmt("; the wings would diverge near %.4g m/s\n", least) : "; no divergence\n";
+    }
     if (sink) s += fmt("lowest sink rate %.3f m/s at %.2f m/s\n", sink->sink(), sink->state.speed);
     if (!failed.empty()) {
         s += "no solution at";
@@ -464,7 +491,7 @@ Json to_json(const Study& s) {
     Json j = Json::Object{{"name", s.name}, {"plane", s.plane}, {"vary", varies[int(s.vary)]}, {"values", s.values}, {"speed", s.state.speed}, {"alpha", s.state.alpha},
                           {"beta", s.state.beta}, {"p", s.state.p}, {"q", s.state.q}, {"r", s.state.r}, {"controls", controls}, {"level", s.level}, {"trim", s.trim},
                           {"power", s.power}, {"stability", s.stability}, {"throttle", s.state.throttle}, {"technology", s.aero.technology}, {"surface", s.aero.surface}, {"viscous", s.aero.viscous}, {"ncrit", s.aero.ncrit}, {"xtr_top", s.aero.xtr_top}, {"xtr_bot", s.aero.xtr_bot},
-                          {"height", s.aero.height}, {"extra_cda", s.aero.extra_cda}, {"strips", s.aero.strips}, {"chordwise", s.aero.chordwise},
+                          {"height", s.aero.height}, {"extra_cda", s.aero.extra_cda}, {"seal", s.aero.seal}, {"strips", s.aero.strips}, {"chordwise", s.aero.chordwise},
                           {"altitude", s.altitude}, {"mass", s.mass}};
     if (s.vary == Vary::Control) j.set("control", s.control);
     if (s.cog) j.set("cog", *s.cog);
@@ -474,7 +501,7 @@ Json to_json(const Study& s) {
 Study study_from_json(const Json& j) {
     Study s;
     static const std::vector<std::string> keys{"name", "plane", "vary", "values", "range", "speed", "alpha", "beta", "p", "q", "r", "controls", "level", "trim", "power", "throttle", "technology", "stability", "surface", "viscous", "ncrit",
-                                               "xtr_top", "xtr_bot", "height", "extra_cda", "strips", "chordwise", "altitude", "mass", "control", "cog"};
+                                               "xtr_top", "xtr_bot", "height", "extra_cda", "seal", "strips", "chordwise", "altitude", "mass", "control", "cog"};
     for (auto& [k, v] : j.members())
         if (std::find(keys.begin(), keys.end(), k) == keys.end()) throw Error("study: unknown setting '" + k + "'");
     s.name = j["name"].string(s.name), s.plane = j["plane"].string();
@@ -489,7 +516,7 @@ Study study_from_json(const Json& j) {
     for (auto& [c, x] : j["controls"].members()) s.state.controls[c] = x.number(0);
     s.level = j["level"].boolean(false), s.trim = j["trim"].string(), s.power = j["power"].boolean(false), s.state.throttle = j["throttle"].number(1), s.aero.technology = j["technology"].number(0.90), s.stability = j["stability"].boolean(false);
     s.aero.surface = j["surface"].boolean(false), s.aero.viscous = j["viscous"].boolean(true), s.aero.ncrit = j["ncrit"].number(9), s.aero.xtr_top = j["xtr_top"].number(1), s.aero.xtr_bot = j["xtr_bot"].number(1);
-    s.aero.height = j["height"].number(0), s.aero.extra_cda = j["extra_cda"].number(0);
+    s.aero.height = j["height"].number(0), s.aero.extra_cda = j["extra_cda"].number(0), s.aero.seal = std::clamp(j["seal"].number(s.aero.seal), 0.0, 0.3);
     s.aero.strips = std::clamp(j["strips"].integer(s.aero.strips), 3, 200), s.aero.chordwise = std::clamp(j["chordwise"].integer(s.aero.chordwise), 1, 40);
     s.altitude = j["altitude"].number(0), s.mass = j["mass"].number(0);
     if (!j["cog"].is_null()) s.cog = j["cog"].point();

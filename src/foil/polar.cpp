@@ -516,7 +516,7 @@ void SectionTables::prepare(const FoilMap& foils, const std::vector<Need>& needs
         for (int m = k.mach; !curve; m--) {  // where shocks end the boundary-layer solution, the polar of a lower Mach number stands in
             s.flow.mach = machs[m], s.flow.max_iter = 50, s.thorough = false;
             Polar p = run_polar(f.foil, s, {}, f.panels);
-            if (p.points.size() < 8) s.thorough = true, s.flow.max_iter = 100, p = run_polar(f.foil, s, {}, f.panels);
+            if (p.points.size() < 8 && machs[m] < 0.65) s.thorough = true, s.flow.max_iter = 100, p = run_polar(f.foil, s, {}, f.panels);
             if (p.points.size() >= 8 || m <= 4) curve.emplace(p);
         }
         prog.stage(fmt("section polar %d of %d", int(++done), int(list.size())));

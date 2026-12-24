@@ -7,6 +7,10 @@
 
 namespace foiley {
 
+/// The kinds of flap as files and the command line name them.
+std::string flap_name(FlapKind k);
+FlapKind flap_kind(const std::string& name);
+
 struct Section {
     double y = 0, chord = 0.2, offset = 0;  // y along the developed span; offset of the leading edge
     double dihedral = 0, twist = 0;         // dihedral outboard of the section; twist about its quarter chord

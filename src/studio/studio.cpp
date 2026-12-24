@@ -241,11 +241,16 @@ struct Studio {
     bool view_skin = false;
     int point = 0;
     std::string respond;
+    Flight flight;
+    std::vector<ControlInput> fly_inputs{{"elevator", -2, 1, 0.5}};
+    double fly_speed = 0, fly_time = 8;
+    std::string show;  // the tab of the results to bring to the front
+    int front(const char* tab_) const { return show == tab_ ? int(ImGuiTabItemFlags_SetSelected) : 0; }
 
     Studio() { reset(); }
     void reset() {
         history = {project.json().dump()}, now = 0, saved = history[0];
-        plane = wing = study = 0, polars.clear(), results.clear(), tables = std::make_shared<SectionTables>(), view_key.clear(), live_key.clear();
+        plane = wing = study = 0, polars.clear(), results.clear(), flight = {}, fly_speed = 0, tables = std::make_shared<SectionTables>(), view_key.clear(), live_key.clear();
         foil = project.foils.empty() ? "" : project.foils.begin()->first, shown = {foil};
     }
     template <class F>
@@ -312,6 +317,7 @@ struct Studio {
     void studies();
     void draw_view(ImVec2 size);
     void study_results(const StudyResult& r);
+    void flight_tab(const StudyResult& r);
     FlowConditions flow() const {
         FlowConditions c;
         c.re = re, c.mach = mach, c.ncrit = ncrit, c.xtr_top = xtr[0], c.xtr_bot = xtr[1];
@@ -753,14 +759,32 @@ void Studio::aircraft() {
             s.y += 0.5 * (s.y - w.sections.front().y), w.sections.push_back(s);
         }
         ImGui::TextUnformatted("Control surfaces");
-        g = rows("flaps", w.flaps, {"control", "from m", "to m", "hinge x/c", "gain", "opposite"}, [](Flap& f) {
+        g = rows("flaps", w.flaps, {"control", "type", "from m", "to m", "hinge x/c", "gain", "opposite"}, [](Flap& f) {
             ImGui::TableNextColumn(), text("##c", f.control, 1000);
+            ImGui::TableNextColumn(), ImGui::SetNextItemWidth(-1);
+            if (int k = int(f.kind); ImGui::Combo("##k", &k, "plain\0split\0slotted\0Fowler\0")) f.kind = FlapKind(k);
             cell("##a", f.from), cell("##b", f.to), cell("##h", f.hinge), cell("##g", f.gain);
             ImGui::TableNextColumn(), ImGui::Checkbox("##d", &f.differential);
         });
         ImGui::SetItemTooltip("hinge 0 turns the whole surface; opposite: ailerons");
         if (g >= 0) w.flaps.erase(w.flaps.begin() + g);
         if (ImGui::SmallButton("Add control surface")) w.flaps.push_back({"flap", w.sections.front().y, w.sections.back().y, 0.75, 1, false});
+        if (ImGui::TreeNode("Stiffness")) {
+            ImGui::TextDisabled("Of the wing at each section, in N m2; 0 in all of them: rigid. Studies then find the loaded shape.");
+            if (ImGui::BeginTable("stiff", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame)) {
+                for (auto h : {"y m", "bending EI", "torsion GJ"}) ImGui::TableSetupColumn(h);
+                ImGui::TableHeadersRow();
+                for (size_t i = 0; i < w.sections.size(); i++) {
+                    ImGui::PushID(int(i));
+                    ImGui::TableNextColumn(), ImGui::Text("%.4g", w.sections[i].y);
+                    cell("##ei", w.sections[i].ei), cell("##gj", w.sections[i].gj);
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            number("elastic axis, share of the chord", w.elastic_axis, "%.3g", 50);
+            ImGui::TreePop();
+        }
         ImGui::PopID();
     }
     ImGui::SeparatorText("Bodies");
@@ -794,10 +818,29 @@ void Studio::aircraft() {
     if (ImGui::SmallButton("From STL"))
         if (auto f = file_dialog(false, "STL surface\0*.stl\0\0"); !f.empty()) open(f);
     ImGui::SeparatorText("Propellers");
-    int g = rows("props", p.propellers, {"x m", "y m", "z m", "diameter", "thrust N", "rpm"}, [](Propeller& q) {
-        cell("##x", q.position.x), cell("##y", q.position.y), cell("##z", q.position.z), cell("##d", q.diameter), cell("##t", q.thrust), cell("##r", q.rpm);
+    int g = rows("props", p.propellers, {"x m", "y m", "z m", "diameter", "thrust N", "rpm", "up deg", "right deg"}, [](Propeller& q) {
+        cell("##x", q.position.x), cell("##y", q.position.y), cell("##z", q.position.z);
+        if (q.rotor) ImGui::TableNextColumn(), ImGui::Text("%.4g", q.diameter), ImGui::TableNextColumn(), ImGui::TextUnformatted("of blades");
+        else cell("##d", q.diameter), cell("##t", q.thrust);
+        cell("##r", q.rpm), cell("##u", q.pitch), cell("##s", q.yaw);
     });
+    ImGui::SetItemTooltip("up and right: tilt of the thrust line. Blades of 'foiley prop design' make the thrust follow the speed and the rpm");
     if (g >= 0) p.propellers.erase(p.propellers.begin() + g);
+    for (size_t i = 0; i < p.propellers.size(); i++) {
+        Propeller& q = p.propellers[i];
+        ImGui::PushID(int(i) + 2000);
+        if (q.rotor) {
+            ImGui::Text("%d: %s, %d blades", int(i + 1), q.rotor->name.c_str(), q.rotor->blades), ImGui::SameLine();
+            if (ImGui::SmallButton("Remove blades")) q.rotor.reset();
+        } else if (ImGui::SmallButton(fmt("Blades of propeller %d from a file", int(i + 1)).c_str()))
+            if (auto f = file_dialog(false, "Propeller\0*.json\0\0"); !f.empty()) attempt([&] {
+                Rotor r = Rotor::from_json(Json::parse(read_file(f)));
+                for (auto& s : r.stations)
+                    if (!project.foils.contains(s.foil)) project.foils[s.foil] = Foil::find(s.foil);
+                q.diameter = r.diameter, q.rpm = q.rpm > 0 ? q.rpm : 8000, q.rotor = std::move(r);
+            });
+        ImGui::PopID();
+    }
     if (ImGui::SmallButton("Add propeller")) p.propellers.push_back({"Propeller", {-0.3, 0, 0}, 0.25, 2, 6000, 0.75, true, 0, 0, {}});
     ImGui::SeparatorText("Masses");
     mass_table("masses", p.point_masses);
@@ -836,6 +879,63 @@ void Studio::aircraft() {
 
 // ---- studies ---------------------------------------------------------------------------------------------------------
 
+void Studio::flight_tab(const StudyResult& r) {
+    ImGui::TextDisabled("Flies the aircraft of this study from level flight at one speed, with all its section polars.");
+    std::vector<std::string> controls;
+    for (auto& p : project.planes)
+        if (p.name == r.study.plane) controls = p.controls();
+    controls.push_back("throttle");
+    if (fly_speed <= 0) fly_speed = r.points[size_t(point)].state.speed;
+    number("speed m/s", fly_speed, "%.4g", 60), ImGui::SameLine(), number("duration s", fly_time, "%.4g", 60);
+    const int g = rows("inputs", fly_inputs, {"control", "deg", "at s", "for s"}, [&](ControlInput& c) {
+        ImGui::TableNextColumn(), choose("##c", c.control, controls, [&](auto& n) { return ImGui::Selectable(n.c_str()) && (c.control = n, true); }, 1000);
+        cell("##a", c.amount), cell("##s", c.start), cell("##h", c.hold);
+    });
+    ImGui::SetItemTooltip("added to the trimmed setting; for 0 s: it stays. The throttle counts as a share, not in degrees");
+    if (g >= 0) fly_inputs.erase(fly_inputs.begin() + g);
+    if (ImGui::SmallButton("Add input")) fly_inputs.push_back({controls.front(), -2, 1, 0.5});
+    ImGui::SameLine();
+    ImGui::BeginDisabled(job.busy());
+    if (ImGui::Button("Fly")) attempt([&] {
+        Study s = r.study;
+        s.vary = Vary::Speed, s.values = {fly_speed}, s.level = true;
+        const Plane& pl = project.plane(s.plane);
+        s.power = !pl.propellers.empty();
+        if (s.trim.empty() && std::ranges::find(controls, "elevator") != controls.end()) s.trim = "elevator";
+        job.start("Flight", [this, pl, f = project.foils, s, in = fly_inputs, t = fly_time](const Progress& g) -> std::function<void()> {
+            auto w = std::make_shared<Flight>(run_flight(pl, f, s, in, t, g));
+            return [this, w] { flight = std::move(*w); };
+        });
+    });
+    ImGui::EndDisabled();
+    if (flight.path.empty()) return;
+    ImGui::SameLine();
+    if (ImGui::Button("Export path"))
+        if (auto f = file_dialog(true, "Table\0*.csv\0\0"); !f.empty()) attempt([&] { write_file(f, flight.csv()); });
+    if (!flight.note.empty()) ImGui::TextWrapped("%s", flight.note.c_str());
+    using M = Flight::Moment;
+    struct Curve {
+        const char* name;
+        double (*f)(const M&);
+    };
+    static const std::pair<const char*, std::vector<Curve>> plots[] = {
+        {"Attitude, deg", {{"pitch", [](const M& m) { return m.pitch; }}, {"bank", [](const M& m) { return m.bank; }}, {"heading", [](const M& m) { return m.heading; }}}},
+        {"Flow angles, deg", {{"alpha", [](const M& m) { return m.state.alpha; }}, {"beta", [](const M& m) { return m.state.beta; }}}},
+        {"Speed, m/s, and load factor", {{"speed", [](const M& m) { return m.state.speed; }}, {"load factor", [](const M& m) { return m.load_factor; }}}},
+        {"Height and way to the east, m", {{"height", [](const M& m) { return -m.position.z; }}, {"east", [](const M& m) { return m.position.y; }}}}};
+    ImVec2 size = tile(2, 2);
+    for (int i = 0; i < 4; i++) {
+        if (i % 2) ImGui::SameLine();
+        if (!plot(plots[i].first, "s", "", size)) continue;
+        for (auto& c : plots[i].second) {
+            Vec x, y;
+            for (auto& m : flight.path) x.push_back(m.t), y.push_back(c.f(m));
+            line(c.name, x, y);
+        }
+        ImPlot::EndPlot();
+    }
+}
+
 void Studio::study_results(const StudyResult& r) {
     if (r.points.empty()) return ImGui::TextUnformatted("no point could be solved");
     point = std::clamp(point, 0, int(r.points.size()) - 1);
@@ -853,15 +953,31 @@ void Studio::study_results(const StudyResult& r) {
                 {"Drag force", "speed m/s", "N", [](const StudyPoint& p) { return p.state.speed; }, [](const StudyPoint& p) { return p.drag; }},
                 {"Sink rate", "speed m/s", "m/s", [](const StudyPoint& p) { return p.state.speed; }, [](const StudyPoint& p) { return -p.sink(); }},
             };
-            ImVec2 s = tile(3, 2);
-            for (int i = 0; i < 6; i++) {
-                if (i % 3) ImGui::SameLine();
-                if (!plot(axes[i].title, axes[i].x, axes[i].y, s, i ? ImPlotFlags_NoLegend : 0)) continue;
+            ImVec2 s = tile(4, 2);
+            for (int i = 0; i < 8; i++) {
+                if (i % 4) ImGui::SameLine();
+                if (i == 3 || i == 7) {  // of the study that is shown, for each control surface; and where the power goes
+                    if (!plot(i == 3 ? "Hinge moments" : "Thrust and power", r.study.vary == Vary::Speed ? "speed m/s" : "alpha", i == 3 ? "N m" : "N, W", s)) continue;
+                    std::map<std::string, std::pair<Vec, Vec>> curves;
+                    for (auto& k : r.points) {
+                        const double x = r.study.vary == Vary::Speed ? k.state.speed : k.state.alpha;
+                        auto put = [&](const std::string& n, double y) { curves[n].first.push_back(x), curves[n].second.push_back(y); };
+                        if (i == 3)
+                            for (auto& h : k.hinges) put(h.control + (h.port ? ", port" : ""), h.moment);
+                        else if (k.thrust.norm() > 0) put("thrust N", k.thrust.norm()), put("drag N", k.drag), put("shaft power W", k.shaft_power);
+                        else put("drag N", k.drag), put("drag power W", k.drag * k.state.speed);
+                    }
+                    for (auto& [n, c] : curves) line(n, c.first, c.second);
+                    ImPlot::EndPlot();
+                    continue;
+                }
+                const int a = i < 3 ? i : i - 1;
+                if (!plot(axes[a].title, axes[a].x, axes[a].y, s, i ? ImPlotFlags_NoLegend : 0)) continue;
                 for (int c = 0; auto& q : results) {
                     ImPlot::SetNextLineStyle(ImPlot::GetColormapColor(c++));  // the same colour in every plot
                     Vec x, y;
                     for (auto& k : q.points)
-                        if (i < 4 || (k.cl > 0.02 && (q.study.level || q.study.vary == Vary::Speed))) x.push_back(axes[i].fx(k)), y.push_back(axes[i].fy(k));
+                        if (a < 4 || (k.cl > 0.02 && (q.study.level || q.study.vary == Vary::Speed))) x.push_back(axes[a].fx(k)), y.push_back(axes[a].fy(k));
                     line(q.study.name, x, y, true);
                 }
                 ImPlot::EndPlot();
@@ -899,6 +1015,35 @@ void Studio::study_results(const StudyResult& r) {
                 }
                 ImPlot::EndPlot();
             }
+            ImGui::EndTabItem();
+        }
+        if (std::ranges::any_of(r.points, [](auto& k) { return k.bent != nullptr; }) && ImGui::BeginTabItem("Loaded shape", nullptr, front("Loaded shape"))) {
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 20);
+            const StudyPoint& p = r.points[size_t(point)];
+            ImGui::SliderInt("point", &point, 0, int(r.points.size()) - 1, fmt("alpha %.2f, %.2f m/s", p.state.alpha, p.state.speed).c_str());
+            if (p.divergence > 0) ImGui::Text("the wings would diverge near %.4g m/s", p.divergence);
+            ImVec2 size = tile(2, 1);
+            for (int i = 0; i < 2 && p.bent; i++) {
+                if (i) ImGui::SameLine();
+                if (!plot(i ? "Twist by the loads" : "Movement by the loads", "y m", i ? "deg, nose up" : "m, upwards", size)) continue;
+                for (auto& w : p.bent->wings) {
+                    if (!w.flexible()) continue;
+                    Vec x, y;
+                    for (bool port : {true, false}) {
+                        const Bend& b = w.bend[port];
+                        for (size_t k = 0; k < b.y.size(); k++) {
+                            const size_t q = port ? b.y.size() - 1 - k : k;
+                            x.push_back(port ? -b.y[q] : b.y[q]), y.push_back(i ? b.turn[q].y / rad : b.move[q].z);
+                        }
+                    }
+                    line(w.name, x, y);
+                }
+                ImPlot::EndPlot();
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Flight", nullptr, front("Flight"))) {
+            flight_tab(r);
             ImGui::EndTabItem();
         }
         if (r.study.stability && ImGui::BeginTabItem("Stability")) {
@@ -1008,6 +1153,8 @@ void Studio::studies() {
         return ImGui::Selectable(c.c_str()) && (s.trim = c, true);
     });
     ImGui::Checkbox("stability and flight modes", &s.stability);
+    ImGui::Checkbox("the throttle makes thrust equal to drag", &s.power);
+    if (!s.power) number("throttle", s.state.throttle, "%.3g", 50), ImGui::SetItemTooltip("share of the propellers' rpm, or of a thrust that is given");
     for (auto& c : controls)
         if (c != s.trim && !(s.vary == Vary::Control && c == s.control)) {
             double v = s.state.controls.contains(c) ? s.state.controls[c] : 0;
@@ -1019,6 +1166,13 @@ void Studio::studies() {
     ImGui::Checkbox("viscous (section polars)", &s.aero.viscous);
     ImGui::Checkbox("panels on the real surface", &s.aero.surface);
     ImGui::SetItemTooltip("slower than the vortex lattice; includes the thickness of wings and bodies");
+    if (s.aero.surface) {
+        double gap = 100 * s.aero.seal;
+        if (number("close gaps up to, % of the chord", gap, "%.3g", 50)) s.aero.seal = std::clamp(gap / 100, 0.0, 0.3);
+        ImGui::SetItemTooltip("a wing or fin that ends this close to a body or another wing is extended until it meets it");
+    }
+    number("section technology for shock drag", s.aero.technology, "%.3g", 50);
+    ImGui::SetItemTooltip("Korn's factor: 0.87 for NACA 6-series, 0.90 usual, 0.95 supercritical; 0 leaves shock drag out");
     number("Ncrit", s.aero.ncrit), number("extra drag area m2", s.aero.extra_cda), number("mass kg (0: from the parts)", s.mass);
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
     ImGui::InputInt("strips per side", &s.aero.strips), s.aero.strips = std::clamp(s.aero.strips, 3, 100);
@@ -1203,13 +1357,20 @@ int studio(const std::string& file, const std::string& shot, int page) {
         });
         ImGui_ImplGlfw_InitForOpenGL(window, true), ImGui_ImplOpenGL3_Init("#version 150");
         if (!shot.empty()) {
-            s.select_tab = page == 4 ? 2 : page, s.view_skin = page == 4;  // 4: the aircraft with pressures
+            s.select_tab = page == 4 ? 2 : std::min(page, 3), s.view_skin = page == 4;  // 4: the aircraft with pressures; 5: a flight; 6: bent wings
             if (page == 1)
                 for (double re : {2e5, 5e5}) {
                     PolarSettings p;
                     p.flow.re = re, p.values = range(-6, 16, 0.5), s.polars.push_back(run_polar(s.project.foils.begin()->second, p));
                 }
-            if (page == 3)
+            if (page == 5) s.show = "Flight";
+            if (page == 6) s.show = "Loaded shape";
+            if (page == 5 && !s.project.studies.empty()) {
+                Study q = s.project.studies[0];
+                q.vary = Vary::Speed, q.values = {14}, q.level = true, q.trim = "elevator", q.power = !s.project.plane(q.plane).propellers.empty();
+                s.flight = run_flight(s.project.plane(q.plane), s.project.foils, q, s.fly_inputs, 8), s.fly_speed = 14;
+            }
+            if (page == 3 || page > 4)
                 for (auto& q : s.project.studies) s.results.push_back(run_study(s.project.plane(q.plane), s.project.foils, q));
         }
         for (int n = 0;; n++) {

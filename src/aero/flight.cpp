@@ -57,12 +57,15 @@ Flight fly(const AeroModel& m, const State& trim, double mass, const std::vector
     // the delay of the downwash: loads that follow dw/dt, about the trimmed state
     const double zw = linear.z_wdot, mw = linear.m_wdot;
     std::shared_ptr<const AeroModel::Influence> last;
+    std::array<double, 3> seen{};
     Flight out;
     Point p;
     State s;
     auto rate = [&](const Now& n, double t) {
         s = state(n, t);
-        last = m.influence(s, last.get(), 2e-3);
+        // the wake's direction matters little: it follows in steps of a twentieth of a degree
+        const std::array<double, 3> now{s.alpha, s.beta, 200 * std::log(s.speed)};
+        if (!last || std::max({std::abs(now[0] - seen[0]), std::abs(now[1] - seen[1]), std::abs(now[2] - seen[2])}) > 0.05) last = m.influence(s, last.get(), 2e-3), seen = now;
         p = m.solve(s, last.get());
         const Vec3 F = turn(p.force), G = n.body({0, 0, mass * g0});
         Vec3 M = turn(p.moment);
@@ -81,13 +84,13 @@ Flight fly(const AeroModel& m, const State& trim, double mass, const std::vector
     };
     double fastest = 1;
     for (auto& k : linear.modes) fastest = std::max(fastest, std::abs(k.value));
-    const int sub = std::max(1, int(std::ceil(output_step * fastest / 0.25))), steps = int(std::lround(duration / output_step));
+    const int sub = std::max(1, int(std::ceil(output_step * fastest / 0.8))), steps = int(std::lround(duration / output_step));
     const double h = output_step / sub;
     for (int k = 0; k <= steps; k++) {
         prog.check();
         prog.set(double(k) / std::max(steps, 1));
         for (int j = 0; j < sub; j++) {
-            const double t = (k * sub + j) * h;
+            const double t = (k * sub + j + 0.5) * h;  // the controls stay as they are during a step
             const Now a = rate(x, t);
             if (j == 0) {
                 Flight::Moment q;
@@ -102,8 +105,9 @@ Flight fly(const AeroModel& m, const State& trim, double mass, const std::vector
                     return out;
                 }
             }
-            const Now b = rate(x.plus(a, h / 2), t + h / 2);
-            x = x.plus(b, h);
+            const Now b = rate(x.plus(a, h / 2), t), c = rate(x.plus(b, h / 2), t), d = rate(x.plus(c, h), t);
+            auto mean = [&](auto Now::*k) { return (a.*k + b.*k * 2 + c.*k * 2 + d.*k) / 6; };
+            x = x.plus({mean(&Now::v), mean(&Now::w), mean(&Now::at), mean(&Now::q0), mean(&Now::q1), mean(&Now::q2), mean(&Now::q3)}, h);
         }
     }
     return out;

@@ -248,6 +248,7 @@ void Plane::check(const FoilMap& foils) const {
         for (size_t i = 0; i < w.sections.size(); i++) {
             const Section& s = w.sections[i];
             need(s.chord > 0 && std::isfinite(s.chord + s.y + s.offset + s.twist + s.dihedral), fmt("wing '%s' section %d: bad number", w.name.c_str(), int(i + 1)));
+            need(s.ei >= 0 && s.gj >= 0, fmt("wing '%s' section %d: a stiffness cannot be negative", w.name.c_str(), int(i + 1)));
             need(i == 0 || s.y >= w.sections[i - 1].y, "wing '" + w.name + "': sections must run outwards");
             for (bool port : {false, true}) need(foils.contains(w.foil(i, port)), "unknown foil '" + w.foil(i, port) + "' on wing '" + w.name + "'");
         }
@@ -258,7 +259,12 @@ void Plane::check(const FoilMap& foils) const {
         need(b.frames.size() >= 2 && b.exponent > 0.5, "body '" + b.name + "' needs at least two frames");
         for (size_t i = 1; i < b.frames.size(); i++) need(b.frames[i].x >= b.frames[i - 1].x, "body '" + b.name + "': frames must run aft");
     }
-    for (const Propeller& p : propellers) need(p.diameter > 0, "propeller '" + p.name + "' has no diameter");
+    for (const Propeller& p : propellers) {
+        need(p.diameter > 0, "propeller '" + p.name + "' has no diameter");
+        if (!p.rotor) continue;
+        need(p.rotor->stations.size() >= 2 && p.rpm > 0, "propeller '" + p.name + "' needs blades and a positive rpm");
+        for (auto& s : p.rotor->stations) need(foils.contains(s.foil), "unknown foil '" + s.foil + "' on propeller '" + p.name + "'");
+    }
 }
 
 const Wing& Plane::main_wing() const {
@@ -350,7 +356,8 @@ Plane Plane::glider(const std::string& wf, const std::string& tf) {
 
 static const char* kinds[] = {"Main", "Elevator", "Fin", "Other"};
 static const char* flap_kinds[] = {"plain", "split", "slotted", "fowler"};
-static FlapKind flap_kind(const std::string& s) {
+std::string flap_name(FlapKind k) { return flap_kinds[int(k)]; }
+FlapKind flap_kind(const std::string& s) {
     for (int k = 0; k < 4; k++)
         if (s == flap_kinds[k]) return FlapKind(k);
     throw Error("a flap is plain, split, slotted or fowler, not '" + s + "'");

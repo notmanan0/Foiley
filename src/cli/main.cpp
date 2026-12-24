@@ -34,8 +34,16 @@ foiley plane run FILE                          one study; FILE is a .foiley proj
     --plane NAME  --alpha RANGE | --beta RANGE | --speed-sweep RANGE | --sweep CONTROL=RANGE
     --speed V  --at-alpha A  --at-beta B  --set CONTROL=DEG,...  --level  --trim CONTROL  --stability
     --inviscid  --ncrit N  --altitude H  --height H  --mass M  --cog X,Y,Z  --extra-cda A  --strips N  --chordwise N
+    --technology K    of the sections in Korn's relation for shock drag: 0.90, supercritical 0.95, 0 leaves shocks out
+    --power-balance   the throttle makes the thrust equal to the drag    --throttle T   share of the propellers' rpm or thrust
     --surface  --pressures FILE.csv|FILE.vtk    panels on the real surface instead of a vortex lattice, and their pressures
+    --seal SHARE      with --surface: closes gaps up to this share of the chord between a wing's end and another part (0.03)
     --strips-out FILE.csv  --respond CONTROL=DEG[:HOLD]  --json FILE  -o FILE.csv
+foiley plane fly FILE --speed V                flies the aircraft from trimmed level flight; -o FILE.csv has the path
+    --input CONTROL=DEG[@START][:HOLD] ...  --duration T   and the options of plane run; the control may be the throttle
+foiley plane set FILE [-o PROJECT]             changes the aircraft; run and fly take the same options without saving them
+    --flap CONTROL=plain|split|slotted|fowler   --stiffness WING=EI,GJ[,EI,GJ at the tip]  in N m2   --elastic-axis WING=X
+    --propeller FILE.json --at X,Y,Z --rpm N    a propeller of 'prop design'   --tilt PITCH,YAW  of its thrust line
 foiley plane fuselage FILE STL --scale K --mass M --at X,Y,Z -o PROJECT   adds a body from an STL surface
 foiley plane export FILE --avl FILE --stl FILE
 foiley prop design --thrust N | --power W      --diameter D --speed V --rpm N --blades B --foil FOIL --cl ROOT,TIP -o FILE.json
@@ -44,7 +52,7 @@ foiley prop run FILE.json --speed RANGE --rpm N | --motor KV,OHM,AMP0,VOLT[,GEAR
 foiley new FILE.foiley                         a project with an example aircraft
 foiley convert FILE OUT.foiley                 older projects, xflr5 .xfl, flow5 .fl5 and plane .xml
 foiley run PROJECT [STUDY...] [-o DIRECTORY]   the studies stored in a project
-foiley studio [PROJECT]                        the desktop application (--shot FILE.bmp --page 0..4 writes a picture)
+foiley studio [PROJECT]                        the desktop application (--shot FILE.bmp --page 0..6 writes a picture)
 
 FOIL is a NACA designation ("2412", "23012", "0012-64", "64(2)-415", "2412 closed TE") or a coordinate file.
 RANGE is FROM:TO:STEP or a comma-separated list. --threads N limits the processor cores.
@@ -309,12 +317,14 @@ void print_stability(const Stability& s, double mac) {
 }
 
 void report(const StudyResult& r) {
+    const bool pushed = std::ranges::any_of(r.points, [](auto& p) { return p.thrust.norm() > 0; });
     std::printf("%8s %7s %8s %9s %9s %8s %8s %8s %7s", "alpha", "beta", "V m/s", "CL", "CD", "CDi", "Cm", "L/D", "sink");
     for (auto& [c, v] : r.points.empty() ? std::map<std::string, double>{} : r.points[0].state.controls) std::printf(" %9.9s", c.c_str());
-    std::printf("\n");
+    std::printf("%s\n", pushed ? "  thrust N  power W throttle" : "");
     for (auto& p : r.points) {
         std::printf("%8.3f %7.2f %8.3f %9.4f %9.5f %8.5f %8.4f %8.2f %7.3f", p.state.alpha, p.state.beta, p.state.speed, p.cl, p.cd, p.cdi, p.cm, p.cd > 0 ? p.cl / p.cd : 0.0, p.sink());
         for (auto& [c, v] : p.state.controls) std::printf(" %9.3f", v);
+        if (pushed) std::printf(" %9.3f %8.1f %8.3f", p.thrust.norm(), p.shaft_power, p.state.throttle);
         std::printf("%s%s\n", p.stalled ? "  stalled" : "", p.converged ? "" : "  approximate");
     }
     std::fputs(r.summary().c_str(), stdout);
@@ -326,11 +336,11 @@ void report(const StudyResult& r) {
 }
 
 std::string strips_csv(const StudyResult& r, const Plane& plane) {
-    std::string s = "alpha,beta,speed,wing,side,y,chord,re,cl,cl_max,cd,cm,alpha_effective,downwash,xtr_top,xtr_bot,stalled\n";
+    std::string s = "alpha,beta,speed,wing,side,y,chord,re,cl,cl_max,cd,cm,alpha_effective,downwash,xtr_top,xtr_bot,stalled,cd_wave,hinge_Nm\n";
     for (auto& p : r.points)
         for (auto& k : p.strips)
-            s += fmt("%.3f,%.3f,%.3f,%s,%s,%.5f,%.5f,%.0f,%.5f,%.4f,%.6f,%.5f,%.4f,%.4f,%.4f,%.4f,%d\n", p.state.alpha, p.state.beta, p.state.speed, plane.wings[size_t(k.wing)].name.c_str(),
-                     k.port ? "port" : "starboard", k.y, k.chord, k.re, k.cl, k.cl_max, k.cd, k.cm, k.alpha, k.downwash, k.xtr_top, k.xtr_bot, k.stalled);
+            s += fmt("%.3f,%.3f,%.3f,%s,%s,%.5f,%.5f,%.0f,%.5f,%.4f,%.6f,%.5f,%.4f,%.4f,%.4f,%.4f,%d,%.6f,%.5g\n", p.state.alpha, p.state.beta, p.state.speed, plane.wings[size_t(k.wing)].name.c_str(),
+                     k.port ? "port" : "starboard", k.y, k.chord, k.re, k.cl, k.cl_max, k.cd, k.cm, k.alpha, k.downwash, k.xtr_top, k.xtr_bot, k.stalled, k.cdw, k.hinge);
     return s;
 }
 
@@ -338,22 +348,30 @@ std::string strips_csv(const StudyResult& r, const Plane& plane) {
 std::string pressures(const StudyResult& r, const Plane& plane, const FoilMap& foils, bool vtk) {
     AeroSettings s = r.study.aero;
     s.air = atmosphere(r.study.altitude);
-    const AeroModel m(plane, foils, s);
-    std::vector<size_t> shown;
-    for (size_t i = 0; i < m.skin().size(); i++)
-        if (!m.skin()[i].hidden) shown.push_back(i);
+    // flexible wings have another shape at every point
+    auto model = [&](const StudyPoint& p) { return AeroModel(p.bent ? *p.bent : plane, foils, s); };
+    auto visible = [](const AeroModel& m) {
+        std::vector<size_t> shown;
+        for (size_t i = 0; i < m.skin().size(); i++)
+            if (!m.skin()[i].hidden) shown.push_back(i);
+        return shown;
+    };
     std::string t;
     if (!vtk) {
         t = "alpha,beta,speed,part,x,y,z,nx,ny,nz,area,cp\n";
-        for (auto& p : r.points)
-            for (size_t i : shown) {
+        for (auto& p : r.points) {
+            const AeroModel m = model(p);
+            for (size_t i : visible(m)) {
                 const auto& k = m.skin()[i];
                 t += fmt("%.3f,%.3f,%.3f,%s,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f,%.6g,%.5f\n", p.state.alpha, p.state.beta, p.state.speed, m.part(i).c_str(), k.centre.x, k.centre.y, k.centre.z, k.normal.x, k.normal.y,
                          k.normal.z, k.area, double(p.cp[i]));
             }
+        }
         return t;
     }
     if (r.points.size() != 1) throw Error("a .vtk file holds one point; this study has " + std::to_string(r.points.size()));
+    const AeroModel m = model(r.points[0]);
+    const auto shown = visible(m);
     const int n = int(shown.size());
     t = fmt("# vtk DataFile Version 3.0\n%s, alpha %.3f\nASCII\nDATASET POLYDATA\nPOINTS %d double\n", stem(plane.name).c_str(), r.points[0].state.alpha, 4 * n);
     for (size_t i : shown)
@@ -372,6 +390,10 @@ Json result_json(const StudyResult& r) {
         for (auto& [n, v] : p.state.controls) c.emplace_back(n, v);
         Json j = Json::Object{{"alpha", p.state.alpha}, {"beta", p.state.beta}, {"speed", p.state.speed}, {"controls", c}, {"CL", p.cl}, {"CD", p.cd}, {"CDi", p.cdi}, {"CDv", p.cdv}, {"CDbody", p.cdp},
                               {"CY", p.cy}, {"Cl", p.cr}, {"Cm", p.cm}, {"Cn", p.cn}, {"lift", p.lift}, {"drag", p.drag}, {"x_cp", p.x_cp}, {"efficiency", p.efficiency}, {"stalled", p.stalled}, {"converged", p.converged}};
+        Json::Array hinges;
+        for (auto& h : p.hinges) hinges.push_back(Json::Object{{"control", h.control}, {"wing", h.wing}, {"port", h.port}, {"moment", h.moment}});
+        j.set("CDwave", p.cdw), j.set("hinge_moments", hinges), j.set("thrust", p.thrust.norm()), j.set("shaft_power", p.shaft_power), j.set("throttle", p.state.throttle);
+        if (p.bent) j.set("divergence_speed", p.divergence);
         if (p.stability) {
             Json::Object d;
             Json::Array m;
@@ -382,6 +404,68 @@ Json result_json(const StudyResult& r) {
         pts.push_back(j);
     }
     return Json::Object{{"study", to_json(r.study)}, {"mass", r.mass}, {"cog", r.cog}, {"area", r.area}, {"span", r.span}, {"mac", r.mac}, {"points", pts}, {"failed", r.failed}};
+}
+
+/// Takes the options that change the aircraft itself; says whether there were any.
+bool change_plane(Args& a, Project& project, const std::string& name) {
+    auto wing_of = [&](Plane& p, const std::string& n) -> Wing& {
+        for (auto& w : p.wings)
+            if (lower(w.name) == lower(n)) return w;
+        throw Error("the aircraft has no wing '" + n + "'");
+    };
+    project.plane(name);
+    Plane& p = *std::ranges::find_if(project.planes, [&](auto& q) { return name.empty() || q.name == name; });
+    bool any = false;
+    while (auto t = a.text("--flap")) {
+        auto [control, kind] = assignment(*t);
+        bool found = false;
+        for (auto& w : p.wings)
+            for (auto& f : w.flaps)
+                if (f.control == control) f.kind = flap_kind(lower(kind)), found = any = true;
+        if (!found) throw Error("the aircraft has no control '" + control + "'");
+    }
+    while (auto t = a.text("--stiffness")) {
+        auto [w, v] = assignment(*t);
+        const Vec k = Args::list(v, "--stiffness");
+        if (k.size() != 2 && k.size() != 4) throw Error("--stiffness needs WING=EI,GJ or the values at the root and the tip");
+        Wing& W = wing_of(p, w);
+        for (auto& s : W.sections) {
+            const double f = k.size() < 4 ? 0 : (s.y - W.sections.front().y) / (W.sections.back().y - W.sections.front().y);
+            s.ei = k[0] + f * (k[k.size() - 2] - k[0]), s.gj = k[1] + f * (k[k.size() - 1] - k[1]);
+        }
+        any = true;
+    }
+    while (auto t = a.text("--elastic-axis")) {
+        auto [w, x] = assignment(*t);
+        wing_of(p, w).elastic_axis = Args::number(x, "--elastic-axis"), any = true;
+    }
+    auto file = a.text("--propeller");
+    auto at = a.nums("--at", 3), tilt = a.nums("--tilt", 2);
+    auto rpm = a.text("--rpm");
+    if (file || at || tilt || rpm) {
+        if (p.propellers.empty() && !file) throw Error("the aircraft has no propeller; --propeller FILE.json adds one");
+        if (p.propellers.empty()) p.propellers.emplace_back();
+        Propeller& q = p.propellers.front();
+        if (file) {
+            q.rotor = Rotor::from_json(Json::parse(read_file(*file))), q.name = q.rotor->name, q.diameter = q.rotor->diameter;
+            for (auto& s : q.rotor->stations)
+                if (!project.foils.contains(s.foil)) project.foils[s.foil] = Foil::find(s.foil);
+        }
+        if (at) q.position = {(*at)[0], (*at)[1], (*at)[2]};
+        if (tilt) q.pitch = (*tilt)[0], q.yaw = (*tilt)[1];
+        if (rpm) q.rpm = Args::number(*rpm, "--rpm");
+        if (q.rotor && q.rpm <= 0) throw Error("the propeller needs --rpm");
+        any = true;
+    }
+    if (any) p.check(project.foils);
+    return any;
+}
+
+/// The file, which is what is left when the options of change_plane() are taken as well.
+std::string file_after_changes(Args a) {
+    for (const char* o : {"--flap", "--stiffness", "--elastic-axis", "--propeller", "--at", "--tilt", "--rpm"})
+        while (a.text(o)) {}
+    return a.rest(1)[0];
 }
 
 void plane_command(Args& a, const std::string& what) {
@@ -434,7 +518,17 @@ void plane_command(Args& a, const std::string& what) {
         std::printf("added '%s', %.3f m long, wetted area %.4f m2\n", b.name.c_str(), b.length(), b.wetted_area());
         return;
     }
-    if (what != "run") throw Error("unknown command 'plane " + what + "'");
+    if (what == "set") {
+        const std::string file = file_after_changes(a);
+        Project p = Project::load(file);
+        if (!change_plane(a, p, name.value_or(""))) throw Error("nothing to change; 'foiley help' lists the options");
+        if (!out && !lower(file).ends_with(".foiley")) throw Error("this file is of another program; give the project to write with -o");
+        p.save(out.value_or(file));
+        std::printf("wrote %s\n", out.value_or(file).c_str());
+        return;
+    }
+    const bool fly = what == "fly";
+    if (what != "run" && !fly) throw Error("unknown command 'plane " + what + "'");
     Study s;
     if (auto v = a.nums("--alpha")) s.values = *v;
     if (auto v = a.nums("--beta")) s.values = *v, s.vary = Vary::Beta;
@@ -451,16 +545,45 @@ void plane_command(Args& a, const std::string& what) {
         }
     s.level = a.flag("--level"), s.trim = a.text("--trim").value_or(""), s.stability = a.flag("--stability");
     s.aero.surface = a.flag("--surface"), s.aero.viscous = !a.flag("--inviscid"), s.aero.ncrit = a.num("--ncrit", 9), s.altitude = a.num("--altitude", 0), s.aero.height = a.num("--height", 0);
+    s.aero.technology = a.num("--technology", s.aero.technology), s.aero.seal = a.num("--seal", s.aero.seal), s.power = a.flag("--power-balance"), s.state.throttle = a.num("--throttle", 1);
+    if (s.aero.seal < 0 || s.aero.seal > 0.3) throw Error("--seal is a share of the chord from 0 to 0.3");
     s.aero.extra_cda = a.num("--extra-cda", 0), s.mass = a.num("--mass", 0);
     s.aero.strips = int(a.num("--strips", s.aero.strips)), s.aero.chordwise = int(a.num("--chordwise", s.aero.chordwise));
     if (auto c = a.nums("--cog", 3)) s.cog = Vec3{(*c)[0], (*c)[1], (*c)[2]};
     auto strips = a.text("--strips-out"), json = a.text("--json"), cp = a.text("--pressures"), respond = a.text("--respond");
     if (respond) s.stability = true;
     if (cp) s.aero.surface = true;
-    Project p = Project::load(a.rest(1)[0]);
+    std::vector<ControlInput> inputs;
+    const double duration = fly ? a.num("--duration", 10) : 0;
+    while (fly) {
+        auto t = a.text("--input");
+        if (!t) break;
+        auto [c, x] = assignment(*t);
+        ControlInput i{c, 0, 1, 0};
+        if (const size_t h = x.find(':'); h != x.npos) i.hold = Args::number(x.substr(h + 1), "--input"), x.resize(h);
+        if (const size_t h = x.find('@'); h != x.npos) i.start = Args::number(x.substr(h + 1), "--input"), x.resize(h);
+        i.amount = Args::number(x, "--input"), inputs.push_back(i);
+    }
+    Project p = Project::load(file_after_changes(a));
+    change_plane(a, p, name.value_or(""));
     const Plane& q = p.plane(name.value_or(""));
     s.plane = q.name;
     Progress prog;
+    if (fly) {
+        const auto controls = q.controls();
+        s.vary = Vary::Speed, s.values = {s.state.speed}, s.level = true;
+        if (s.trim.empty() && std::ranges::find(controls, "elevator") != controls.end()) s.trim = "elevator";
+        if (!q.propellers.empty()) s.power = true;
+        const Flight f = run_flight(q, p.foils, s, inputs, duration, prog);
+        print_log(prog);
+        if (!f.note.empty()) std::fprintf(stderr, "note: %s\n", f.note.c_str());
+        if (out) {
+            const auto& e = f.path.back();
+            std::printf("after %.2f s: %.2f m/s, alpha %.2f, pitch %.1f, bank %.1f, heading %.1f deg, %.2f m north, %.2f m east, %.2f m %s\n", e.t, e.state.speed, e.state.alpha, e.pitch, e.bank, e.heading, e.position.x,
+                        e.position.y, std::abs(e.position.z), e.position.z > 0 ? "lower" : "higher");
+        }
+        return output(out, f.csv());
+    }
     auto r = run_study(q, p.foils, s, prog);
     report(r);
     print_log(prog);
