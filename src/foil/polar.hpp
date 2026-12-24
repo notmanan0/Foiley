@@ -34,7 +34,8 @@ struct Polar {
 Vec range(double from, double to, double step);
 /// Runs one polar.  Sweeps march outwards from zero lift, so every point starts from an attached neighbour; a point
 /// that fails is retried from a fresh boundary layer and then approached in small steps.
-Polar run_polar(const Foil& foil, const PolarSettings& s, const Progress& prog = {});
+/// `panels` may hold the foil's panel matrices from an earlier polar with the same paneling.
+Polar run_polar(const Foil& foil, const PolarSettings& s, const Progress& prog = {}, std::shared_ptr<const PanelFoil> panels = nullptr);
 
 struct PointDetail {
     OperatingPoint point;

@@ -512,7 +512,7 @@ void run_command(Args& a) {
 }
 
 int run(std::vector<std::string> v) {
-    if (v.empty() || v[0] == "help" || v[0] == "--help" || v[0] == "-h") return std::fputs(help, stdout), 0;
+    if (v.empty() || v[0] == "help" || std::ranges::any_of(v, [](auto& a) { return a == "--help" || a == "-h"; })) return std::fputs(help, stdout), 0;
     if (v[0] == "--version" || v[0] == "version") return std::printf("foiley %s\n", FOILEY_VERSION), 0;
     if (v[0] == "studio" || (v.size() == 1 && lower(v[0]).ends_with(".foiley"))) {
 #ifdef FOILEY_STUDIO

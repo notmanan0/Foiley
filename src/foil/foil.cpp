@@ -94,7 +94,13 @@ void Foil::check() const {
 
 std::pair<Vec, Vec> Foil::surfaces(const Vec& xc) const {
     Curve c(x, y);
-    double sle = c.s[nose()], x0 = x[nose()], x1 = std::max(x.front(), x.back());
+    const int k0 = nose();
+    double lo = c.s[k0 - 1], hi = c.s[k0 + 1];  // the foremost point of the curve lies between file points
+    for (int k = 0; k < 45; k++) {
+        double m = 0.5 * (lo + hi);
+        (c.dx(m) < 0 ? lo : hi) = m;
+    }
+    const double sle = 0.5 * (lo + hi), x0 = c.px(sle), x1 = std::max(x.front(), x.back());
     std::pair<Vec, Vec> r;
     for (double t : xc) {
         double X = x0 + std::clamp(t, 0.0, 1.0) * (x1 - x0);
@@ -172,11 +178,12 @@ Foil Foil::from_surfaces(std::string name, const Vec& x, const Vec& u, const Vec
 }
 
 Foil Foil::normalized() const {
-    int k = nose();
-    double xt = 0.5 * (x.front() + x.back()), yt = 0.5 * (y.front() + y.back()), dx = xt - x[k], dy = yt - y[k], c2 = dx * dx + dy * dy;
+    const Curve c(x, y);
+    const double t = c.leading_edge(), x0 = c.px(t), y0 = c.py(t);
+    double xt = 0.5 * (x.front() + x.back()), yt = 0.5 * (y.front() + y.back()), dx = xt - x0, dy = yt - y0, c2 = dx * dx + dy * dy;
     Foil f = *this;
     for (size_t i = 0; i < x.size(); i++) {
-        double a = x[i] - x[k], b = y[i] - y[k];
+        double a = x[i] - x0, b = y[i] - y0;
         f.x[i] = (a * dx + b * dy) / c2, f.y[i] = (b * dx - a * dy) / c2;
     }
     return f;

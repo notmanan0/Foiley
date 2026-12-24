@@ -16,216 +16,35 @@ concurrency:
 permissions:
   contents: read
 
-# No system packages are installed: the Studio companion links no X11, Wayland, GL
-# or GTK library at build time (it loads them at run time and its file
-# dialogs use the XDG portal), and apt-get on the runners can hang.
-env:
-  CARGO_TERM_COLOR: always
-  # Replaces .cargo/config.toml's target-cpu=native: rust-cache shares the
-  # compiled dependencies between runners whose CPUs differ, and a cache
-  # built on an AVX-512 runner crashed the tests elsewhere with SIGILL.
-  # x86-64-v2 is the release baseline; src/simd.rs still picks AVX2 at run time.
-  RUSTFLAGS: -C target-cpu=x86-64-v2
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  # The GPL reference builds are not on CI; tests that need them print SKIPPED(ref).
-  FOILEY_REQUIRE_REF: "0"
-
-# Tests are built with `--profile ci` (Cargo.toml): opt-level 3 without fat LTO.
-# The `release` job builds and checks the fat-LTO profile that ships.
-#
-# rust-cache keeps a cache only when the job succeeds. The steps that set
-# CACHE_ON_FAILURE, once everything is compiled, also keep it when a test fails;
-# setting it for the whole job would keep half-built caches of failed compiles.
-
 jobs:
-  # The 3D suite is most of the test time, so it is spread over several runners.
-  # Every test runs exactly once: shards 1 and 2 of a file are complements (the
-  # same names, --skip), and `rest` is every test file no other shard names.
-  aero3d:
-    name: Test aero3d (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: multi-body 1
-            targets: --test f004
-            filter: f004_single_
-          - shard: multi-body 2
-            targets: --test f004
-            filter: --skip f004_single_
-          - shard: validation 1
-            targets: --test validation
-            filter: panel_ nurbs_
-          - shard: validation 2
-            targets: --test validation
-            filter: --skip panel_ --skip nurbs_
-          - shard: trilinear
-            targets: --test trilinear --test wind_tunnel
-          - shard: rest
+          - { name: Linux GCC, os: ubuntu-24.04, cxx: g++-14, args: -DFOILEY_STUDIO=ON }
+          - { name: Linux Clang with sanitizers, os: ubuntu-24.04, cxx: clang++-18, args: "-DFOILEY_STUDIO=OFF -DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-sanitize-recover=undefined'" }
+          - { name: Windows, os: windows-latest, args: -DFOILEY_STUDIO=ON }
+          - { name: macOS, os: macos-latest, args: -DFOILEY_STUDIO=ON }
+    defaults:
+      run:
+        shell: bash
+    env:
+      CXX: ${{ matrix.cxx }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: aero3d
-          cache-bin: "false"
-          save-if: ${{ matrix.shard == 'rest' }}
-      - name: Select the test files
-        env:
-          TARGETS: ${{ matrix.targets }}
-        run: |
-          if [ -z "$TARGETS" ]; then
-            TARGETS=--lib
-            for f in crates/aero3d/tests/*.rs; do
-              t=$(basename "$f" .rs)
-              case "$t" in f004|validation|trilinear|wind_tunnel) ;; *) TARGETS="$TARGETS --test $t" ;; esac
-            done
-          fi
-          echo "TARGETS=$TARGETS" | tee -a "$GITHUB_ENV"
-      - name: Build
-        run: |
-          cargo test --locked --profile ci -p foiley-aero3d $TARGETS --no-run
-          echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
-      - name: Test
-        run: cargo test --locked --profile ci -p foiley-aero3d $TARGETS --no-fail-fast -- ${{ matrix.filter }}
-
-  # Everything but aero3d. Examples are type-checked by Clippy's --all-targets.
-  core:
-    name: Test core, foil2d, prop, app, cli
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: "false"
-      - name: Build
-        run: |
-          cargo test --locked --profile ci --workspace --exclude foiley-aero3d --lib --bins --tests --no-run
-          echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
-      - name: Test
-        run: cargo test --locked --profile ci --workspace --exclude foiley-aero3d --lib --bins --tests --no-fail-fast
-      - name: Doc tests
-        run: cargo test --locked --profile ci --workspace --doc
-
-  companions:
-    name: Test ${{ matrix.companion }} companion
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        companion: [studio, import]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.companion }}
-          workspaces: companions/${{ matrix.companion }}
-          cache-bin: "false"
-      - name: Build
-        run: |
-          cargo test --locked --profile ci --manifest-path companions/${{ matrix.companion }}/Cargo.toml --no-run
-          echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
-      - name: Test
-        run: cargo test --locked --profile ci --manifest-path companions/${{ matrix.companion }}/Cargo.toml --no-fail-fast
-
-  release:
-    # The optimisation settings that ship (fat LTO, one codegen unit): the CLI
-    # runs, and the 2D engine still matches the MIT XFoil polars.
-    name: Release profile (fat LTO)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: "false"
-      - name: Build
-        run: |
-          cargo build --locked --release -p foiley-cli
-          cargo test --locked --release -p foiley-foil2d --test reference_polars --no-run
-          echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
+      - name: X11 headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xorg-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGLFW_BUILD_WAYLAND=OFF ${{ matrix.args }}
+      - run: cmake --build build --config Release --parallel 4
+      - run: ctest --test-dir build -C Release -j4 --output-on-failure
       - name: Smoke test
         run: |
-          target/release/foiley --version
-          target/release/foiley -q foil polar "NACA 2412" --alpha 0:4:2
-      - name: Reference polars
-        run: cargo test --locked --release -p foiley-foil2d --test reference_polars
-
-  clippy:
-    name: Clippy (${{ matrix.workspace }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - workspace: core
-            dir: .
-          - workspace: studio
-            dir: companions/studio
-          - workspace: import
-            dir: companions/import
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.workspace }}
-          workspaces: ${{ matrix.dir }}
-          cache-bin: "false"
-      - run: cargo clippy --locked --workspace --manifest-path ${{ matrix.dir }}/Cargo.toml --all-targets -- -D warnings
-
-  windows:
-    # foiley.exe's console handling and embedded manifest (crates/cli/src/launch.rs, build.rs)
-    name: Windows ${{ matrix.check }} (${{ matrix.package }})
-    runs-on: windows-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [clippy, test]
-        package: [cli, studio]
-        include:
-          - package: cli
-            dir: .
-            args: -p foiley-cli
-          - package: studio
-            dir: companions/studio
-            args: --manifest-path companions/studio/Cargo.toml --features snap
-          - check: clippy
-            flags: --all-targets -- -D warnings
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.package }}-${{ matrix.check }}
-          workspaces: ${{ matrix.dir }}
-          cache-bin: "false"
-      - run: cargo ${{ matrix.check }} --locked ${{ matrix.args }} ${{ matrix.flags }}
-        env:
-          FOILEY_SNAP_SOFTWARE: "1"
-
-  bench:
-    name: Bench harness tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: |
-          python -m pip install --quiet pytest
-          python -m pytest bench/tests
+          exe=$(find build/bin -name 'foiley' -type f -o -name 'foiley.exe' | head -1)
+          "$exe" --version
+          "$exe" foil polar 2412 --re 1e6 --alpha 0:4:2
+          "$exe" new example.foiley && "$exe" run example.foiley

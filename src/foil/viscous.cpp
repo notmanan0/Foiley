@@ -549,22 +549,22 @@ void ViscousSolver::assemble() {
                 vdel[iv][k][1] = by_alpha ? sys.re[k] * re_cl + sys.ms[k] * msq_cl
                                           : b[U] * u1_a + b[D] * d1_a + a[U] * u2_a + a[D] * d2_a + e * (x1 * sd[1].uinv_a[2] + x2 * sd[2].uinv_a[2]);
                 // this row's dependence on every mass defect
-                double* v = &vm[(size_t(iv) * 3 + k) * ldm];
+                float* v = &vm[(size_t(iv) * 3 + k) * ldm];
                 const double *u2 = &uem[size_t(iv) * ldm], *u1 = simi ? u2 : u2 - ldm;
                 const double k2 = a[D] * d2_u + a[U], kl1 = e * x1, kl2 = e * x2;
                 if (te) {
                     const double *p = &uem[size_t(ROW(1, P.te)) * ldm], *q = &uem[size_t(ROW(2, Q.te)) * ldm], kp = b[D] * ute1, kq = b[D] * ute2;
-                    for (int j = 1; j <= nsys; j++) v[j] = kp * p[j] + kq * q[j] + k2 * u2[j];
-                    v[ROW(1, P.te)] += b[D] / P.ue[P.te], v[ROW(2, Q.te)] += b[D] / Q.ue[Q.te];
+                    for (int j = 1; j <= nsys; j++) v[j] = float(kp * p[j] + kq * q[j] + k2 * u2[j]);
+                    v[ROW(1, P.te)] += float(b[D] / P.ue[P.te]), v[ROW(2, Q.te)] += float(b[D] / Q.ue[Q.te]);
                     const double thp = P.th[P.te], thq = Q.th[Q.te], tte = thp + thq, cte = (P.ct[P.te] * thp + Q.ct[Q.te] * thq) / tte;
                     vz[k][0] = b[S] * thp / tte, vz[k][1] = b[S] * (P.ct[P.te] - cte) / tte + b[T];
                     vb[iv][k] = {b[S] * thq / tte, b[S] * (Q.ct[Q.te] - cte) / tte + b[T]};
                 } else {
                     const double k1 = simi ? 0 : b[D] * d1_u + b[U];
-                    for (int j = 1; j <= nsys; j++) v[j] = k1 * u1[j] + k2 * u2[j] + kl1 * l1[j] + kl2 * l2[j];
-                    if (!simi) v[iv - 1] += b[D] * d1_m;
+                    for (int j = 1; j <= nsys; j++) v[j] = float(k1 * u1[j] + k2 * u2[j] + kl1 * l1[j] + kl2 * l2[j]);
+                    if (!simi) v[iv - 1] += float(b[D] * d1_m);
                 }
-                v[iv] += a[D] * d2_m;
+                v[iv] += float(a[D] * d2_m);
             }
             if (tran) {
                 turb = true;
@@ -586,8 +586,8 @@ void ViscousSolver::eliminate() {
     const double small = 0.01, eps[3] = {small, 2 * small / (f->s[n] - f->s[1]), 2 * small / (f->s[n] - f->s[1])};
     auto row = [&](int k, int iv) { return &vm[(size_t(iv) * 3 + k) * ldm]; };
     for (int iv = 1; iv <= nsys; iv++)
-        for (int k = 0; k < 3; k++) row(k, iv)[nsys + 1] = vdel[iv][k][0], row(k, iv)[nsys + 2] = vdel[iv][k][1];
-    auto axpy = [](double* __restrict d, const double* __restrict p, double k, int lo, int hi) {
+        for (int k = 0; k < 3; k++) row(k, iv)[nsys + 1] = float(vdel[iv][k][0]), row(k, iv)[nsys + 2] = float(vdel[iv][k][1]);
+    auto axpy = [](float* __restrict d, const float* __restrict p, float k, int lo, int hi) {
         for (int l = lo; l <= hi; l++) d[l] -= k * p[l];
     };
 
@@ -595,49 +595,49 @@ void ViscousSolver::eliminate() {
         const int b1 = std::min(b0 + NB, nsys + 1);  // pivots b0 .. b1-1; row b1 is coupled through VB
         const bool z_inside = te1 >= b0 && te1 < b1 && ivz > b1;
         for (int iv = b0; iv < b1; iv++) {
-            double *__restrict r0 = row(0, iv), *__restrict r1 = row(1, iv), *__restrict r2 = row(2, iv);
+            float *__restrict r0 = row(0, iv), *__restrict r1 = row(1, iv), *__restrict r2 = row(2, iv);
             Mat32& A = va[iv];
-            const double p0 = 1 / A[0][0], t0 = A[0][1] * p0, a10 = A[1][0], a20 = A[2][0];
-            const double p1 = 1 / (A[1][1] - a10 * t0), a21 = A[2][1] - a20 * t0;
-            const double m0 = r0[iv] * p0, m1 = (r1[iv] - a10 * m0) * p1, p2 = 1 / (r2[iv] - a20 * m0 - a21 * m1);
-            const double k1 = m1, k0 = m0 - t0 * m1;
+            const float p0 = float(1 / A[0][0]), t0 = float(A[0][1]) * p0, a10 = float(A[1][0]), a20 = float(A[2][0]);
+            const float p1 = 1 / (float(A[1][1]) - a10 * t0), a21 = float(A[2][1]) - a20 * t0;
+            const float m0 = r0[iv] * p0, m1 = (r1[iv] - a10 * m0) * p1, p2 = 1 / (r2[iv] - a20 * m0 - a21 * m1);
+            const float k1 = m1, k0 = m0 - t0 * m1;
             for (int l = iv + 1; l <= end; l++) {
-                double q0 = r0[l] * p0, q1 = (r1[l] - a10 * q0) * p1, q2 = (r2[l] - a20 * q0 - a21 * q1) * p2;
+                float q0 = r0[l] * p0, q1 = (r1[l] - a10 * q0) * p1, q2 = (r2[l] - a20 * q0 - a21 * q1) * p2;
                 r0[l] = q0 - t0 * q1 - k0 * q2, r1[l] = q1 - k1 * q2, r2[l] = q2;
             }
             if (iv == nsys) break;
             for (int k = 0; k < 3; k++) {
-                double* __restrict d = row(k, iv + 1);
-                const double v0 = vb[iv + 1][k][0], v1 = vb[iv + 1][k][1], v2 = d[iv];
+                float* __restrict d = row(k, iv + 1);
+                const float v0 = float(vb[iv + 1][k][0]), v1 = float(vb[iv + 1][k][1]), v2 = d[iv];
                 for (int l = iv + 1; l <= end; l++) d[l] -= v0 * r0[l] + v1 * r1[l] + v2 * r2[l];
                 if (iv == te1) {
-                    double* __restrict q = row(k, ivz);
-                    const double z0 = vz[k][0], z1 = vz[k][1];
+                    float* __restrict q = row(k, ivz);
+                    const float z0 = float(vz[k][0]), z1 = float(vz[k][1]);
                     for (int l = iv + 1; l <= end; l++) q[l] -= z0 * r0[l] + z1 * r1[l];
                 }
                 for (int kv = iv + 2; kv <= std::min(b1, nsys); kv++)
-                    if (double q = row(k, kv)[iv]; std::abs(q) > eps[k]) axpy(row(k, kv), r2, q, iv + 1, end);
+                    if (float q = row(k, kv)[iv]; std::abs(q) > eps[k]) axpy(row(k, kv), r2, q, iv + 1, end);
                 if (z_inside)
-                    if (double q = row(k, ivz)[iv]; std::abs(q) > eps[k]) axpy(row(k, ivz), r2, q, iv + 1, end);
+                    if (float q = row(k, ivz)[iv]; std::abs(q) > eps[k]) axpy(row(k, ivz), r2, q, iv + 1, end);
             }
         }
         for (int kv = b1 + 1; kv <= nsys; kv++) {
             if (z_inside && kv == ivz) continue;
             for (int k = 0; k < 3; k++) {
-                double* __restrict d = row(k, kv);
-                double q[NB + 3];
-                const double* p[NB + 3];
+                float* __restrict d = row(k, kv);
+                float q[NB + 3];
+                const float* p[NB + 3];
                 int m = 0;
                 for (int iv = b0; iv < b1; iv++)
-                    if (double v = d[iv]; std::abs(v) > eps[k]) {
-                        const double* r = row(2, iv);
+                    if (float v = d[iv]; std::abs(v) > eps[k]) {
+                        const float* r = row(2, iv);
                         for (int l = iv + 1; l < b1; l++) d[l] -= v * r[l];
                         q[m] = v, p[m++] = r;
                     }
                 while (m % 4 && m) q[m] = 0, p[m] = p[0], m++;
                 for (int j = 0; j < m; j += 4) {
-                    const double *__restrict a = p[j], *__restrict b = p[j + 1], *__restrict e = p[j + 2], *__restrict g = p[j + 3];
-                    const double qa = q[j], qb = q[j + 1], qe = q[j + 2], qg = q[j + 3];
+                    const float *__restrict a = p[j], *__restrict b = p[j + 1], *__restrict e = p[j + 2], *__restrict g = p[j + 3];
+                    const float qa = q[j], qb = q[j + 1], qe = q[j + 2], qg = q[j + 3];
                     for (int l = b1; l <= end; l++) d[l] -= qa * a[l] + qb * b[l] + qe * e[l] + qg * g[l];
                 }
             }
@@ -646,7 +646,7 @@ void ViscousSolver::eliminate() {
     Vec x0(nsys + 1), x1(nsys + 1);
     for (int iv = nsys; iv >= 1; iv--)
         for (int k = 2; k >= 0; k--) {
-            const double* r = row(k, iv);
+            const float* r = row(k, iv);
             double a = r[nsys + 1], b = r[nsys + 2];
             for (int l = iv + 1; l <= nsys; l++) a -= r[l] * x0[l], b -= r[l] * x1[l];
             vdel[iv][k] = {a, b};

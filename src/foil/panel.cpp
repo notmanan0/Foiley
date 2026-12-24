@@ -356,6 +356,8 @@ std::array<double, 4> PanelFoil::gradient(int io, double xi, double yi) const {
 }
 
 std::shared_ptr<const Wake> PanelFoil::wake(double alpha, double length) const {
+    // the wake hardly moves within half a degree, and its speeds follow alpha exactly, so whole degrees serve all
+    alpha = std::round(alpha / rad) * rad;
     double key = alpha + 1000 * length;
     {
         std::lock_guard g(cache_m);

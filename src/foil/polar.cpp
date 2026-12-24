@@ -87,7 +87,7 @@ struct Marcher {
 
 }  // namespace
 
-Polar run_polar(const Foil& foil, const PolarSettings& st, const Progress& prog) {
+Polar run_polar(const Foil& foil, const PolarSettings& st, const Progress& prog, std::shared_ptr<const PanelFoil> panels) {
     check(st.flow);
     foil.check();
     Polar p;
@@ -111,7 +111,7 @@ Polar run_polar(const Foil& foil, const PolarSettings& st, const Progress& prog)
             put(i, m.climb(st.alpha));
         });
     } else {
-        auto pf = std::make_shared<PanelFoil>(foil.x, foil.y, st.paneling);
+        auto pf = panels ? std::move(panels) : std::make_shared<const PanelFoil>(foil.x, foil.y, st.paneling);
         if (st.sweep == Sweep::Re) {
             Marcher m(pf, st.flow, true, prog, st.thorough);
             for (size_t i = v.size(); i-- > 0;) {
@@ -123,16 +123,23 @@ Polar run_polar(const Foil& foil, const PolarSettings& st, const Progress& prog)
             size_t i0 = 0;
             for (size_t i = 0; i < v.size(); i++)
                 if (std::abs(v[i]) < std::abs(v[i0])) i0 = i;
-            parallel_for(2, [&](size_t up) {
+            // Attached flow starts anywhere, so there the sweep is cut into short runs that march side by side; the run that
+            // reaches the stall goes on alone.  Quick polars run side by side themselves and use one run each way.
+            std::vector<std::vector<size_t>> runs;
+            for (int way : {1, -1}) {
+                std::vector<size_t> run;
+                for (size_t i = way > 0 ? i0 : i0 - 1; i < v.size(); i += size_t(way)) {
+                    const double far = std::abs(v[i]) * (st.sweep == Sweep::Alpha ? 1 : 9);
+                    if (st.thorough && run.size() >= 5 && far < 8) runs.push_back(std::exchange(run, {}));
+                    run.push_back(i);
+                }
+                if (!run.empty()) runs.push_back(run);
+            }
+            parallel_for(runs.size(), [&](size_t k) {
                 Marcher m(pf, st.flow, st.sweep == Sweep::Alpha, prog, st.thorough);
                 int lost = 0;
-                auto next = [&](size_t i) {  // a quick polar ends where the flow has clearly broken down
+                for (size_t i : runs[k])  // a quick polar ends where the flow has clearly broken down
                     if (st.thorough || lost < 3) put(i, m.solve(v[i])), lost = r[i] ? 0 : lost + (std::abs(v[i] - v[i0]) > 6);
-                };
-                if (up)
-                    for (size_t i = i0; i < v.size(); i++) next(i);
-                else
-                    for (size_t i = i0; i-- > 0;) next(i);
             });
         }
     }
@@ -272,20 +279,34 @@ void SectionTables::prepare(const FoilMap& foils, const std::vector<Need>& needs
     for (auto& n : needs)
         for (auto& [k, w] : corners(n))
             if (!curves.contains(k)) todo[k];
+    // sections, whose panel matrices serve every Reynolds number, then polars
+    struct Section {
+        Foil foil;
+        std::shared_ptr<const PanelFoil> panels;
+    };
+    std::map<std::tuple<std::string, double, int>, Section> sections;
+    for (auto& [k, c] : todo) sections[{k.foil, k.hinge, k.flap}];
+    std::vector<decltype(&*sections.begin())> shapes;
+    for (auto& t : sections) shapes.push_back(&t);
+    parallel_for(shapes.size(), [&](size_t i) {
+        auto& [name, hinge, flap] = shapes[i]->first;
+        Section& s = shapes[i]->second;
+        const Foil& base = foils.at(name);
+        s.foil = flap ? base.flapped(hinge, base.hinge && std::abs(base.hinge->first - hinge) < 1e-9 ? base.hinge->second : 0.5, flap) : base;
+        s.panels = std::make_shared<PanelFoil>(s.foil.x, s.foil.y, Paneling{});
+    });
     std::vector<std::pair<const Key, std::optional<SectionCurve>>*> list;
     for (auto& t : todo) list.push_back(&t);
     std::atomic<size_t> done{0};
     parallel_for(list.size(), [&](size_t i) {
         prog.check();
         auto& [k, curve] = *list[i];
-        const Foil& base = foils.at(k.foil);
+        const Section& f = sections.at({k.foil, k.hinge, k.flap});
         PolarSettings s;
         s.flow = flow, s.flow.mach = now[0], s.flow.re = 1e4 * std::exp2(k.re), s.flow.re_type = s.flow.mach_type = 1;
         s.flow.max_iter = 50, s.values = range(-14, 20, 1), s.thorough = false;
-        const double y = base.hinge && std::abs(base.hinge->first - k.hinge) < 1e-9 ? base.hinge->second : 0.5;
-        const Foil f = k.flap ? base.flapped(k.hinge, y, k.flap) : base;
-        Polar p = run_polar(f, s);
-        if (p.points.size() < 8) s.thorough = true, s.flow.max_iter = 100, p = run_polar(f, s);
+        Polar p = run_polar(f.foil, s, {}, f.panels);
+        if (p.points.size() < 8) s.thorough = true, s.flow.max_iter = 100, p = run_polar(f.foil, s, {}, f.panels);
         curve.emplace(p);
         prog.stage(fmt("section polar %d of %d", int(++done), int(list.size())));
         prog.set(double(done) / double(list.size()));

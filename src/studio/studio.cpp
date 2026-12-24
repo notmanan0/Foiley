@@ -29,6 +29,16 @@ using namespace foiley;
 
 namespace {
 
+/// OpenGL functions, fetched once a window exists so that the command line needs no graphics library.
+template <class R, class... A>
+R gl(const char* name, A... a) {
+#ifdef _WIN32
+    return reinterpret_cast<R(__stdcall*)(A...)>(glfwGetProcAddress(name))(a...);
+#else
+    return reinterpret_cast<R (*)(A...)>(glfwGetProcAddress(name))(a...);
+#endif
+}
+
 /// One calculation in the background; the result is taken over by the window thread.
 class Job {
     std::thread worker;
@@ -730,7 +740,8 @@ void Studio::study_results(const StudyResult& r) {
             for (int i = 0; i < 6; i++) {
                 if (i % 3) ImGui::SameLine();
                 if (!plot(axes[i].title, axes[i].x, axes[i].y, s, i ? ImPlotFlags_NoLegend : 0)) continue;
-                for (auto& q : results) {
+                for (int c = 0; auto& q : results) {
+                    ImPlot::SetNextLineStyle(ImPlot::GetColormapColor(c++));  // the same colour in every plot
                     Vec x, y;
                     for (auto& k : q.points)
                         if (i < 4 || (k.cl > 0.02 && (q.study.level || q.study.vary == Vary::Speed))) x.push_back(axes[i].fx(k)), y.push_back(axes[i].fy(k));
@@ -1013,8 +1024,8 @@ void look(float scale) {
 void screenshot(const std::string& file, int w, int h) {
     const size_t row = (size_t(w) * 3 + 3) / 4 * 4;
     std::string s(54 + row * size_t(h), '\0');
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    glReadPixels(0, 0, w, h, 0x80E0 /* GL_BGR */, GL_UNSIGNED_BYTE, &s[54]);
+    gl<void>("glPixelStorei", GLenum(GL_PACK_ALIGNMENT), GLint(4));
+    gl<void>("glReadPixels", GLint(0), GLint(0), GLsizei(w), GLsizei(h), GLenum(0x80E0) /* BGR */, GLenum(GL_UNSIGNED_BYTE), static_cast<void*>(&s[54]));
     auto put = [&](size_t at, uint32_t v, int n) { std::memcpy(&s[at], &v, size_t(n)); };
     s[0] = 'B', s[1] = 'M', put(2, uint32_t(s.size()), 4), put(10, 54, 4), put(14, 40, 4), put(18, uint32_t(w), 4), put(22, uint32_t(h), 4), put(26, 1, 2), put(28, 24, 2);
     write_file(file, s);
@@ -1063,7 +1074,7 @@ int studio(const std::string& file, const std::string& shot, int page) {
             ImGui::Render();
             int w, h;
             glfwGetFramebufferSize(window, &w, &h);
-            glViewport(0, 0, w, h), glClearColor(0.08f, 0.09f, 0.11f, 1), glClear(GL_COLOR_BUFFER_BIT);
+            gl<void>("glViewport", GLint(0), GLint(0), GLsizei(w), GLsizei(h)), gl<void>("glClearColor", 0.08f, 0.09f, 0.11f, 1.0f), gl<void>("glClear", GLbitfield(GL_COLOR_BUFFER_BIT));
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             if (!shot.empty() && n == 5) {
                 screenshot(shot, w, h);

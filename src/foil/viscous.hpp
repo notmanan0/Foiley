@@ -65,7 +65,8 @@ private:
     using Mat32 = std::array<std::array<double, 2>, 3>;
     std::vector<Mat32> va, vb, vdel;
     double vz[3][2];
-    Vec vm, uem;
+    std::vector<float> vm;  // the Newton matrix only gives a direction, so single precision will do
+    Vec uem;
     double rms = 0, xtr_x[3] = {0, 0, 0};
 
     void scale(double cl);

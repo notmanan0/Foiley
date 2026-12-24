@@ -29,6 +29,13 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
         slope2d += gcl[i];
     }
 
+    std::map<std::string, Vec> camber;  // slope of the camber line at the control points
+    auto slopes = [&](const std::string& name) -> const Vec& {
+        Vec& v = camber[name];
+        if (v.empty())
+            for (double x : xc) v.push_back(foils.at(name).camber_slope(x));
+        return v;
+    };
     for (size_t w = 0; w < pl.wings.size(); w++) {
         const Wing& W = pl.wings[w];
         const double y0 = W.sections.front().y, L = W.sections.back().y - y0;
@@ -72,8 +79,8 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
                 while (i + 2 < W.sections.size() && S.y > W.sections[i + 1].y) i++;
                 S.mix = (S.y - W.sections[i].y) / (W.sections[i + 1].y - W.sections[i].y);
                 S.inner = W.foil(i, port), S.outer = W.foil(i + 1, port);
-                const Foil &fa = foils.at(S.inner), &fb = foils.at(S.outer);
-                for (int j = 0; j < nc; j++) S.slope.push_back(lerp({fa.camber_slope(xc[j]), 0, 0}, {fb.camber_slope(xc[j]), 0, 0}, S.mix).x);
+                const Vec &fa = slopes(S.inner), &fb = slopes(S.outer);
+                for (int j = 0; j < nc; j++) S.slope.push_back(fa[j] + S.mix * (fb[j] - fa[j]));
                 S.flap_part.assign(nc, 0);
                 for (auto& f : W.flaps) {
                     if (S.y < f.from || S.y > f.to) continue;
@@ -264,7 +271,8 @@ std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st
         real.x[i] = q.x, real.y[i] = q.y, real.z[i] = q.z;
     }
 
-    Vec a(n * (n + ns));
+    const size_t extra = cfg.viscous ? ns : 0;  // only the coupling to section polars turns strips
+    Vec a(n * (n + extra));
     out->rows = n + nb;
     for (auto& w : out->w) w.assign(out->rows * n, 0);
     parallel_for((nt + block - 1) / block, [&](size_t chunk) {
@@ -361,7 +369,7 @@ std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st
                 }
         }, 16);
     }
-    for (size_t k = 0; k < ns; k++)
+    for (size_t k = 0; k < extra; k++)
         for (size_t i = 0; i < nc; i++) a[(n + k) * n + k * nc + i] = -1;
     out->lu = Lu(std::move(a), n);
 

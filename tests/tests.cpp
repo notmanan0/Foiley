@@ -99,6 +99,8 @@ static void foil() {
     const Foil f = Foil::naca("2412");
     const Foil again = Foil::parse(f.dat(), "x");
     check(again.name == f.name && again.x.size() == f.x.size(), "coordinate file round trip");
+    const auto e = Foil::load(TEST_DATA "/foils/e387.dat").props();
+    near(e.thickness, 0.0907, 2e-4, "E387 thickness"), near(e.camber, 0.0378, 3e-4, "E387 camber");
     near(f.scaled(1.2, 0.5).props().thickness, 0.144, 5e-4, "scaled thickness");
     near(f.with_te_gap(0.01).props().te_gap, 0.01, 1e-6, "trailing-edge gap");
     near(f.with_high_points(0.4, 0.5).props().x_thickness, 0.4, 0.01, "moved thickness");

@@ -68,12 +68,11 @@ if(FOILEY_STUDIO)
   FetchContent_Declare(imgui URL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.9b.tar.gz)
   FetchContent_Declare(implot URL https://github.com/epezent/implot/archive/refs/tags/v0.16.tar.gz SOURCE_SUBDIR none)
   FetchContent_MakeAvailable(glfw imgui implot)
-  find_package(OpenGL REQUIRED)
   set(I ${imgui_SOURCE_DIR})
   add_library(foiley_ui STATIC ${I}/imgui.cpp ${I}/imgui_draw.cpp ${I}/imgui_tables.cpp ${I}/imgui_widgets.cpp ${I}/misc/cpp/imgui_stdlib.cpp
     ${I}/backends/imgui_impl_glfw.cpp ${I}/backends/imgui_impl_opengl3.cpp ${implot_SOURCE_DIR}/implot.cpp ${implot_SOURCE_DIR}/implot_items.cpp)
   target_include_directories(foiley_ui SYSTEM PUBLIC ${I} ${I}/backends ${I}/misc/cpp ${implot_SOURCE_DIR})
-  target_link_libraries(foiley_ui PUBLIC glfw OpenGL::GL)
+  target_link_libraries(foiley_ui PUBLIC glfw ${CMAKE_DL_LIBS})  # OpenGL itself is loaded when the window opens
   target_sources(foiley PRIVATE src/studio/studio.cpp)
   target_compile_definitions(foiley PRIVATE FOILEY_STUDIO)
   target_link_libraries(foiley PRIVATE foiley_ui)
