@@ -2,6 +2,7 @@
 #pragma once
 #include "foil/foil.hpp"
 #include "foil/viscous.hpp"
+#include <map>
 
 namespace foiley {
 
@@ -42,32 +43,55 @@ struct PointDetail {
 };
 std::optional<PointDetail> run_point(const Foil& foil, const PolarSettings& s, double value, bool by_alpha);
 
-/// Section coefficients over angle of attack, log Reynolds number and flap angle for one airfoil, valid for any
-/// angle: beyond the computed range the table blends into a separated flat plate (Viterna).
-class SectionTable {
+/// Coefficients of one section at one Reynolds number and flap angle, for any angle of attack: beyond the computed
+/// range they blend into a separated flat plate (Viterna).
+class SectionCurve {
 public:
     struct Coefficients {
-        double cl, cd, cm, xtr_top, xtr_bot;
-        bool extrapolated;
+        double cl = 0, cd = 0, cm = 0, xtr_top = 1, xtr_bot = 1;
+        bool extrapolated = false;
     };
-    Coefficients at(double alpha_deg, double re, double flap = 0) const;
-    /// Drag at a lift coefficient on the attached branch.
-    Coefficients at_cl(double cl, double re, double flap = 0) const;
-    double alpha0(double re, double flap = 0) const;
-    double cl_max(double re, double flap = 0) const;
-    static SectionTable build(const Foil& foil, const FlowConditions& flow, double re_min, double re_max, const Vec& flaps, const Progress& prog);
+    explicit SectionCurve(const Polar& p);
+    Coefficients at(double alpha_deg) const;
+    double cl_max = 0;
 
 private:
-    struct Row {
-        double a0 = 0, clmax = 0, a_lo = 0, a_hi = 0, a_min = 0, a_max = 0;
-        std::vector<std::array<double, 5>> v;
-    };
     static constexpr double step = 0.5, lo = -30, hi = 30;
-    Vec log_re, flaps;
-    std::vector<Row> rows;  // [flap][re]
-    static Row tabulate(const Polar& p);
-    template <class F>
-    Coefficients blend(double re, double flap, F f) const;
+    double a_min = 0, a_max = 0;
+    std::vector<std::array<double, 5>> v;  // cl, log cd, cm, transition
+};
+
+using FoilMap = std::map<std::string, Foil>;
+
+/// Section curves on a fixed grid of Reynolds numbers (factors of two) and flap angles (steps of 5 degrees), computed when
+/// first needed and shared by every study with the same flow settings.
+class SectionTables {
+public:
+    /// What a caller will ask for; hinge 0 is a section without a flap.
+    struct Need {
+        std::string foil;
+        double hinge = 0, re = 1e6, flap = 0;
+    };
+    /// Up to four curves with their weights.
+    struct View {
+        std::array<const SectionCurve*, 4> curve{};
+        std::array<double, 4> weight{};
+        SectionCurve::Coefficients at(double alpha_deg) const;
+        double cl_max() const;
+    };
+    void prepare(const FoilMap& foils, const std::vector<Need>& needs, const FlowConditions& flow, const Progress& prog);
+    View view(const Need& n) const;
+
+private:
+    struct Key {
+        std::string foil;
+        double hinge;
+        int flap, re;
+        auto operator<=>(const Key&) const = default;
+    };
+    std::array<double, 4> settings{-1, 0, 0, 0};
+    std::map<Key, SectionCurve> curves;
+    static std::vector<std::pair<Key, double>> corners(const Need& n);
 };
 
 struct DesignPoint {

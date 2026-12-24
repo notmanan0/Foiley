@@ -1,6 +1,5 @@
 #include "foil/polar.hpp"
 
-#include <map>
 #include <random>
 
 namespace foiley {
@@ -126,10 +125,14 @@ Polar run_polar(const Foil& foil, const PolarSettings& st, const Progress& prog)
                 if (std::abs(v[i]) < std::abs(v[i0])) i0 = i;
             parallel_for(2, [&](size_t up) {
                 Marcher m(pf, st.flow, st.sweep == Sweep::Alpha, prog, st.thorough);
+                int lost = 0;
+                auto next = [&](size_t i) {  // a quick polar ends where the flow has clearly broken down
+                    if (st.thorough || lost < 3) put(i, m.solve(v[i])), lost = r[i] ? 0 : lost + (std::abs(v[i] - v[i0]) > 6);
+                };
                 if (up)
-                    for (size_t i = i0; i < v.size(); i++) put(i, m.solve(v[i]));
+                    for (size_t i = i0; i < v.size(); i++) next(i);
                 else
-                    for (size_t i = i0; i-- > 0;) put(i, m.solve(v[i]));
+                    for (size_t i = i0; i-- > 0;) next(i);
             });
         }
     }
@@ -182,16 +185,11 @@ std::string Polar::xfoil_text() const {
 
 // ---- section tables ------------------------------------------------------------------------------
 
-SectionTable::Row SectionTable::tabulate(const Polar& p) {
-    Row r;
-    if (p.points.size() < 4) throw Error("too few converged points for '" + p.foil + "' at Re " + fmt("%.0f", p.settings.flow.re));
+SectionCurve::SectionCurve(const Polar& p) {
+    if (p.points.size() < 4) throw Error("too few converged points for '" + p.foil + "' at Reynolds number " + fmt("%.0f", p.settings.flow.re));
     Vec a, cl, cd, cm, xt, xb;
     for (auto& q : p.points) a.push_back(q.alpha), cl.push_back(q.cl), cd.push_back(std::log(q.cd)), cm.push_back(q.cm), xt.push_back(q.xtr_top), xb.push_back(q.xtr_bot);
-    r.a_min = a.front(), r.a_max = a.back();
-    size_t top = std::max_element(cl.begin(), cl.end()) - cl.begin(), bot = std::min_element(cl.begin(), cl.end()) - cl.begin();
-    r.clmax = cl[top], r.a_hi = a[top], r.a_lo = a[bot];
-    for (size_t i = 1; i < a.size(); i++)
-        if (cl[i - 1] <= 0 && cl[i] > 0) r.a0 = a[i - 1] - cl[i - 1] * (a[i] - a[i - 1]) / (cl[i] - cl[i - 1]);
+    a_min = a.front(), a_max = a.back(), cl_max = *std::max_element(cl.begin(), cl.end());
     // flat plate in separated flow, matched to the last converged point at each end
     auto plate = [](double al, double& l, double& d, double& m) {
         double s = std::sin(al * rad), c = std::cos(al * rad), n = 1.98 * s / (0.56 + 0.44 * std::abs(s));
@@ -199,94 +197,100 @@ SectionTable::Row SectionTable::tabulate(const Polar& p) {
         m = -n * 0.16 * std::min(1.0, std::abs(al) / 20);  // the centre of pressure moves aft to about 0.4 c
     };
     for (double al = lo; al <= hi + 1e-9; al += step) {
-        double x = std::clamp(al, r.a_min, r.a_max);
-        std::array<double, 5> v{interp(a, cl, x), std::exp(interp(a, cd, x)), interp(a, cm, x), interp(a, xt, x), interp(a, xb, x)};
+        double x = std::clamp(al, a_min, a_max);
+        std::array<double, 5> r{interp(a, cl, x), interp(a, cd, x), interp(a, cm, x), interp(a, xt, x), interp(a, xb, x)};
         if (al != x) {
-            double l, d, m, l0, d0, m0, k = std::exp(-std::abs(al - x) / 6);
+            double l, d, m, l0, d0, m0, k = std::exp(-std::abs(al - x) / 6), c = std::exp(r[1]);
             plate(al, l, d, m), plate(x, l0, d0, m0);
-            v[0] = l + (v[0] - l0) * k, v[1] = std::max(d + (v[1] - d0) * k, v[1]), v[2] = m + (v[2] - m0) * k;
+            r[0] = l + (r[0] - l0) * k, r[1] = std::log(std::max(d + (c - d0) * k, c)), r[2] = m + (r[2] - m0) * k;
         }
-        r.v.push_back(v);
+        v.push_back(r);
     }
-    return r;
+}
+SectionCurve::Coefficients SectionCurve::at(double alpha) const {
+    double q = (std::clamp(alpha, lo, hi) - lo) / step;
+    size_t i = std::min(size_t(q), v.size() - 2);
+    double t = q - double(i), r[5];
+    for (size_t k = 0; k < 5; k++) r[k] = v[i][k] + t * (v[i + 1][k] - v[i][k]);
+    return {r[0], r[1], r[2], r[3], r[4], alpha < a_min || alpha > a_max};
 }
 
-template <class F>
-SectionTable::Coefficients SectionTable::blend(double re, double flap, F f) const {
-    auto locate = [](const Vec& g, double x, size_t& i, double& t) {
-        i = 0, t = 0;
-        if (g.size() < 2) return;
-        x = std::clamp(x, g.front(), g.back());
-        while (i + 2 < g.size() && x > g[i + 1]) i++;
-        t = (x - g[i]) / (g[i + 1] - g[i]);
-    };
-    size_t i, j;
-    double t, u;
-    locate(log_re, std::log(std::max(re, 1.0)), i, t), locate(flaps, flap, j, u);
-    Coefficients c{};
-    double lcd = 0;
-    for (int q = 0; q < 4; q++) {
-        double w = (q & 1 ? t : 1 - t) * (q & 2 ? u : 1 - u);
+SectionCurve::Coefficients SectionTables::View::at(double alpha) const {
+    SectionCurve::Coefficients c{0, 0, 0, 0, 0, false};
+    for (size_t k = 0; k < 4; k++) {
+        const double w = weight[k];
         if (w == 0) continue;
-        Coefficients v = f(rows[(j + (q >> 1)) * log_re.size() + i + (q & 1)]);
-        c.cl += w * v.cl, lcd += w * std::log(v.cd), c.cm += w * v.cm, c.xtr_top += w * v.xtr_top, c.xtr_bot += w * v.xtr_bot;
-        c.extrapolated |= v.extrapolated;
+        auto q = curve[k]->at(alpha);
+        c.cl += w * q.cl, c.cd += w * q.cd, c.cm += w * q.cm, c.xtr_top += w * q.xtr_top, c.xtr_bot += w * q.xtr_bot, c.extrapolated |= q.extrapolated;
     }
-    c.cd = std::exp(lcd);
+    c.cd = std::exp(c.cd);
     return c;
 }
-
-SectionTable::Coefficients SectionTable::at(double alpha, double re, double flap) const {
-    return blend(re, flap, [&](const Row& r) {
-        double q = (std::clamp(alpha, lo, hi) - lo) / step;
-        size_t i = std::min(size_t(q), r.v.size() - 2);
-        double t = q - double(i);
-        std::array<double, 5> v;
-        for (int k = 0; k < 5; k++) v[k] = r.v[i][k] + t * (r.v[i + 1][k] - r.v[i][k]);
-        return Coefficients{v[0], v[1], v[2], v[3], v[4], alpha < r.a_min || alpha > r.a_max};
-    });
+double SectionTables::View::cl_max() const {
+    double m = 0;
+    for (size_t k = 0; k < 4; k++)
+        if (weight[k] > 0) m += weight[k] * curve[k]->cl_max;
+    return m;
 }
 
-SectionTable::Coefficients SectionTable::at_cl(double cl, double re, double flap) const {
-    return blend(re, flap, [&](const Row& r) {
-        size_t a = size_t((r.a_lo - lo) / step), b = std::min(size_t((r.a_hi - lo) / step) + 1, r.v.size() - 1);
-        while (b - a > 1) {
-            size_t m = (a + b) / 2;
-            (r.v[m][0] < cl ? a : b) = m;
+std::vector<std::pair<SectionTables::Key, double>> SectionTables::corners(const Need& n) {
+    const double r = std::log2(std::clamp(n.re, 1e4, 1e9) / 1e4), f = n.hinge > 0 ? std::clamp(n.flap, -40.0, 40.0) / 5 : 0;
+    const int ir = int(std::floor(r)), jf = int(std::floor(f));
+    std::vector<std::pair<Key, double>> out;
+    for (int q = 0; q < 4; q++) {
+        const double w = (q & 1 ? r - ir : 1 - (r - ir)) * (q & 2 ? f - jf : 1 - (f - jf));
+        const int flap = 5 * (jf + (q >> 1));
+        if (w > 0) out.push_back({{n.foil, flap ? n.hinge : 0, flap, ir + (q & 1)}, w});
+    }
+    return out;
+}
+SectionTables::View SectionTables::view(const Need& n) const {
+    View v;
+    size_t i = 0;
+    for (auto& [k, w] : corners(n)) {
+        auto c = curves.find(k);
+        if (c == curves.end())  // the nearest Reynolds number that was computed
+            for (int d = 1; d < 20 && c == curves.end(); d++)
+                for (int side : {-d, d})
+                    if (c == curves.end()) c = curves.find({k.foil, k.hinge, k.flap, k.re + side});
+        for (int f = k.flap; c == curves.end() && f; ) {  // or the nearest flap angle
+            f -= f > 0 ? 5 : -5;
+            Need m = n;
+            m.flap = f;
+            for (auto& [q, u] : corners(m))
+                if (c == curves.end()) c = curves.find(q);
         }
-        double dl = r.v[b][0] - r.v[a][0], t = dl != 0 ? (cl - r.v[a][0]) / dl : 0;
-        bool out = t < -0.01 || t > 1.01;
-        t = std::clamp(t, 0.0, 1.0);
-        std::array<double, 5> v;
-        for (int k = 0; k < 5; k++) v[k] = r.v[a][k] + t * (r.v[b][k] - r.v[a][k]);
-        return Coefficients{v[0], v[1], v[2], v[3], v[4], out};
-    });
+        if (c == curves.end()) throw Error("no section polar for '" + n.foil + "'");
+        v.curve[i] = &c->second, v.weight[i++] = w;
+    }
+    return v;
 }
-
-double SectionTable::alpha0(double re, double flap) const {
-    return blend(re, flap, [](const Row& r) { return Coefficients{r.a0, 1, 0, 0, 0, false}; }).cl;
-}
-double SectionTable::cl_max(double re, double flap) const {
-    return blend(re, flap, [](const Row& r) { return Coefficients{r.clmax, 1, 0, 0, 0, false}; }).cl;
-}
-
-SectionTable SectionTable::build(const Foil& foil, const FlowConditions& flow, double re_min, double re_max, const Vec& flaps, const Progress& prog) {
-    SectionTable t;
-    re_min = std::clamp(re_min, 2e4, 1e9), re_max = std::clamp(re_max, re_min, 1e9);
-    int n = re_max > 1.02 * re_min ? 1 + int(std::ceil(std::log(re_max / re_min) / std::log(1.9))) : 1;
-    for (int i = 0; i < n; i++) t.log_re.push_back(n == 1 ? std::log(re_min) : std::log(re_min) + std::log(re_max / re_min) * i / (n - 1));
-    t.flaps = flaps.empty() ? Vec{0.0} : flaps;
-    t.rows.resize(t.log_re.size() * t.flaps.size());
-    std::pair<double, double> hinge = foil.hinge.value_or(std::pair(0.75, 0.5));
-    parallel_for(t.rows.size(), [&](size_t k) {
+void SectionTables::prepare(const FoilMap& foils, const std::vector<Need>& needs, const FlowConditions& flow, const Progress& prog) {
+    const std::array<double, 4> now{std::round(flow.mach * 50) / 50, flow.ncrit, flow.xtr_top, flow.xtr_bot};
+    if (now != settings) curves.clear(), settings = now;
+    std::map<Key, std::optional<SectionCurve>> todo;
+    for (auto& n : needs)
+        for (auto& [k, w] : corners(n))
+            if (!curves.contains(k)) todo[k];
+    std::vector<std::pair<const Key, std::optional<SectionCurve>>*> list;
+    for (auto& t : todo) list.push_back(&t);
+    std::atomic<size_t> done{0};
+    parallel_for(list.size(), [&](size_t i) {
         prog.check();
+        auto& [k, curve] = *list[i];
+        const Foil& base = foils.at(k.foil);
         PolarSettings s;
-        s.flow = flow, s.flow.re = std::exp(t.log_re[k % t.log_re.size()]), s.flow.re_type = s.flow.mach_type = 1;
+        s.flow = flow, s.flow.mach = now[0], s.flow.re = 1e4 * std::exp2(k.re), s.flow.re_type = s.flow.mach_type = 1;
         s.flow.max_iter = 50, s.values = range(-14, 20, 1), s.thorough = false;
-        Progress quiet;
-        t.rows[k] = tabulate(run_polar(foil.flapped(hinge.first, hinge.second, t.flaps[k / t.log_re.size()]), s, quiet));
+        const double y = base.hinge && std::abs(base.hinge->first - k.hinge) < 1e-9 ? base.hinge->second : 0.5;
+        const Foil f = k.flap ? base.flapped(k.hinge, y, k.flap) : base;
+        Polar p = run_polar(f, s);
+        if (p.points.size() < 8) s.thorough = true, s.flow.max_iter = 100, p = run_polar(f, s);
+        curve.emplace(p);
+        prog.stage(fmt("section polar %zu of %zu", ++done, list.size()));
+        prog.set(double(done) / double(list.size()));
     });
-    return t;
+    for (auto& [k, c] : todo) curves.emplace(k, std::move(*c));
 }
 
 // ---- optimisation --------------------------------------------------------------------------------
