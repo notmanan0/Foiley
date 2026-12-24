@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_BUILD_TYPE)  # before project(), which would choose Debug with some compilers
   set(CMAKE_BUILD_TYPE Release CACHE STRING "")
 endif()
-project(foiley VERSION 3.0.0 LANGUAGES CXX)
+project(foiley VERSION 3.1.0 LANGUAGES CXX)
 
 option(FOILEY_STUDIO "Build the desktop application (downloads Dear ImGui, ImPlot and GLFW)" ON)
 option(FOILEY_NATIVE "Optimise for this computer's processor" OFF)

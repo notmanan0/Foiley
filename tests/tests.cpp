@@ -894,6 +894,29 @@ static void joints() {
         scan(g, fmt("fin at %.3f m", z), 1.65);
     }
     for (double z : {-0.05, 0.0, 0.03, 0.06}) scan(with_fuselage(p.planes.at(0), z), fmt("fuselage, fin at %.2f m", z), 1.7);
+
+    // fins at the tips of a tail: wherever they touch, the corner is the same. Its thickness gives a little lift
+    {
+        const FoilMap f{{"0009", Foil::naca("0009")}};
+        for (double y : {0.243, 0.25, 0.2565})
+            for (double z : {-0.01, 0.0, 0.003}) {
+                Plane g = wing(0.5, 0.15, 0.15, 0, "0009");
+                for (double side : {-1.0, 1.0}) {
+                    Wing w = wing(0.24, 0.15, 0.09, 0.06, "0009").wings[0];
+                    w.two_sided = false, w.rx = 90, w.position = {0, side * y, z}, w.name = side < 0 ? "Left" : "Right";
+                    g.wings.push_back(w);
+                }
+                AeroSettings a;
+                a.viscous = false, a.surface = true;
+                AeroModel m(g, f, a);
+                a.surface = false;
+                AeroModel l(g, f, a);
+                m.set_cog({}), l.set_cog({});
+                const auto flat = m.solve(at(0)), up = m.solve(at(4));
+                near(flat.cl, 0.0237, 0.007, fmt("tail with fins at y %.4f, z %.3f: lift at 0 degrees", y, z)), near(flat.cy, 0, 1e-5, "and no side force");
+                near(up.cl - flat.cl, l.solve(at(4)).cl, 0.065, "its lift at 4 degrees, against the lattice");
+            }
+    }
 }
 
 // ---- published measurements of wings, flaps, propellers ------------------------------------------------------------------

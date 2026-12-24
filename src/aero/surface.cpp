@@ -96,6 +96,39 @@ void AeroModel::add_skin() {
         }
         section(S, S.mix, o.x, o.z), o.sunk_a.assign(m + 1, 0), o.sunk_b.assign(m + 1, 0), all.push_back(std::move(o));
     }
+    // Strips that mirror each other in y = 0 are cut alike, whatever rounding makes of points right on a surface: what
+    // happens to the first of a pair is repeated on the second
+    struct Pair {
+        size_t from, to;
+        bool turned;  // the upper side of the one mirrors the lower side of the other
+        bool swapped;  // edge a mirrors edge b
+    };
+    std::vector<Pair> pairs;
+    auto mirrored = [](Vec3 p) { return Vec3{p.x, -p.y, p.z}; };
+    for (size_t k = 0; k < all.size(); k++)
+        for (size_t q = 0; q < all.size(); q++) {
+            if (q == k || strips[k].quarter.y <= 1e-6 * mac || (mirrored(strips[k].quarter) - strips[q].quarter).norm() > 1e-6 * mac) continue;
+            for (int way = 0; way < 4; way++) {
+                const Pair t{k, q, way % 2 == 1, way < 2};
+                double off = 0;
+                for (size_t i = 0; i <= m; i++)
+                    for (bool second : {false, true}) off = std::max(off, (mirrored(all[k].edge(second)[i]) - all[q].edge(second != t.swapped)[t.turned ? m - i : i]).norm());
+                if (off < 1e-6 * mac) {
+                    pairs.push_back(t);
+                    break;
+                }
+            }
+        }
+    auto repeat = [&](const Outline& from, const Strip& S, Outline& to, Strip& T, const Pair& t) {
+        Outline f = from;
+        for (bool second : {false, true})
+            for (size_t i = 0; i <= m; i++) {
+                const size_t j = t.turned ? m - i : i;
+                to.edge(second != t.swapped)[j] = mirrored(f.edge(second)[i]), to.sunk(second != t.swapped)[j] = f.sunk(second)[i];
+            }
+        to.trimmed = f.trimmed, T.width = S.width, T.centre = t.swapped ? 1 - S.centre : S.centre;
+        (t.swapped ? T.b : T.a).le = mirrored(S.a.le), (t.swapped ? T.a : T.b).le = mirrored(S.b.le);
+    };
     std::vector<Outline> uncut = all;  // with small gaps closed, see below
     std::vector<Strip> uncut_strips = strips;
     auto in_body = [&](Vec3 p) { return std::ranges::any_of(pl.bodies, [&](const Body& b) { return inside(b, p); }); };
@@ -171,6 +204,7 @@ void AeroModel::add_skin() {
             ((tip != port) ? S.b : S.a).le += way * most;
         }
     });
+    for (auto& t : pairs) repeat(all[t.from], strips[t.from], all[t.to], strips[t.to], t);
     uncut = all, uncut_strips = strips;
 
     // A wing that enters another one, or passes through a body, ends at its surface: at the root, at the tip, or on both sides.
@@ -249,6 +283,16 @@ void AeroModel::add_skin() {
                     low = std::min(low, from[i]), high = std::max(high, to[i]);
                     break;
                 }
+            // The trailing edge is so thin that it can just miss the other part. It ends where the lines beside it do, or the wake
+            // would leave on both sides
+            for (size_t i = 0, best = m + 1; i <= half && xs[half - i] > 0.95; i++)
+                for (size_t j : {i, m - i})
+                    if (best > m && from[j] >= 0) {
+                        best = j;
+                        for (size_t q = 0; q <= half && xs[half - q] > 0.95; q++)
+                            for (size_t o : {q, m - q})
+                                if (from[o] < 0) from[o] = from[best], to[o] = to[best];
+                    }
             {
                 std::lock_guard g(guard);
                 for (int w : others) w < int(pl.wings.size()) ? crossings.push_back({strips[k].wing, w}) : joints.push_back({strips[k].wing, w - int(pl.wings.size())});
@@ -267,6 +311,7 @@ void AeroModel::add_skin() {
                 const double first = outward ? least : most, end = outward ? most : least, sign = outward ? 1 : -1;
                 double carried = 0;
                 bool open = true;  // whether the strip before is gone
+                const bool slanted = distance(std::min(first, end), std::max(first, end)) < 0.5;  // one strip can end in the whole cut
                 for (long q = outward ? long(first) : long(std::ceil(first)) - 1; q >= 0 && q < long(count); q += outward ? 1 : -1) {
                     const double begin = double(outward ? q : q + 1), stop = double(outward ? q + 1 : q);
                     if (sign * (end - begin) <= 0 && !open) break;
@@ -277,7 +322,7 @@ void AeroModel::add_skin() {
                     Outline& o = twice ? half.outline : all[k + size_t(q)];
                     Strip& S = twice ? half.strip : strips[k + size_t(q)];
                     const bool next = outward ? q + 1 < long(count) : q > 0;
-                    if (left < 0.5 && (next || (outward ? low > 0.5 : high < double(count) - 0.5))) {  // too narrow to stand alone
+                    if ((left < 0.5 || (slanted && open && next && sign * (stop - end) < 0.3)) && (next || (outward ? low > 0.5 : high < double(count) - 0.5))) {  // too narrow to stand alone
                         gone[size_t(q)] = 1, carried += left * S.width, open = true;
                         continue;
                     }
@@ -301,6 +346,15 @@ void AeroModel::add_skin() {
             j = std::max(last, std::min(size_t(high * fine), samples - 1));
         }
     });
+    for (auto& t : pairs) {
+        std::erase_if(halves, [&](const Half& h) { return h.before == t.to; });
+        for (size_t i = 0, n = halves.size(); i < n; i++)
+            if (halves[i].before == t.from) {
+                Half h{t.to, uncut[t.to], uncut_strips[t.to]};
+                repeat(halves[i].outline, halves[i].strip, h.outline, h.strip, t), halves.push_back(std::move(h));
+            }
+        repeat(all[t.from], strips[t.from], all[t.to], strips[t.to], t), dropped[t.to] = dropped[t.from];
+    }
     for (size_t k = all.size(); k-- > 0;) {
         if (dropped[k]) all.erase(all.begin() + long(k)), strips.erase(strips.begin() + long(k));
         for (Half& h : halves)
