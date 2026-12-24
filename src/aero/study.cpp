@@ -338,9 +338,11 @@ std::string StudyResult::summary() const {
     }
     std::string s = fmt("mass %.3f kg, CoG x %.4f m, area %.4f m2, span %.3f m, mean chord %.4f m\n", mass, cog.x, area, span, mac);
     s += fmt("best L/D %.2f at alpha %.2f, %.2f m/s, CL %.3f\n", ld->cl / ld->cd, ld->state.alpha, ld->state.speed, ld->cl);
-    s += fmt("%s CL %.3f at alpha %.2f", top->stalled || top != &points.back() ? "maximum" : "largest computed", top->cl, top->state.alpha);
-    if (mass > 0) s += fmt(" (level flight at %.2f m/s)", std::sqrt(2 * mass * g0 / (atmosphere(study.altitude).rho * area * std::max(top->cl, 1e-6))));
-    s += "\n";
+    if (study.vary == Vary::Alpha) {
+        s += fmt("%s CL %.3f at alpha %.2f", top != &points.back() ? "maximum" : "largest computed", top->cl, top->state.alpha);
+        if (mass > 0) s += fmt(" (level flight at %.2f m/s)", std::sqrt(2 * mass * g0 / (atmosphere(study.altitude).rho * area * std::max(top->cl, 1e-6))));
+        s += "\n";
+    }
     if (sink) s += fmt("lowest sink rate %.3f m/s at %.2f m/s\n", sink->sink(), sink->state.speed);
     if (!failed.empty()) {
         s += "no solution at";

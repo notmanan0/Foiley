@@ -254,7 +254,7 @@ Plane Plane::glider(const std::string& wf, const std::string& tf) {
     v.name = "Fin", v.kind = WingKind::Fin, v.position = {0.95, 0, 0.05}, v.rx = 90, v.two_sided = false, v.mass = 0.05;
     v.sections = {{0, 0.20, 0, 0, 0, tf, ""}, {0.29, 0.12, 0.08, 0, 0, tf, ""}}, v.flaps = {{"rudder", 0, 0.29, 0.65, 1, false}};
     p.wings = {w, e, v};
-    p.point_masses = {{"battery and ballast", 0.6, {-0.08, 0, 0}}};
+    p.point_masses = {{"battery and ballast", 0.6, {-0.13, 0, 0}}};
     return p;
 }
 
@@ -495,7 +495,9 @@ std::string Plane::avl(const FoilMap& foils, double mach) const {
             for (auto& f : w.flaps)
                 for (double y : {f.from, f.to})
                     if (y > w.sections.front().y && y < w.sections.back().y) ys.insert(y);
-            for (double y : ys) {
+            std::vector<double> order(ys.begin(), ys.end());
+            if (port) std::reverse(order.begin(), order.end());  // AVL wants a surface from port to starboard
+            for (double y : order) {
                 Frame f = w.frame(y, port);
                 double in_plane = f.chord.norm();
                 s += fmt("SECTION\n%.6g %.6g %.6g %.6g %.4f\n", f.le.x, f.le.y, f.le.z, in_plane, std::asin(std::clamp(-f.chord.z / in_plane, -1.0, 1.0)) / rad);
@@ -529,7 +531,7 @@ std::string Plane::stl(const FoilMap& foils) const {
             for (size_t k = 0; k + 1 < g[i].size(); k++) put(g[i][k], g[i + 1][k], g[i + 1][k + 1]), put(g[i][k], g[i + 1][k + 1], g[i][k + 1]);
         for (bool end : {false, true}) {  // flat caps
             auto& r = end ? g.back() : g.front();
-            for (size_t k = 1; k + 2 < r.size(); k++) end ? put(r[0], r[k], r[k + 1]) : put(r[0], r[k + 1], r[k]);
+            for (size_t k = 1; k + 2 < r.size(); k++) end ? put(r[0], r[k + 1], r[k]) : put(r[0], r[k], r[k + 1]);
         }
     };
     const Vec xc = distribution(Spacing::Cosine, 40);
@@ -546,7 +548,7 @@ std::string Plane::stl(const FoilMap& foils) const {
                 r.push_back(r[0]);
                 g.push_back(r);
             }
-            skin(g, !port);
+            skin(g, port);
         }
     for (const Body& b : bodies) {
         std::vector<std::vector<Vec3>> g;
@@ -555,7 +557,7 @@ std::string Plane::stl(const FoilMap& foils) const {
             for (int k = 0; k <= 32; k++) r.push_back(b.surface(b.frames[0].x + t * b.length(), 2 * pi * (k % 32) / 32));
             g.push_back(r);
         }
-        skin(g, true);
+        skin(g, false);
     }
     std::memcpy(&s[80], &count, 4);
     return s;
