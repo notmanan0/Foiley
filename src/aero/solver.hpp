@@ -13,13 +13,16 @@ struct AeroSettings {
     double ncrit = 9, xtr_top = 1, xtr_bot = 1;
     Air air;
     double height = 0;      // of the CoG above the ground, m; 0 is free air
+    double seal = 0.03;     // surface method: a wing that ends this close to a body or another wing, in chords, reaches it
     double extra_cda = 0;   // drag area of parts that are not modelled, m^2
+    double technology = 0.90;  // of the sections in Korn's relation for shock drag: 0.95 for supercritical ones; 0: no shock drag
 };
 
 /// Flight condition. Rates are rad/s about the aircraft's forward, starboard and downward axes.
 struct State {
     double speed = 15, alpha = 0, beta = 0, p = 0, q = 0, r = 0;
     std::map<std::string, double> controls;  // deg
+    double throttle = 1;                     // share of the propellers' rpm, or of a thrust that is given
 };
 
 struct StripResult {
@@ -27,21 +30,34 @@ struct StripResult {
     bool port = false;
     double y = 0, chord = 0, re = 0, cl = 0, cl_max = 0, cd = 0, cm = 0, alpha = 0;  // y along the developed span; alpha effective
     double downwash = 0, xtr_top = 1, xtr_bot = 1;                                 // induced angle, deg
-    bool stalled = false, extrapolated = false;
-    Vec3 quarter, force;
+    double cdw = 0, hinge = 0;                                                     // shock drag; hinge moment, N m, positive trailing edge down
+    bool stalled = false, extrapolated = false, past_divergence = false;
+    Vec3 quarter, force, moment;  // the moment about `quarter`
+    double y_in = 0, y_out = 0;
 };
 
 struct Point {
     State state;
-    double cl = 0, cy = 0, cd = 0, cdi = 0, cdv = 0, cdp = 0;  // cdp: bodies and extra parts
-    double cr = 0, cm = 0, cn = 0;                             // roll, pitch, yaw about the CoG, stability axes
+    double cl = 0, cy = 0, cd = 0, cdi = 0, cdv = 0, cdp = 0;  // of the air alone; cdv with shock drag; cdp: bodies and extra parts
+    double cdw = 0;                                            // shock drag
+    double cr = 0, cm = 0, cn = 0;                             // roll, pitch, yaw about the CoG, stability axes, with the propellers
     double lift = 0, drag = 0, x_cp = 0, efficiency = 0;       // N, m, span efficiency
-    Vec3 force, moment;                                        // N and N m in geometry axes, about the CoG
+    Vec3 force, moment;                                        // N and N m in geometry axes, about the CoG, with the propellers
+    Vec3 thrust;                                               // N, of the propellers
+    double shaft_power = 0;                                    // W, all propellers
+    /// Moment about the hinge line of one control surface on one side, N m, positive when it pushes the trailing edge down.
+    struct Hinge {
+        std::string control;
+        int wing;
+        bool port;
+        double moment;
+    };
+    std::vector<Hinge> hinges;
     std::vector<Vec3> wing_force, wing_moment;
     std::vector<StripResult> strips;
     std::vector<float> dcp;  // lattice: pressure difference per panel, [strip * chordwise + i]
     std::vector<float> cp;   // surface method: pressure coefficient of each panel of skin()
-    bool converged = true, stalled = false;
+    bool converged = true, stalled = false, past_divergence = false;  // past the drag-divergence Mach number somewhere
     double sink() const { return state.speed * cd / std::hypot(cl, cd); }
 };
 
@@ -55,13 +71,14 @@ public:
     /// Influence coefficients for one wind direction and Mach number, reused by nearby states (derivatives). `last`, of an
     /// earlier call, saves most of the work when the Mach number is about the same.
     struct Influence;
-    std::shared_ptr<const Influence> influence(const State& s, const Influence* last = nullptr) const;
+    std::shared_ptr<const Influence> influence(const State& s, const Influence* last = nullptr, double tolerance = 2e-5) const;
     Point solve(const State& s, const Influence* shared = nullptr) const;
 
     const Plane& plane() const { return pl; }
     const Inertia& inertia() const { return in; }
     const AeroSettings& settings() const { return cfg; }
     const FoilMap& foils() const { return foil; }
+    std::shared_ptr<SectionTables> tables() const { return tab; }
     double area = 1, span = 1, mac = 1;
     void set_cog(Vec3 c) { in.cog = c; }
     /// Corners of a panel, for display.
@@ -96,6 +113,8 @@ private:
         double mix = 0, hinge = 0;
         Frame a, b;                                        // the edges, with their blend of foils
         double mix_a = 0, mix_b = 0;
+        FlapKind kind = FlapKind::Plain;
+        double thickness = 0;  // over the chord
     };
     /// Trailing vortex sheet: it carries the mean circulation of `strip` and `twin`. A wing that starts inside a body has more
     /// of them than strips: there both halves share the sheet.
@@ -115,6 +134,7 @@ private:
     struct Loads {
         std::vector<Vec3> force, moment;  // of the strips
         Vec3 body_force, body_moment;
+        double cross_drag = 0;  // of the bodies, N
     };
     struct BodyStation {
         int body;
@@ -128,9 +148,11 @@ private:
     std::shared_ptr<SectionTables> tab;
     std::vector<Strip> strips;
     std::vector<BodyStation> stations;
+    std::vector<std::shared_ptr<const RotorCurve>> rotors;  // of the propellers with blades
     std::vector<std::string> names;
     std::vector<WakeStrip> wakes;
-    std::vector<std::array<int, 2>> joints;  // wings that enter a body, with that body
+    std::vector<std::array<int, 2>> joints;     // wings that enter a body, with that body
+    std::vector<std::array<int, 2>> crossings;  // wings that enter another wing, with that wing
     Vec grid, xc, gcl, gcm;  // chordwise vortex and control stations, and the 2D lattice's response to slope
     double slope2d = 0;
     Vec body_normal;                      // lattice: normal velocity at the control points for a unit cross-flow (y, then z) at each body station
@@ -157,6 +179,12 @@ private:
     mutable std::shared_ptr<const Base> recent;
 
     double deflection(const Strip& s, const State& st) const;
+    /// Thrust (N, along forward()) and torque of a propeller.
+    std::pair<double, double> propeller(size_t i, const State& s) const;
+    SectionTables::Need need(const Strip& s, bool outer, Vec3 wash, double flap, double speed) const;
+    /// Sine of the angle between the air and the strip's quarter-chord line.
+    static double straight(const Strip& s, Vec3 wash) { return std::max((wash / std::max(wash.norm(), 1e-6)).cross((s.bound_b[0] - s.bound_a[0]).unit()).norm(), 0.2); }
+    Vec3 cross_flow_force(const BodyStation& b, Vec3 cross) const { return cross * (cross.norm() * 0.5 * cfg.air.rho * 0.7 * 1.2 * 2 * b.radius * b.length); }
     Vec3 onset(const State& s, Vec3 at) const;
     Vec3 body_wash(size_t station, Vec3 at, Vec3 cross, double source) const;
     void add_skin();

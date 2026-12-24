@@ -16,6 +16,10 @@ const std::string& Wing::foil(size_t i, bool port) const {
     const Section& s = sections[i];
     return port && !s.foil_left.empty() ? s.foil_left : s.foil;
 }
+bool Wing::flexible() const {
+    return std::ranges::any_of(sections, [](const Section& s) { return s.ei > 0 || s.gj > 0; });
+}
+Vec3 Propeller::forward() const { return (X * -1).rotated(Y, pitch * rad).rotated(Z, -yaw * rad); }
 Vec3 Wing::to_plane(Vec3 p) const { return p.rotated(X, rx * rad).rotated(Y, ry * rad).rotated(Z, rz * rad); }
 
 void Wing::make_left_half() { two_sided = false, left_half = true, rz += ry, ry = 0; }
@@ -42,7 +46,15 @@ Frame Wing::frame(double y, bool port) const {
     double l = sections[i + 1].y - sections[i].y, t = l > 0 ? std::clamp((y - sections[i].y) / l, 0.0, 1.0) : 0;
     Frame a = placed(i), b = placed(i + 1), r{lerp(a.le, b.le, t), lerp(a.chord, b.chord, t), lerp(a.up, b.up, t).unit(), y};
     if (port) r.le.y = -r.le.y, r.chord.y = -r.chord.y, r.up.y = -r.up.y;
-    return {position + to_plane(r.le), to_plane(r.chord), to_plane(r.up), y};
+    Frame out{position + to_plane(r.le), to_plane(r.chord), to_plane(r.up), y};
+    if (const Bend& q = bend[port]; !q.y.empty()) {
+        const size_t k = std::clamp<size_t>(size_t(std::upper_bound(q.y.begin(), q.y.end(), y) - q.y.begin()), 1, q.y.size() - 1);
+        const double u = std::clamp((y - q.y[k - 1]) / (q.y[k] - q.y[k - 1]), 0.0, 1.0);
+        const Vec3 turn = lerp(q.turn[k - 1], q.turn[k], u), axis = out.le + out.chord * elastic_axis + lerp(q.move[k - 1], q.move[k], u);
+        if (const double angle = turn.norm(); angle > 0) out.chord = out.chord.rotated(turn / angle, angle), out.up = out.up.rotated(turn / angle, angle);
+        out.le = axis - out.chord * elastic_axis;
+    }
+    return out;
 }
 
 template <class F>
@@ -337,6 +349,12 @@ Plane Plane::glider(const std::string& wf, const std::string& tf) {
 // ---- JSON ----------------------------------------------------------------------------------------------------------
 
 static const char* kinds[] = {"Main", "Elevator", "Fin", "Other"};
+static const char* flap_kinds[] = {"plain", "split", "slotted", "fowler"};
+static FlapKind flap_kind(const std::string& s) {
+    for (int k = 0; k < 4; k++)
+        if (s == flap_kinds[k]) return FlapKind(k);
+    throw Error("a flap is plain, split, slotted or fowler, not '" + s + "'");
+}
 
 static Json masses(const std::vector<PointMass>& v) {
     Json::Array a;
@@ -356,24 +374,30 @@ Json Plane::json() const {
         for (const Section& s : w.sections) {
             Json::Object o{{"y", s.y}, {"chord", s.chord}, {"offset", s.offset}, {"dihedral", s.dihedral}, {"twist", s.twist}, {"foil", s.foil}};
             if (!s.foil_left.empty()) o.emplace_back("foil_left", s.foil_left);
+            if (s.ei > 0) o.emplace_back("ei", s.ei);
+            if (s.gj > 0) o.emplace_back("gj", s.gj);
             ss.push_back(o);
         }
         for (const Flap& f : w.flaps) {
             Json::Object o{{"control", f.control}, {"from", f.from}, {"to", f.to}, {"hinge", f.hinge}, {"gain", f.gain}, {"differential", f.differential}};
+            if (f.kind != FlapKind::Plain) o.emplace_back("kind", flap_kinds[int(f.kind)]);
             fs.push_back(o);
         }
         ws.push_back(Json::Object{{"name", w.name}, {"kind", kinds[int(w.kind)]}, {"position", w.position}, {"rx", w.rx}, {"ry", w.ry}, {"rz", w.rz},
                                   {"two_sided", w.two_sided}, {"left_half", w.left_half}, {"mass", w.mass}, {"sections", ss}, {"flaps", fs},
-                                  {"point_masses", masses(w.point_masses)}});
+                                  {"point_masses", masses(w.point_masses)}, {"elastic_axis", w.elastic_axis}});
     }
     for (const Body& b : bodies) {
         Json::Array fr;
         for (auto& f : b.frames) fr.push_back(Json::Object{{"x", f.x}, {"z", f.z}, {"half_width", f.half_width}, {"half_height", f.half_height}});
         bs.push_back(Json::Object{{"name", b.name}, {"position", b.position}, {"exponent", b.exponent}, {"mass", b.mass}, {"frames", fr}});
     }
-    for (const Propeller& p : propellers)
-        ps.push_back(Json::Object{{"name", p.name}, {"position", p.position}, {"diameter", p.diameter}, {"thrust", p.thrust}, {"rpm", p.rpm},
-                                  {"efficiency", p.efficiency}, {"clockwise", p.clockwise}});
+    for (const Propeller& p : propellers) {
+        Json o(Json::Object{{"name", p.name}, {"position", p.position}, {"diameter", p.diameter}, {"thrust", p.thrust}, {"rpm", p.rpm},
+                            {"efficiency", p.efficiency}, {"clockwise", p.clockwise}, {"pitch", p.pitch}, {"yaw", p.yaw}});
+        if (p.rotor) o.set("rotor", p.rotor->json());
+        ps.push_back(o);
+    }
     return Json::Object{{"name", name}, {"description", description}, {"wings", ws}, {"bodies", bs}, {"propellers", ps}, {"point_masses", masses(point_masses)}};
 }
 
@@ -401,11 +425,13 @@ Plane Plane::from_json(const Json& j) {
             Section c{s["y"].number(0), s["chord"].number(0), s["offset"].number(0), s["dihedral"].number(0), s["twist"].number(0),
                       s["foil"].string(s["foil_right"].string()), s["foil_left"].string()};
             if (c.foil_left == c.foil) c.foil_left.clear();
+            c.ei = s["ei"].number(0), c.gj = s["gj"].number(0);
             w.sections.push_back(c);
         }
         for (const Json& f : q["flaps"].items())
             w.flaps.push_back({f["control"].string(), f["from"].number(0), f["to"].number(1e9), f["hinge"].number(0.75), f["gain"].number(1),
-                               f["differential"].boolean(false)});
+                               f["differential"].boolean(false), flap_kind(f["kind"].string("plain"))});
+        w.elastic_axis = q["elastic_axis"].number(0.35);
         p.wings.push_back(w);
     }
     for (const Json& q : j["bodies"].items()) {
@@ -434,9 +460,11 @@ Plane Plane::from_json(const Json& j) {
         b.name = q["name"].string("Fuselage"), b.position += q["position"].point(), b.exponent = q["exponent"].number(2), b.mass = q["mass"].number(0);
         if (b.frames.size() >= 2) p.bodies.push_back(b);
     }
-    for (const Json& q : j["propellers"].items())
+    for (const Json& q : j["propellers"].items()) {
         p.propellers.push_back({q["name"].string("Propeller"), q["position"].point(), q["diameter"].number(0.25), q["thrust"].number(0), q["rpm"].number(0),
-                                q["efficiency"].number(0.75), q["clockwise"].boolean(true)});
+                                q["efficiency"].number(0.75), q["clockwise"].boolean(true), q["pitch"].number(0), q["yaw"].number(0), {}});
+        if (!q["rotor"].is_null()) p.propellers.back().rotor = Rotor::from_json(q["rotor"]);
+    }
     p.point_masses = masses(j["point_masses"]);
     return p;
 }

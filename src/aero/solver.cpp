@@ -12,6 +12,12 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
     if (area <= 0) area = m.area(), span = m.span();
     const int nc = std::clamp(cfg.chordwise, 1, 40);
     cfg.chordwise = nc;
+    for (const Propeller& p : pl.propellers) rotors.push_back(p.rotor ? rotor_curve(*p.rotor, foil, cfg.air, p.rpm, cfg.ncrit) : nullptr);
+    std::map<std::string, double> thick;
+    auto thickness = [&](const std::string& n) {
+        auto [t, added] = thick.emplace(n, 0);
+        return added ? t->second = foils.at(n).props().thickness : t->second;
+    };
 
     // chordwise: vortices at 1/4 and control points at 3/4 of each panel; solved once in 2D to know the lattice's own lift slope
     grid = distribution(nc > 3 ? Spacing::Cosine : Spacing::Uniform, nc);
@@ -46,6 +52,9 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
         for (auto& f : W.flaps)
             for (double y : {f.from, f.to})
                 if (y > y0 && y < y0 + L) cuts.push_back(y);
+        if (cfg.surface)
+            for (bool port : W.sides())
+                for (double y : wing_crossings(pl, w, port)) cuts.push_back(y);
         std::sort(cuts.begin(), cuts.end());
         const double full = m.span() / 2, share = std::clamp(std::sqrt(L / full), 0.4, 1.0);
         const int want = std::max(3, int(std::lround(cfg.strips * share)));
@@ -83,15 +92,16 @@ AeroModel::AeroModel(const Plane& plane, const FoilMap& foils, const AeroSetting
                 S.mix_a = mix(A.y), S.mix_b = mix(B.y);
                 const Vec &fa = slopes(S.inner), &fb = slopes(S.outer);
                 for (int j = 0; j < nc; j++) S.slope.push_back(fa[j] + S.mix * (fb[j] - fa[j]));
+                S.thickness = thickness(S.inner) + S.mix * (thickness(S.outer) - thickness(S.inner));
                 S.flap_part.assign(nc, 0);
                 for (auto& f : W.flaps) {
                     if (S.y < f.from || S.y > f.to) continue;
-                    if (!S.flap.empty() && (S.all_moving != (f.hinge <= 0) || (f.hinge > 0 && S.hinge != f.hinge)))
-                        throw Error("wing '" + W.name + "': control surfaces with different hinges overlap");
+                    if (!S.flap.empty() && (S.all_moving != (f.hinge <= 0) || (f.hinge > 0 && (S.hinge != f.hinge || S.kind != f.kind))))
+                        throw Error("wing '" + W.name + "': control surfaces with different hinges or of different kinds overlap");
                     int c = int(std::find(names.begin(), names.end(), f.control) - names.begin());
                     S.flap.emplace_back(c, port && f.differential ? -f.gain : f.gain);
                     S.all_moving = f.hinge <= 0;
-                    if (!S.all_moving) S.hinge = f.hinge;
+                    if (!S.all_moving) S.hinge = f.hinge, S.kind = f.kind;
                     for (int j = 0; j < nc; j++) S.flap_part[j] = std::clamp((grid[j + 1] - f.hinge) / (grid[j + 1] - grid[j]), 0.0, 1.0);
                 }
                 strips.push_back(std::move(S));
@@ -149,6 +159,20 @@ double AeroModel::deflection(const Strip& s, const State& st) const {
     return d;
 }
 
+std::pair<double, double> AeroModel::propeller(size_t i, const State& s) const {
+    const Propeller& p = pl.propellers[i];
+    const double V = std::max(wind(s).dot(-p.forward()), 0.0) * s.speed;
+    if (rotors[i]) return {rotors[i]->thrust(cfg.air.rho, V, p.rpm * s.throttle, p.rotor->diameter), rotors[i]->torque(cfg.air.rho, V, p.rpm * s.throttle, p.rotor->diameter)};
+    const double T = p.thrust * s.throttle, U = std::max(V, 0.1), R = 0.5 * p.diameter;
+    if (T == 0 || p.rpm <= 0) return {T, 0};
+    const double w = 0.5 * (std::sqrt(std::max(U * U + 2 * T / (cfg.air.rho * pi * R * R), 0.01 * U * U)) - U);
+    return {T, T * (U + w) / std::max(p.efficiency, 0.1) / (p.rpm * 2 * pi / 60)};
+}
+
+SectionTables::Need AeroModel::need(const Strip& k, bool outer, Vec3 wash, double flap, double speed) const {
+    return {outer ? k.outer : k.inner, k.hinge, wash.norm() * k.chord / cfg.air.nu, k.all_moving ? 0 : flap, speed / cfg.air.a * straight(k, wash), k.kind};
+}
+
 Vec3 AeroModel::wind(const State& s) {
     double a = s.alpha * rad, b = s.beta * rad;
     return {std::cos(a) * std::cos(b), -std::sin(b), std::sin(a) * std::cos(b)};
@@ -184,18 +208,21 @@ Vec3 AeroModel::onset(const State& s, Vec3 at) const {
         v += body_wash(i, at, {0, u.y, u.z}, u.x * (s1 - s0));
     }
     // propellers: actuator discs with a contracting, rotating slipstream
-    for (const Propeller& p : pl.propellers) {
-        if (p.thrust == 0) continue;
-        const double R = 0.5 * p.diameter, V = std::max(s.speed, 0.1), disc = V * V + 2 * p.thrust / (cfg.air.rho * pi * R * R);
+    for (size_t i = 0; i < pl.propellers.size(); i++) {
+        const Propeller& p = pl.propellers[i];
+        const auto [thrust, torque] = propeller(i, s);
+        if (thrust == 0) continue;
+        const Vec3 aft = -p.forward();
+        const double R = 0.5 * (p.rotor ? p.rotor->diameter : p.diameter), V = std::max(s.speed, 0.1), disc = V * V + 2 * thrust / (cfg.air.rho * pi * R * R);
         const double w = 0.5 * (std::sqrt(std::max(disc, 0.01 * V * V)) - V);
         const Vec3 r = at - p.position;
-        const double grow = 1 + r.x / std::hypot(r.x, R), rs = R * std::sqrt((V + w) / (V + w * grow)), h = std::hypot(r.y, r.z);
-        const double inside = 1 / (1 + std::pow(h / rs, 12));
-        v.x += w * grow * inside;
-        if (p.rpm > 0 && r.x > 0) {
-            const double torque = p.thrust * (V + w) / std::max(p.efficiency, 0.1) / (p.rpm * 2 * pi / 60);
+        const double x = r.dot(aft), grow = 1 + x / std::hypot(x, R), rs = R * std::sqrt((V + w) / (V + w * grow));
+        const Vec3 out = r - aft * x;
+        const double inside = 1 / (1 + std::pow(out.norm() / rs, 12));
+        v += aft * (w * grow * inside);
+        if (torque != 0 && x > 0) {
             const double spin = 2 * torque / (cfg.air.rho * (V + w) * pi * R * R * rs * rs) * inside;
-            v += Vec3{p.clockwise ? -spin : spin, 0, 0}.cross({0, r.y, r.z});
+            v += (aft * (p.clockwise ? -spin : spin)).cross(out);
         }
     }
     return v;
@@ -203,15 +230,14 @@ Vec3 AeroModel::onset(const State& s, Vec3 at) const {
 
 void AeroModel::prepare(const std::vector<State>& states, const Progress& prog) {
     if (!cfg.viscous || states.empty()) return;
-    std::vector<SectionTables::Need> need;
+    std::vector<SectionTables::Need> needs;
     FlowConditions flow;
     flow.ncrit = cfg.ncrit, flow.xtr_top = cfg.xtr_top, flow.xtr_bot = cfg.xtr_bot;
     for (const State& s : states) {
-        flow.mach = std::max(flow.mach, s.speed / cfg.air.a);
         for (const Strip& k : strips)
-            for (auto* f : {&k.inner, &k.outer}) need.push_back({*f, k.hinge, onset(s, k.quarter).norm() * k.chord / cfg.air.nu, k.all_moving ? 0 : deflection(k, s)});
+            for (bool outer : {false, true}) needs.push_back(need(k, outer, onset(s, k.quarter), deflection(k, s), s.speed));
     }
-    tab->prepare(foil, need, flow, prog);
+    tab->prepare(foil, needs, flow, prog);
 }
 
 // ---- influence coefficients ----------------------------------------------------------------------------------------
@@ -306,13 +332,13 @@ Vec AeroModel::Influence::strengths(const Vec& normal, const Vec& g) const {
     return b;
 }
 
-std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st, const Influence* last) const {
+std::shared_ptr<const AeroModel::Influence> AeroModel::influence(const State& st, const Influence* last, double tolerance) const {
     const double mach = st.speed / cfg.air.a;
     if (mach > 0.95) throw Error("the solver covers subsonic flow only");
     const double stretch = 1 / std::sqrt(1 - mach * mach), alpha = cfg.height > 0 ? st.alpha : 0;
     auto out = std::make_shared<Influence>();
     out->wind = wind(st);
-    if (last && last->base->alpha == alpha && std::abs(last->base->stretch - stretch) < 2e-5) out->base = last->base;
+    if (last && last->base->alpha == alpha && std::abs(last->base->stretch - stretch) < tolerance) out->base = last->base;
     if (!out->base) {
         std::lock_guard g(lock);
         if (recent && recent->alpha == alpha && recent->stretch == stretch) out->base = recent;
@@ -372,7 +398,7 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
         const Strip& S = strips[k];
         flap[k] = deflection(S, st);
         const Vec3 v = wash[k] = onset(st, S.quarter);
-        speed[k] = std::max(v.norm(), 1e-6), cosine[k] = std::max((v / speed[k]).cross((S.bound_b[0] - S.bound_a[0]).unit()).norm(), 0.2);
+        speed[k] = std::max(v.norm(), 1e-6), cosine[k] = straight(S, v);
         stretch[k] = 1 / std::sqrt(1 - sq2(st.speed / cfg.air.a * cosine[k]));  // compressible flow raises a section's lift slope
         slope[k] = (cfg.surface ? flat[k].slope : slope2d) * stretch[k];
         if (cfg.surface) {
@@ -404,8 +430,7 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
     std::vector<std::array<SectionTables::View, 2>> sections(cfg.viscous ? ns : 0);
     for (size_t k = 0; k < sections.size(); k++) {
         const Strip& S = strips[k];
-        const double re = speed[k] * S.chord / cfg.air.nu, f = S.all_moving ? 0 : flap[k];
-        sections[k] = {tab->view({S.inner, S.hinge, re, f}), tab->view({S.outer, S.hinge, re, f})};
+        sections[k] = {tab->view(need(S, false, wash[k], flap[k], st.speed)), tab->view(need(S, true, wash[k], flap[k], st.speed))};
     }
     // section polar of a strip at an effective angle in radians
     auto polar = [&](size_t k, double angle) {
@@ -495,6 +520,7 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
     Loads loads = cfg.surface ? skin_loads(st, I, strength, circulation, out) : lattice_loads(st, I, strength, circulation, out);
     out.wing_force.resize(pl.wings.size()), out.wing_moment.resize(pl.wings.size());
     Vec3 F = loads.body_force, M = loads.body_moment, viscous;
+    double shocks = 0;
     for (size_t k = 0; k < ns; k++) {
         const Strip& S = strips[k];
         Vec3 f = loads.force[k], m = loads.moment[k];
@@ -532,7 +558,47 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
         } else {
             r.cm = cm0[k];
         }
-        r.force = f;
+        if (const double mach = st.speed / cfg.air.a, c = cosine[k]; cfg.technology > 0 && mach > 0.3) {
+            // Korn's relation for the drag-divergence Mach number, extended to swept wings by Mason, and Lock's drag rise
+            const double divergence = cfg.technology / c - S.thickness / (c * c) - std::abs(r.cl) / (10 * c * c * c), critical = divergence - std::cbrt(0.1 / 80);
+            r.past_divergence = mach > divergence, out.past_divergence |= r.past_divergence;
+            if (mach > critical) {
+                r.cdw = 20 * std::pow(mach - critical, 4);
+                const Vec3 dv = wash[k] * (0.5 * rho * speed[k] * S.chord * S.width * r.cdw);
+                f += dv, m += (S.quarter - in.cog).cross(dv), viscous += dv, shocks += dv.dot(s);
+            }
+        }
+        if (!S.flap.empty()) {
+            double h = 0;  // over q c^2
+            if (S.all_moving) h = r.cm;  // about the quarter chord
+            else if (cfg.viscous) h = (1 - S.mix) * sections[k][0].hinge_moment(angle / rad, S.hinge) + S.mix * sections[k][1].hinge_moment(angle / rad, S.hinge);
+            if (S.all_moving || cfg.viscous) r.hinge = h * q * S.chord * S.chord * S.width * cosine[k];
+            else if (cfg.surface) {
+                const Vec3 axis = S.quarter + S.back * ((S.hinge - 0.25) * S.chord);
+                for (size_t i = k * per; i < (k + 1) * per; i++) r.hinge -= skin_flap[i] * q0 * panels[i].area * double(out.cp[i]) * (panels[i].centre - axis).cross(panels[i].normal).dot(S.span);
+            } else
+                for (size_t i = 0; i < nc; i++) {
+                    const double x0 = std::max(grid[i], S.hinge), x1 = grid[i + 1];
+                    if (x1 > x0) r.hinge -= q0 * double(out.dcp[k * nc + i]) * (x1 - x0) * (0.5 * (x0 + x1) - S.hinge) * S.chord * S.chord * S.width;
+                }
+            for (auto [c, g] : S.flap) {
+                const std::string& name = names[size_t(c)];
+                auto at = std::ranges::find_if(out.hinges, [&](auto& e) { return e.control == name && e.wing == S.wing && e.port == S.port; });
+                if (at == out.hinges.end()) at = out.hinges.insert(at, {name, S.wing, S.port, 0});
+                at->moment += r.hinge;
+            }
+        }
+        if (cfg.surface && cfg.viscous) {  // the boundary layer changes the pressures; the forces have it already, from the polars
+            const double local = sq2(speed[k] / st.speed * cosine[k]), deg = angle / rad + (S.all_moving ? flap[k] : 0);
+            for (size_t i = 0; i < per; i++) {
+                const size_t half = per / 2, j = i < half ? half - 1 - i : i - half;
+                const double x = 0.25 * (2 - std::cos(pi * double(j) / double(half)) - std::cos(pi * double(j + 1) / double(half)));
+                if (!panels[k * per + i].hidden)
+                    out.cp[k * per + i] += float(local * ((1 - S.mix) * sections[k][0].layer(deg, i >= half, x) + S.mix * sections[k][1].layer(deg, i >= half, x)));
+            }
+        }
+        r.force = f, r.moment = m - (S.quarter - in.cog).cross(f);
+        r.y_in = std::min(S.a.y, S.b.y), r.y_out = std::max(S.a.y, S.b.y);
         out.wing_force[size_t(S.wing)] += f, out.wing_moment[size_t(S.wing)] += m;
         F += f, M += m;
     }
@@ -553,9 +619,13 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
         if (share > 0) F += lift, M += (point / share - in.cog).cross(lift);
     }
 
-    // skin friction and separated cross-flow of the bodies
-    Vec3 friction = s * (q0 * cfg.extra_cda);
+    // skin friction and separated cross-flow of the bodies; the lattice has the force of the latter in its loads already
+    Vec3 friction = s * (q0 * cfg.extra_cda + loads.cross_drag);
     for (const BodyStation& B : stations) {
+        if (cfg.surface) {
+            const Vec3 omega{-st.p, st.q, -st.r}, v = s * st.speed - omega.cross(B.position - in.cog), df = cross_flow_force(B, {0, v.y, v.z});
+            friction += s * df.dot(s), F += df, M += (B.position - in.cog).cross(df);
+        }
         const Body& body = pl.bodies[size_t(B.body)];
         const double re = std::max(st.speed * body.length() / cfg.air.nu, 1e3), lam = 1.328 / std::sqrt(re);
         const double cf = re < 5e5 ? lam : std::max(lam, 0.455 / std::pow(std::log10(re), 2.58) - 1700 / re);
@@ -572,14 +642,23 @@ Point AeroModel::solve(const State& st, const Influence* shared) const {
     double body_drag = friction.dot(s), wing_visc = viscous.dot(s);
     F += s * (di + body_drag + wing_visc - F.dot(s));
     const double qs = q0 * area;
+    const double nz = F.z;
+    out.x_cp = std::abs(nz) > 1e-9 * q0 * area ? in.cog.x - M.y / nz : 0;
+    const Vec3 air = F;
+    for (size_t i = 0; i < pl.propellers.size(); i++) {
+        const Propeller& p = pl.propellers[i];
+        const auto [T, Q] = propeller(i, st);
+        const Vec3 ahead = p.forward();
+        out.thrust += ahead * T, F += ahead * T;
+        M += (p.position - in.cog).cross(ahead * T) + ahead * (p.clockwise ? -Q : Q);
+        out.shaft_power += p.rpm > 0 && Q != 0 ? Q * p.rpm * st.throttle * 2 * pi / 60 : T * st.speed / std::max(p.efficiency, 0.1);
+    }
     out.force = F, out.moment = M;
-    out.lift = F.dot(lift_dir), out.drag = F.dot(s);
-    out.cl = out.lift / qs, out.cy = F.dot(side) / qs, out.cd = out.drag / qs;
+    out.lift = air.dot(lift_dir), out.drag = air.dot(s);
+    out.cl = out.lift / qs, out.cdw = shocks / qs, out.cy = air.dot(side) / qs, out.cd = out.drag / qs;
     out.cdi = di / qs, out.cdv = wing_visc / qs, out.cdp = body_drag / qs;
     const Vec3 fwd = Vec3{-std::cos(st.alpha * rad), 0, -std::sin(st.alpha * rad)};
     out.cr = M.dot(fwd) / (qs * span), out.cm = M.y / (qs * mac), out.cn = -M.dot(lift_dir) / (qs * span);
-    const double nz = F.z;
-    out.x_cp = std::abs(nz) > 1e-9 * qs ? in.cog.x - M.y / nz : 0;
     out.efficiency = di > 0 ? sq2(out.lift) / (pi * q0 * span * span * di) : 0;
     return out;
 }

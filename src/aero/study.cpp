@@ -94,6 +94,7 @@ Stability stability(const AeroModel& m, const State& s0, double mass) {
                 z_wdot += lag * diff([&](const Point& p, size_t k) { return p.wing_force[k].dot(zs); }) / V;
                 m_wdot += lag * diff([&](const Point& p, size_t k) { return p.wing_moment[k].y; }) / V;
             }
+            out.z_wdot = z_wdot, out.m_wdot = m_wdot;
             out.derivatives.emplace_back("Cm_alphadot", m_wdot * V * 2 * V / c / (q * S * c));
         }
     }
@@ -193,6 +194,7 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
     if (!s.trim.empty()) known(s.trim);
     for (auto& [c, v] : s.state.controls) known(c);
     if (s.level && out.mass <= 0) throw Error("level flight needs the aircraft's mass");
+    if (s.power && std::ranges::none_of(plane.propellers, [](auto& p) { return p.thrust > 0 || p.rotor; })) throw Error("thrust can only balance the drag of an aircraft with a propeller that has a thrust or blades");
     const double weight = out.mass * g0;
 
     std::vector<State> start;
@@ -203,18 +205,29 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
         start.push_back(t);
     }
     // unknowns of a point: the speed or the angle of attack where the weight is carried, and the trimming control
-    const bool find_speed = s.level && s.vary == Vary::Alpha, find_alpha = s.level && !find_speed;
+    const bool find_speed = s.level && s.vary == Vary::Alpha;
     auto solve = [&](const AeroModel& model, State t) -> std::optional<Point> {
-        const int unknowns = int(s.level) + int(!s.trim.empty());
-        auto move = [&](State& x, int i, double h) {
-            if (i == 0 && find_speed) x.speed *= std::exp(h);
-            else if (i == 0 && find_alpha) x.alpha += h;
-            else x.controls[s.trim] += h;
+        enum Unknown { Speed, Alpha, Trim, Throttle };
+        std::vector<Unknown> vary;
+        if (s.level) vary.push_back(find_speed ? Speed : Alpha);
+        if (!s.trim.empty()) vary.push_back(Trim);
+        if (s.power) vary.push_back(Throttle);
+        const size_t unknowns = vary.size();
+        auto move = [&](State& x, size_t i, double h) {
+            if (vary[i] == Speed) x.speed *= std::exp(h);
+            else if (vary[i] == Alpha) x.alpha += h;
+            else if (vary[i] == Trim) x.controls[s.trim] += h;
+            else x.throttle *= std::exp(h);
         };
         auto error = [&](const Point& p) {
             Vec e;
-            if (s.level) e.push_back(find_speed ? std::log(std::max(p.lift, 1e-3 * weight) / weight) : (p.lift - weight) / (0.5 * aero.air.rho * sq2(p.state.speed) * m.area));
-            if (!s.trim.empty()) e.push_back(p.cm);
+            const double a = p.state.alpha * rad, lift = p.lift + p.thrust.dot({-std::sin(a), 0, std::cos(a)}), qs = 0.5 * aero.air.rho * sq2(p.state.speed) * m.area;
+            for (Unknown u : vary) {
+                if (u == Speed) e.push_back(std::log(std::max(lift, 1e-3 * weight) / weight));
+                if (u == Alpha) e.push_back((lift - weight) / qs);
+                if (u == Trim) e.push_back(p.cm);
+                if (u == Throttle) e.push_back(-(p.thrust.dot({std::cos(a), 0, std::sin(a)}) + p.drag) / (0.05 * qs));
+            }
             return e;
         };
         Point p;
@@ -229,22 +242,22 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
             double worst = 0;
             for (double x : e) worst = std::max(worst, std::abs(x));
             if (worst < 1e-5) return p;
-            const size_t n = size_t(unknowns);
+            const size_t n = unknowns;
             Vec J(n * (n + 1));
             for (size_t j = 0; j < n; j++) {
                 State x = t;
-                double h = j == 0 && find_speed ? 0.02 : 0.5;
-                move(x, int(j), h);
+                const double h = vary[j] == Speed || vary[j] == Throttle ? 0.02 : 0.5;
+                move(x, j, h);
                 Vec f = error(model.solve(x, w.get()));
                 for (size_t i = 0; i < n; i++) J[i + j * n] = (f[i] - e[i]) / h;
             }
             for (size_t i = 0; i < n; i++) J[i + n * n] = -e[i];
             Lu lu(std::move(J), n);
             for (size_t j = 0; j < n; j++) {
-                double lim = j == 0 && find_speed ? 0.5 : 6;
-                move(t, int(j), std::clamp(lu.extra(0)[j], -lim, lim));
+                const double lim = vary[j] == Speed || vary[j] == Throttle ? 0.5 : 6;
+                move(t, j, std::clamp(lu.extra(0)[j], -lim, lim));
             }
-            if (std::abs(t.alpha) > 25 || (!s.trim.empty() && std::abs(t.controls[s.trim]) > 40)) return std::nullopt;
+            if (std::abs(t.alpha) > 25 || t.throttle > 20 || (!s.trim.empty() && std::abs(t.controls[s.trim]) > 40)) return std::nullopt;
         }
         double worst = 0;
         for (double x : error(p)) worst = std::max(worst, std::abs(x));
@@ -288,12 +301,32 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
     }
 
     prog.stage("aircraft");
+    const bool flexible = std::ranges::any_of(plane.wings, &Wing::flexible);
     std::vector<std::optional<StudyPoint>> pts(start.size());
     std::atomic<size_t> done{0};
     m.influence(start[0]);  // on every core; the points then share its factorisation
     auto one = [&](size_t i) {
         prog.check();
-        if (auto p = solve(m, start[i])) {
+        if (flexible) {
+            std::shared_ptr<AeroModel> bent;
+            auto r = aeroelastic(plane, [&](const Plane& shape, const Point* last, bool hold) -> std::optional<Point> {
+                bent = std::make_shared<AeroModel>(shape, foils, aero, m.tables());
+                bent->set_cog(m.inertia().cog);
+                if (hold) return bent->solve(last->state);
+                return solve(*bent, last ? last->state : start[i]);
+            }, weight);
+            if (r) {
+                pts[i].emplace();
+                static_cast<Point&>(*pts[i]) = std::move(r->point);
+                pts[i]->divergence = r->divergence;
+                pts[i]->bent = std::make_shared<const Plane>(std::move(r->plane));
+                if (s.stability) {
+                    AeroModel k(*pts[i]->bent, foils, aero, m.tables());
+                    k.set_cog(m.inertia().cog);
+                    pts[i]->stability = stability(k, pts[i]->state, out.mass);
+                }
+            }
+        } else if (auto p = solve(m, start[i])) {
             pts[i].emplace();
             static_cast<Point&>(*pts[i]) = std::move(*p);
             if (s.stability) pts[i]->stability = stability(m, pts[i]->state, out.mass);
@@ -313,8 +346,56 @@ StudyResult run_study(const Plane& plane, const FoilMap& foils, const Study& s, 
         loose += !pts[i]->converged;
         out.points.push_back(std::move(*pts[i]));
     }
+    if (flexible && !out.failed.empty()) prog.warn("where there is no solution, the flexible wings may have diverged, or the flight condition cannot be reached");
+    if (const auto fast = std::ranges::count_if(out.points, &Point::past_divergence)) prog.warn(fmt("%d of %d points: past the drag-divergence Mach number. Shock drag is an estimate, and shocks lower the lift, which is not modelled", int(fast), int(out.points.size())));
     if (loose) prog.warn(fmt("%d of %d points: the section lift is not fully matched (deep stall)", int(loose), int(out.points.size())));
     return out;
+}
+
+Flight run_flight(const Plane& plane, const FoilMap& foils, const Study& s, const std::vector<ControlInput>& inputs, double duration, const Progress& prog) {
+    if (std::ranges::any_of(plane.wings, &Wing::flexible)) prog.warn("the flight keeps the shape that the wings have in the trimmed state");
+    if (!(duration > 0 && duration <= 600)) throw Error("a flight lasts between 0 and 600 seconds");
+    auto tables = std::make_shared<SectionTables>();
+    Study first = s;
+    first.values.resize(std::min<size_t>(first.values.size(), 1));
+    const StudyResult trim = run_study(plane, foils, first, prog, tables);
+    if (trim.points.empty()) throw Error("the start of the flight could not be trimmed");
+    const StudyPoint& p = trim.points[0];
+    AeroSettings aero = s.aero;
+    aero.air = atmosphere(s.altitude);
+    AeroModel m(p.bent ? *p.bent : plane, foils, aero, tables);
+    m.set_cog(trim.cog);
+    std::vector<State> expect;
+    for (double speed : {0.7, 1.0, 1.5})
+        for (double part : {0.0, 1.0}) {
+            State t = p.state;
+            t.speed *= speed;
+            for (auto& c : inputs)
+                if (c.control != "throttle") t.controls[c.control] += part * c.amount;
+            expect.push_back(t);
+        }
+    prog.stage("section polars");
+    m.prepare(expect, prog);
+    prog.stage("flight");
+    return fly(m, p.state, trim.mass, inputs, duration, 0.05, prog);
+}
+
+std::string Flight::csv() const {
+    std::string s = "t,north,east,height,speed,alpha,beta,p,q,r,pitch,bank,heading,load_factor,throttle";
+    if (path.empty()) return s + "\n";
+    std::vector<std::string> names;
+    for (auto& m : path)
+        for (auto& [c, v] : m.state.controls)
+            if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(c);
+    for (auto& c : names) s += "," + c;
+    s += ",stalled\n";
+    for (auto& m : path) {
+        s += fmt("%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f", m.t, m.position.x, m.position.y, -m.position.z, m.state.speed, m.state.alpha, m.state.beta, m.state.p / rad, m.state.q / rad,
+                 m.state.r / rad, m.pitch, m.bank, m.heading, m.load_factor, m.state.throttle);
+        for (auto& c : names) s += fmt(",%.4f", m.state.controls.contains(c) ? m.state.controls.at(c) : 0.0);
+        s += fmt(",%d\n", m.stalled);
+    }
+    return s;
 }
 
 std::string StudyResult::csv() const {
@@ -324,12 +405,27 @@ std::string StudyResult::csv() const {
             if (std::find(controls.begin(), controls.end(), c) == controls.end()) controls.push_back(c);
     std::string s = "alpha,beta,speed";
     for (auto& c : controls) s += "," + c;
-    s += ",CL,CD,CDi,CDv,CDbody,CY,Cl,Cm,Cn,L/D,lift_N,drag_N,sink_m/s,x_cp,e,stalled,converged\n";
+    // the hinge moments of every control surface, by side where there are two
+    std::vector<std::pair<std::string, Point::Hinge>> hinges;
+    if (!points.empty())
+        for (auto& h : points[0].hinges) {
+            const auto same = [&](auto& o) { return o.control == h.control; };
+            std::string name = h.control;
+            if (std::ranges::count_if(points[0].hinges, same) > 1) name += h.port ? "_port" : "_starboard";
+            while (std::ranges::any_of(hinges, [&](auto& o) { return o.first == name; })) name += "_2";
+            hinges.emplace_back(name, h);
+        }
+    s += ",CL,CD,CDi,CDv,CDbody,CY,Cl,Cm,Cn,L/D,lift_N,drag_N,sink_m/s,x_cp,e,stalled,converged,CDwave,thrust_N,shaft_power_W,throttle";
+    for (auto& h : hinges) s += ",hinge_Nm_" + h.first;
+    s += "\n";
     for (auto& p : points) {
         s += fmt("%.4f,%.4f,%.4f", p.state.alpha, p.state.beta, p.state.speed);
         for (auto& c : controls) s += fmt(",%.4f", p.state.controls.contains(c) ? p.state.controls.at(c) : 0.0);
-        s += fmt(",%.5f,%.6f,%.6f,%.6f,%.6f,%.5f,%.6f,%.5f,%.6f,%.3f,%.4f,%.5f,%.4f,%.5f,%.4f,%d,%d\n", p.cl, p.cd, p.cdi, p.cdv, p.cdp, p.cy, p.cr, p.cm, p.cn,
+        s += fmt(",%.5f,%.6f,%.6f,%.6f,%.6f,%.5f,%.6f,%.5f,%.6f,%.3f,%.4f,%.5f,%.4f,%.5f,%.4f,%d,%d", p.cl, p.cd, p.cdi, p.cdv, p.cdp, p.cy, p.cr, p.cm, p.cn,
                  p.cd > 0 ? p.cl / p.cd : 0.0, p.lift, p.drag, p.sink(), p.x_cp, p.efficiency, p.stalled, p.converged);
+        s += fmt(",%.6f,%.4f,%.3f,%.4f", p.cdw, p.thrust.norm(), p.shaft_power, p.state.throttle);
+        for (size_t k = 0; k < hinges.size(); k++) s += fmt(",%.5g", k < p.hinges.size() ? p.hinges[k].moment : 0.0);
+        s += "\n";
     }
     return s;
 }
@@ -367,7 +463,7 @@ Json to_json(const Study& s) {
     for (auto& [c, v] : s.state.controls) controls.emplace_back(c, v);
     Json j = Json::Object{{"name", s.name}, {"plane", s.plane}, {"vary", varies[int(s.vary)]}, {"values", s.values}, {"speed", s.state.speed}, {"alpha", s.state.alpha},
                           {"beta", s.state.beta}, {"p", s.state.p}, {"q", s.state.q}, {"r", s.state.r}, {"controls", controls}, {"level", s.level}, {"trim", s.trim},
-                          {"stability", s.stability}, {"surface", s.aero.surface}, {"viscous", s.aero.viscous}, {"ncrit", s.aero.ncrit}, {"xtr_top", s.aero.xtr_top}, {"xtr_bot", s.aero.xtr_bot},
+                          {"power", s.power}, {"stability", s.stability}, {"throttle", s.state.throttle}, {"technology", s.aero.technology}, {"surface", s.aero.surface}, {"viscous", s.aero.viscous}, {"ncrit", s.aero.ncrit}, {"xtr_top", s.aero.xtr_top}, {"xtr_bot", s.aero.xtr_bot},
                           {"height", s.aero.height}, {"extra_cda", s.aero.extra_cda}, {"strips", s.aero.strips}, {"chordwise", s.aero.chordwise},
                           {"altitude", s.altitude}, {"mass", s.mass}};
     if (s.vary == Vary::Control) j.set("control", s.control);
@@ -377,7 +473,7 @@ Json to_json(const Study& s) {
 
 Study study_from_json(const Json& j) {
     Study s;
-    static const std::vector<std::string> keys{"name", "plane", "vary", "values", "range", "speed", "alpha", "beta", "p", "q", "r", "controls", "level", "trim", "stability", "surface", "viscous", "ncrit",
+    static const std::vector<std::string> keys{"name", "plane", "vary", "values", "range", "speed", "alpha", "beta", "p", "q", "r", "controls", "level", "trim", "power", "throttle", "technology", "stability", "surface", "viscous", "ncrit",
                                                "xtr_top", "xtr_bot", "height", "extra_cda", "strips", "chordwise", "altitude", "mass", "control", "cog"};
     for (auto& [k, v] : j.members())
         if (std::find(keys.begin(), keys.end(), k) == keys.end()) throw Error("study: unknown setting '" + k + "'");
@@ -391,7 +487,7 @@ Study study_from_json(const Json& j) {
     s.state.speed = j["speed"].number(15), s.state.alpha = j["alpha"].number(0), s.state.beta = j["beta"].number(0);
     s.state.p = j["p"].number(0), s.state.q = j["q"].number(0), s.state.r = j["r"].number(0);
     for (auto& [c, x] : j["controls"].members()) s.state.controls[c] = x.number(0);
-    s.level = j["level"].boolean(false), s.trim = j["trim"].string(), s.stability = j["stability"].boolean(false);
+    s.level = j["level"].boolean(false), s.trim = j["trim"].string(), s.power = j["power"].boolean(false), s.state.throttle = j["throttle"].number(1), s.aero.technology = j["technology"].number(0.90), s.stability = j["stability"].boolean(false);
     s.aero.surface = j["surface"].boolean(false), s.aero.viscous = j["viscous"].boolean(true), s.aero.ncrit = j["ncrit"].number(9), s.aero.xtr_top = j["xtr_top"].number(1), s.aero.xtr_bot = j["xtr_bot"].number(1);
     s.aero.height = j["height"].number(0), s.aero.extra_cda = j["extra_cda"].number(0);
     s.aero.strips = std::clamp(j["strips"].integer(s.aero.strips), 3, 200), s.aero.chordwise = std::clamp(j["chordwise"].integer(s.aero.chordwise), 1, 40);

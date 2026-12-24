@@ -798,7 +798,7 @@ void Studio::aircraft() {
         cell("##x", q.position.x), cell("##y", q.position.y), cell("##z", q.position.z), cell("##d", q.diameter), cell("##t", q.thrust), cell("##r", q.rpm);
     });
     if (g >= 0) p.propellers.erase(p.propellers.begin() + g);
-    if (ImGui::SmallButton("Add propeller")) p.propellers.push_back({"Propeller", {-0.3, 0, 0}, 0.25, 2, 6000, 0.75, true});
+    if (ImGui::SmallButton("Add propeller")) p.propellers.push_back({"Propeller", {-0.3, 0, 0}, 0.25, 2, 6000, 0.75, true, 0, 0, {}});
     ImGui::SeparatorText("Masses");
     mass_table("masses", p.point_masses);
     ImGui::EndChild();

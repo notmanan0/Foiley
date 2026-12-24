@@ -53,6 +53,16 @@ private:
     double ncrit;
     SectionTables tables;
     void prepare(const std::vector<Rotor::Station>& s, double speed, double rpm_lo, double rpm_hi, const Progress& prog);
+    SectionTables::Need need(const Rotor::Station& s, double w) const { return {s.foil, 0, w * s.chord / air.nu, 0, std::min(w / air.a, 0.8)}; }
 };
+
+/// Thrust and power coefficients of a rotor against its advance ratio J, at the Reynolds and Mach numbers of one rpm.
+struct RotorCurve {
+    Vec J, ct, cp;
+    double thrust(double rho, double speed, double rpm, double diameter) const;
+    double torque(double rho, double speed, double rpm, double diameter) const;
+};
+/// Computed when first needed and kept for the life of the program.
+std::shared_ptr<const RotorCurve> rotor_curve(const Rotor& r, const FoilMap& foils, const Air& air, double rpm, double ncrit);
 
 }  // namespace foiley

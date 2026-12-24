@@ -567,7 +567,7 @@ static void aircraft() {
 
     // a slipstream raises the lift of the wing in it
     Plane blown = g;
-    blown.propellers = {{"p", {-0.3, 0, 0}, 0.4, 8, 6000, 0.7, true}};
+    blown.propellers = {{"p", {-0.3, 0, 0}, 0.4, 8, 6000, 0.7, true, 0, 0, {}}};
     check(AeroModel(blown, p.foils, i).solve(at(3)).cl > base.cl * 1.01, "slipstream lift");
 }
 
