@@ -1,5 +1,34 @@
 # Changelog
 
+## 3.1.0
+
+The first release of the C++ version; it contains everything listed under 3.0.0 too, which was never published.
+
+Aircraft
+* Propellers act on the aircraft: thrust, its moment about the centre of gravity and the torque enter lift, drag, trim and
+  stability. A propeller can take the blades of a file from `foiley prop design`; then its thrust follows speed and rpm. The
+  thrust line tilts, and a study can set the throttle so that the thrust equals the drag. *Results of projects with a propeller
+  change.*
+* Every point of a study uses section polars at its own Mach number. Before, a speed sweep used one for all.
+* Shocks: Korn's relation with Lock's law gives the wave drag of each strip, with a warning past drag divergence.
+* Flap types: plain, split, slotted and Fowler. Hinge moments of all control surfaces.
+* Flexible wings: stiffness in bending and torsion along the span. A study then finds the loaded shape, its loads and the
+  speed at which the wing diverges.
+* Flight simulation in six degrees of freedom, without small angles, for any control inputs: `foiley plane fly`, and the tab
+  Flight of the desktop application.
+* The flow across a fuselage adds drag at an angle of attack or sideslip.
+* The command line sets flap types, stiffness and propellers: `foiley plane set`.
+
+Surface panel method
+* Its pressures include the boundary layer's.
+* Wings that touch or cross, such as a fin on a tail, a T-tail, or fins at the tips of a tail, are cut along each other. Small
+  gaps are closed (`--seal`, 3 % of the chord). Both used to give false forces.
+
+Airfoils
+* Polars recover more points at low Reynolds numbers: 3 of 820 points of a survey fail to converge, 34 before.
+
+Tests now compare with measurements of wings, flaps, propellers and stability derivatives; the README has the results.
+
 ## 3.0.0
 
 Rewritten in C++, with a new 3D method, so aircraft results differ from 2.1.0. Airfoil results still match XFOIL 6.99.

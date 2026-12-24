@@ -567,7 +567,7 @@ static void aircraft() {
 
     // a slipstream raises the lift of the wing in it
     Plane blown = g;
-    blown.propellers = {{"p", {-0.3, 0, 0}, 0.4, 8, 6000, 0.7, true}};
+    blown.propellers = {{"p", {-0.3, 0, 0}, 0.4, 8, 6000, 0.7, true, 0, 0, {}}};
     check(AeroModel(blown, p.foils, i).solve(at(3)).cl > base.cl * 1.01, "slipstream lift");
 }
 
@@ -685,8 +685,345 @@ static void files() {
     std::filesystem::remove(tmp);
 }
 
+// ---- physics added in 3.1 --------------------------------------------------------------------------------------------
+
+/// A glider with a slender fuselage, its fin `fin` above the axis.
+static Plane with_fuselage(Plane g, double fin) {
+    Body f;
+    for (double q : distribution(Spacing::Cosine, 18)) {
+        const double w = std::max(0.05, q < 0.35 ? std::sqrt(1 - sq2(1 - q / 0.35)) : 1 - 0.8 * sq2((q - 0.35) / 0.65));
+        f.frames.push_back({1.5 * q, 0.03 * q, 0.055 * w, 0.066 * w});
+    }
+    f.position = {-0.3, 0, -0.01};
+    g.bodies = {f}, g.wings[2].position.z = fin;
+    return g;
+}
+
+static void physics() {
+    const Project p = Project::starter();
+    const Plane& g = p.planes.at(0);
+    auto study = [&](Vary vary, Vec values) {
+        Study s;
+        s.vary = vary, s.values = std::move(values);
+        return s;
+    };
+
+    // a point of a speed sweep is the point computed alone, up to where shocks form
+    {
+        Study s = study(Vary::Speed, {40, 240});
+        s.state.alpha = 4;
+        const auto both = run_study(g, p.foils, s);
+        for (size_t i = 0; i < 2; i++) {
+            s.values = {both.points.at(i).state.speed};
+            const auto one = run_study(g, p.foils, s);
+            near(both.points[i].cl, one.points.at(0).cl, 1e-6, "lift in and out of a speed sweep"), near(both.points[i].cd, one.points[0].cd, 1e-7, "drag in and out of a speed sweep");
+        }
+        check(both.points[0].cdw == 0 && both.points[1].cdw > 1e-3 && both.points[1].past_divergence, "shock drag at 240 m/s only");
+        s.aero.technology = 0;
+        near(run_study(g, p.foils, s).points.at(0).cdw, 0, 0, "shock drag switched off");
+    }
+
+    // the propeller pushes the aircraft: force, moment of the thrust line, torque
+    {
+        Plane q = g;
+        q.propellers = {{"P", {-0.3, 0, 0.1}, 0.25, 4, 8000, 0.75, true, 0, 0, {}}};
+        AeroSettings a;
+        a.viscous = false;
+        const auto off = AeroModel(g, p.foils, a).solve(at(0));
+        AeroModel m(q, p.foils, a);
+        m.set_cog(AeroModel(g, p.foils, a).inertia().cog);
+        const auto on = m.solve(at(0));
+        near(on.thrust.norm(), 4, 1e-9, "thrust that is given"), near(on.thrust.x, -4, 1e-9, "direction of the thrust");
+        check(on.shaft_power > 4 * 15, "shaft power exceeds the useful power");
+        // behind the aircraft, where its slipstream touches nothing, only the moment of the thrust line is left
+        q.propellers[0].position.x = 5;
+        AeroModel behind(q, p.foils, a);
+        behind.set_cog(m.inertia().cog);
+        near(behind.solve(at(0)).moment.y - off.moment.y, -4 * (0.1 - m.inertia().cog.z), 0.01, "thrust above the centre of gravity pushes the nose down");
+        q.propellers[0].position.x = -0.3;
+        State idle = at(0);
+        idle.throttle = 0;
+        near(m.solve(idle).thrust.norm(), 0, 1e-12, "no throttle, no thrust");
+        q.propellers[0].pitch = 10;
+        near(AeroModel(q, p.foils, a).solve(at(0)).thrust.z, 4 * std::sin(10 * rad), 1e-9, "tilted thrust line");
+
+        // the throttle balances the drag, with blades too
+        RotorModel r({{"4412", Foil::naca("4412")}}, Air{});
+        RotorDesign d;
+        d.diameter = 0.22, d.hub = 0.022, d.speed = 14, d.rpm = 9000, d.thrust = 3, d.foil = "4412";
+        q.propellers[0].pitch = 0, q.propellers[0].rotor = r.design(d), q.propellers[0].rpm = 9000, q.propellers[0].diameter = 0.22;
+        FoilMap foils = p.foils;
+        foils["4412"] = Foil::naca("4412");
+        near(rotor_curve(*q.propellers[0].rotor, foils, Air{}, 9000, 9)->thrust(1.225, 14, 9000, 0.22), 3, 0.06, "thrust curve at the design point");
+        Study s = study(Vary::Speed, {12, 16});
+        s.level = true, s.trim = "elevator", s.power = true;
+        const auto f = run_study(q, foils, s);
+        check(f.points.size() == 2, "flight at balanced thrust");
+        for (auto& k : f.points) near(k.thrust.norm(), k.drag, 0.01 * k.drag, "thrust equals drag"), near(k.cm, 0, 1e-4, "trimmed with thrust");
+        const Plane back = Plane::from_json(Json::parse(q.json().dump()));
+        check(back.propellers.at(0).rotor && back.json().dump() == q.json().dump(), "a propeller with blades survives a file");
+        foils.erase("4412");
+        throws([&] { q.check(foils); }, "blades of an unknown foil");
+    }
+
+    // the flow across a fuselage adds drag with the angle, by both methods
+    for (bool skin : {false, true}) {
+        AeroSettings a;
+        a.surface = skin;
+        AeroModel m(with_fuselage(g, 0.05), p.foils, a);
+        m.prepare({at(0), at(12)});
+        const double low = m.solve(at(0)).cdp, high = m.solve(at(12)).cdp;
+        check(high > 1.2 * low && high < 3 * low, fmt("body drag at 0 and 12 degrees: %.5f, %.5f", low, high));
+    }
+
+    // flexible wings: a cantilever with a load of constant direction at its tip (Bisshopp and Drucker, 1945)
+    for (auto [k, up, in] : {std::tuple{1.0, 0.3017, 0.0564}, {5.0, 0.7138, 0.3876}, {10.0, 0.8106, 0.5550}}) {
+        Plane b = wing(2, 0.1, 0.1, 0, "0012");
+        Wing& w = b.wings[0];
+        for (auto& s : w.sections) s.ei = 100, s.gj = 1e9;
+        for (int it = 0; it < 300; it++) {
+            const Frame f = w.frame(1, false);
+            Bend n = bend(w, false, {{1, 1, f.le + f.chord * w.elastic_axis, {0, 0, 100 * k}, {}}});
+            const Bend o = w.bend[0];
+            for (size_t i = 0; i < o.y.size(); i++) n.move[i] = lerp(o.move[i], n.move[i], 0.3), n.turn[i] = lerp(o.turn[i], n.turn[i], 0.3);
+            w.bend[0] = n;
+        }
+        near(w.bend[0].move.back().z, up, 3e-4, "elastica, height of the tip"), near(-w.bend[0].move.back().y, in, 3e-4, "elastica, shortening");
+    }
+    // divergence of a long straight wing: q = GJ (pi / 2 L)^2 / (e c^2 a) for strips, and somewhat later for a finite span
+    {
+        const FoilMap f{{"0012", Foil::naca("0012")}};
+        const double L = 20, gj = 2e5, V = std::sqrt(2 * gj * sq2(pi / 2 / L) / (0.2 * 2 * pi) / 1.225);
+        Plane b = wing(2 * L, 1, 1, 0, "0012");
+        for (auto& s : b.wings[0].sections) s.ei = 1e12, s.gj = gj;
+        b.wings[0].elastic_axis = 0.45;
+        AeroSettings s;
+        s.viscous = false;
+        auto bent = [&](double speed) {
+            return aeroelastic(b, [&](const Plane& q, const Point*, bool) {
+                AeroModel m(q, f, s);
+                m.set_cog({});
+                return std::optional(m.solve(at(0.05, speed)));
+            }, 0);
+        };
+        const auto slow = bent(0.5 * V), fast = bent(0.9 * V);
+        check(slow && fast && slow->divergence > V && slow->divergence < 1.12 * V, fmt("divergence speed %.2f, strip theory %.2f", slow ? slow->divergence : 0, V));
+        if (slow && fast) near(slow->divergence, fast->divergence, 0.01 * V, "divergence speed from two speeds");
+        check(!bent(1.2 * V), "a wing past its divergence speed");
+        Plane stiff = g, soft = g;
+        for (auto& k : soft.wings[0].sections) k.ei = 30, k.gj = 20;
+        Study t = study(Vary::Alpha, {4});
+        const auto r = run_study(soft, p.foils, t);
+        check(r.points.size() == 1 && r.points[0].bent && r.points[0].bent->wings[0].bend[0].move.back().z > 0.02, "a loaded wing bends upwards");
+        for (auto& k : stiff.wings[0].sections) k.ei = 1e8, k.gj = 1e8;
+        near(run_study(stiff, p.foils, t).points.at(0).cl, run_study(g, p.foils, t).points.at(0).cl, 1e-4, "a very stiff wing is a rigid one");
+    }
+
+    // small inputs in free flight follow the linear system
+    {
+        Study s = study(Vary::Speed, {12});
+        s.level = true, s.trim = "elevator", s.stability = true, s.aero.viscous = false;  // the polars' kinks have no single slope
+        const auto z = *run_study(g, p.foils, s).points.at(0).stability;
+        for (auto [c, amount, hold] : {std::tuple{"elevator", -0.3, 0.0}, {"aileron", 0.3, 0.5}}) {
+            const Flight f = run_flight(g, p.foils, s, {{c, amount, 0, hold}}, 2);
+            const Response h = response(z, c, amount, hold, 2, 40);
+            check(f.path.size() == 41 && f.note.empty(), "the flight has its length");
+            double error = 0, peak = 0;
+            for (size_t i = 0; i < std::min(f.path.size(), h.x.size()); i++) {
+                const auto& k = f.path[i];
+                const double a = c[0] == 'e' ? k.pitch - f.path[0].pitch : k.bank, b = h.x[i][c[0] == 'e' ? 3 : 7];
+                error = std::max(error, std::abs(a - b)), peak = std::max(peak, std::abs(b));
+            }
+            check(error < 0.03 * peak, fmt("free flight and linear response: %.4f of %.4f deg", error, peak));
+        }
+        const Flight calm = run_flight(g, p.foils, s, {}, 1);
+        near(calm.path.back().state.speed, 12, 0.01, "steady flight stays steady"), near(calm.path.back().load_factor, 1, 0.002, "at one g");
+        throws([&] { run_flight(g, p.foils, s, {{"flaps", 1, 0, 0}}, 1); }, "an unknown control in flight");
+    }
+
+    // everything new survives a file
+    {
+        Plane q = g;
+        q.wings[0].sections[0].ei = 12, q.wings[0].sections[0].gj = 7, q.wings[0].elastic_axis = 0.4, q.wings[0].flaps[0].kind = FlapKind::Slotted;
+        q.propellers = {{"P", {}, 0.2, 1, 5000, 0.7, false, 2, -3, {}}};
+        const Plane b = Plane::from_json(Json::parse(q.json().dump()));
+        check(b.wings[0].sections[0].ei == 12 && b.wings[0].sections[0].gj == 7 && b.wings[0].elastic_axis == 0.4 && b.wings[0].flaps[0].kind == FlapKind::Slotted && b.propellers[0].pitch == 2 && b.propellers[0].yaw == -3,
+              "stiffness, flap type and thrust line survive a file");
+        Study s;
+        s.power = true, s.state.throttle = 0.5, s.aero.technology = 0.95, s.aero.seal = 0.1;
+        const Study t = study_from_json(to_json(s));
+        check(t.power && t.state.throttle == 0.5 && t.aero.technology == 0.95 && t.aero.seal == 0.1, "study options survive a file");
+        throws([] { flap_kind("krueger"); }, "an unknown flap type");
+    }
+}
+
+// ---- parts that touch, with the surface method -------------------------------------------------------------------------
+
+static void joints() {
+    const Project p = Project::starter();
+    // a fin through the wing's wake, on, through or just above the tail and the fuselage, and a T-tail: no false pressures,
+    // and forces that the lattice confirms
+    auto scan = [&](const Plane& plane, const std::string& what, double fin_limit) {
+        AeroSettings a;
+        a.viscous = false;
+        AeroModel l(plane, p.foils, a);
+        a.surface = true;
+        AeroModel m(plane, p.foils, a);
+        for (double alpha : {-2.0, 5.0}) {
+            State s = at(alpha), t = s;
+            s.beta = 4, t.beta = -4;
+            const auto x = m.solve(s), y = m.solve(t), z = l.solve(s);
+            auto fin = [&](const Point& q) {
+                double f = 0;
+                for (auto& k : q.strips)
+                    if (k.wing == 2) f += k.force.y;
+                return f;
+            };
+            check(fin(x) / fin(z) > 0.65 && fin(x) / fin(z) < fin_limit, fmt("%s, alpha %.0f: fin force %.3f, lattice %.3f", what.c_str(), alpha, fin(x), fin(z)));
+            near(x.cl, z.cl, 0.02 + 0.13 * std::abs(z.cl), what + ": lift of both methods");
+            near(x.cn, -y.cn, 2e-5, what + ": mirrored sideslip");
+            float low = 0;
+            for (size_t i = 0; i < x.cp.size(); i++)
+                if (m.skin()[i].body < 0) low = std::min(low, x.cp[i]);
+            check(low > -30, fmt("%s, alpha %.0f: lowest pressure coefficient %.1f", what.c_str(), alpha, double(low)));
+        }
+    };
+    for (double z : {-0.267, -0.12, 0.0, 0.025, 0.03, 0.04, 0.08}) {
+        Plane g = p.planes.at(0);
+        g.wings[2].position.z = z;
+        scan(g, fmt("fin at %.3f m", z), 1.65);
+    }
+    for (double z : {-0.05, 0.0, 0.03, 0.06}) scan(with_fuselage(p.planes.at(0), z), fmt("fuselage, fin at %.2f m", z), 1.7);
+
+    // fins at the tips of a tail: wherever they touch, the corner is the same. Its thickness gives a little lift
+    {
+        const FoilMap f{{"0009", Foil::naca("0009")}};
+        for (double y : {0.243, 0.25, 0.2565})
+            for (double z : {-0.01, 0.0, 0.003}) {
+                Plane g = wing(0.5, 0.15, 0.15, 0, "0009");
+                for (double side : {-1.0, 1.0}) {
+                    Wing w = wing(0.24, 0.15, 0.09, 0.06, "0009").wings[0];
+                    w.two_sided = false, w.rx = 90, w.position = {0, side * y, z}, w.name = side < 0 ? "Left" : "Right";
+                    g.wings.push_back(w);
+                }
+                AeroSettings a;
+                a.viscous = false, a.surface = true;
+                AeroModel m(g, f, a);
+                a.surface = false;
+                AeroModel l(g, f, a);
+                m.set_cog({}), l.set_cog({});
+                const auto flat = m.solve(at(0)), up = m.solve(at(4));
+                near(flat.cl, 0.0237, 0.007, fmt("tail with fins at y %.4f, z %.3f: lift at 0 degrees", y, z)), near(flat.cy, 0, 1e-5, "and no side force");
+                near(up.cl - flat.cl, l.solve(at(4)).cl, 0.065, "its lift at 4 degrees, against the lattice");
+            }
+    }
+}
+
+// ---- published measurements of wings, flaps, propellers ------------------------------------------------------------------
+
+static void published() {
+    // sections. NACA Reports 664 and 668: NACA 23012 with flaps at Re 3.5 million; lift at no angle of attack
+    {
+        const FoilMap f{{"23012", Foil::naca("23012")}, {"0012", Foil::naca("0012")}};
+        SectionTables t;
+        FlowConditions c;
+        c.ncrit = 5;
+        struct Row {
+            FlapKind kind;
+            double hinge, deg, cl, cl_max, tolerance;
+        };
+        const Row rows[] = {{FlapKind::Slotted, 0.7434, 20, 1.10, 2.43, 0.08}, {FlapKind::Slotted, 0.7434, 30, 1.48, 2.67, 0.08}, {FlapKind::Fowler, 0.7333, 20, 1.5, 2.64, 0.1},
+                            {FlapKind::Fowler, 0.7333, 30, 1.95, 2.90, 0.1},   {FlapKind::Split, 0.8, 20, 0.63, 2.12, 0.08},   {FlapKind::Split, 0.8, 30, 0.90, 2.28, 0.08},
+                            {FlapKind::Split, 0.8, 60, 1.45, 2.56, 0.08}};
+        std::vector<SectionTables::Need> need;
+        for (auto& r : rows) need.push_back({"23012", r.hinge, 3.5e6, r.deg, 0.1, r.kind});
+        // moment of a plain flap of 0.2 chords about its hinge, on the flap's chord; Report 664, figure 9
+        const std::pair<double, double> hinge[] = {{10, -0.08}, {20, -0.18}, {30, -0.27}, {45, -0.38}};
+        for (auto& h : hinge) need.push_back({"23012", 0.8, 3.5e6, h.first, 0.1, FlapKind::Plain});
+        t.prepare(f, need, c, {});
+        for (size_t i = 0; i < std::size(rows); i++) {
+            const auto v = t.view(need[i]);
+            near(v.at(0).cl, rows[i].cl, rows[i].tolerance, fmt("lift with flap type %d at %.0f degrees", int(rows[i].kind), rows[i].deg));
+            // the maximum lift is too high, as it is without a flap (1.74 for 1.52)
+            check(v.cl_max() > rows[i].cl_max && v.cl_max() < rows[i].cl_max + 0.5, fmt("maximum lift %.2f, measured %.2f", v.cl_max(), rows[i].cl_max));
+        }
+        for (size_t i = 0; i < std::size(hinge); i++) near(t.view(need[std::size(rows) + i]).hinge_moment(0, 0.8) / 0.04, hinge[i].second, 0.065, fmt("hinge moment at %.0f degrees", hinge[i].first));
+
+        // NASA TM 81927 (Harris): drag rise of the NACA 0012 without lift at Re 9 million
+        AeroSettings s;
+        const Plane w = wing(200, 1, 1, 0, "0012");
+        Study q;
+        s.air.nu = 0.74 * s.air.a / 9e6;
+        auto drag = [&](double mach) {
+            AeroModel m(w, f, s);
+            m.set_cog({});
+            m.prepare({at(0, mach * s.air.a)});
+            return m.solve(at(0, mach * s.air.a)).cdw;
+        };
+        near(drag(0.70), 0, 1e-4, "no shock drag at Mach 0.70"), near(drag(0.76), 0.0005, 0.0009, "shock drag at Mach 0.76"), near(drag(0.80), 0.0057, 0.0015, "shock drag at Mach 0.80");
+    }
+
+    // NACA TN 1270: wing of aspect ratio 8, taper 2.5, NACA 4416 to 4412, washout 4.5 degrees, Re 4.3 million
+    {
+        const double ft = 0.3048, b = 15 * ft, S = 27.994 * ft * ft, cr = 2 * S / (b * 1.4), ct = cr / 2.5;
+        const FoilMap f{{"4416", Foil::naca("4416")}, {"4412", Foil::naca("4412")}};
+        Plane w = wing(b, cr, ct, 0.25 * (cr - ct), "4416");
+        w.wings[0].sections[1].foil = "4412", w.wings[0].sections[1].twist = -4.5;
+        AeroSettings s;
+        s.air.nu = 58 * 1.990 * ft / 4.32e6;
+        AeroModel m(w, f, s);
+        m.set_cog({0.25 * cr, 0, 0});
+        std::vector<State> st;
+        for (double a : {0.0, 12.0, 18.0, 20.0, 22.0, 24.0}) st.push_back(at(a, 58));
+        m.prepare(st);
+        std::vector<Point> r;
+        double top = 0;
+        for (auto& x : st) r.push_back(m.solve(x)), top = std::max(top, r.back().cl);
+        near(r[0].cl, 0.26, 0.02, "tapered wing, lift at 0 degrees"), near(r[1].cl, 1.18, 0.09, "tapered wing, lift at 12 degrees");
+        near(r[0].cd - r[0].cdi, 0.0070, 0.0009, "tapered wing, profile drag from the wake survey");
+        check(top > 1.54 && top < 1.80, fmt("tapered wing, maximum lift %.2f, measured 1.54", top));
+    }
+
+    // NACA TN 1835 and 1669: roll and sideslip derivatives of untapered wings, NACA 0012 across the leading edge
+    struct Row {
+        double aspect, sweep, damping, dihedral, yaw;  // Clp without lift; -Clbeta per degree and Cnp, over CL
+    };
+    for (Row r : {Row{2.61, 0, -0.19, 0.0045, -0.05}, {2.61, 45, -0.225, 0.0080, -0.20}, {5.16, 0, -0.365, 0.0012, -0.04}, {5.16, 45, -0.31, 0.0055, -0.13}, {5.16, 60, -0.26, 0.0100, -0.24}}) {
+        const FoilMap f{{"s", Foil::naca("0012").scaled(std::cos(r.sweep * rad), 1)}};
+        const double b = std::sqrt(r.aspect), c = 1 / b, back = 0.5 * b * std::tan(r.sweep * rad);
+        Plane w = wing(b, c, c, back, "s");
+        w.wings[0].mass = 1;
+        AeroSettings s;
+        s.air.nu = 58 * c / 1.2e6;
+        AeroModel m(w, f, s);
+        m.set_cog({0.25 * c + 0.5 * back, 0, 0});
+        m.prepare({at(-1, 58), at(1, 58), at(5, 58)});
+        const auto flat = stability(m, at(0, 58), 1), lift = stability(m, at(4, 58), 1);
+        const double cl = m.solve(at(4, 58)).cl;
+        const std::string what = fmt("aspect ratio %.2f, sweep %.0f: ", r.aspect, r.sweep);
+        near(flat.derivative("Cl_p"), r.damping, 0.065, what + "roll damping"), near(-lift.derivative("Cl_beta") * rad / cl, r.dihedral, 0.0017, what + "roll due to sideslip");
+        near(lift.derivative("Cn_p") / cl, r.yaw, 0.18, what + "yaw due to roll");
+    }
+
+    // UIUC propeller data base (Brandt, Deters, Ananda, Dantsker and Selig): APC Thin Electric 10x7 at 6020 rpm. Its
+    // sections are not published; NACA 4409 stands in for them
+    {
+        const double geometry[][3] = {{0.15, 0.138, 37.86}, {0.20, 0.154, 45.82}, {0.25, 0.175, 44.19}, {0.30, 0.190, 38.35}, {0.35, 0.198, 33.64}, {0.40, 0.202, 29.90}, {0.45, 0.200, 27.02}, {0.50, 0.195, 24.67}, {0.55, 0.186, 22.62},
+                                      {0.60, 0.174, 20.88}, {0.65, 0.161, 19.36}, {0.70, 0.145, 17.98}, {0.75, 0.129, 16.74}, {0.80, 0.112, 15.79}, {0.85, 0.096, 14.64}, {0.90, 0.081, 13.86}, {0.95, 0.061, 12.72}, {1.00, 0.040, 11.53}};
+        const double measured[][3] = {{0.097, 0.1096, 0.0522}, {0.192, 0.1041, 0.0530}, {0.290, 0.0964, 0.0534}, {0.384, 0.0873, 0.0533}, {0.479, 0.0711, 0.0496}};
+        Rotor r;
+        r.diameter = 0.254, r.hub = 0.038;
+        for (auto& g : geometry) r.stations.push_back({g[0] * 0.127, g[1] * 0.127, g[2], "4409"});
+        RotorModel m({{"4409", Foil::naca("4409")}}, Air{});
+        for (auto& k : measured) {
+            const auto q = m.at(r, k[0] * 6020 / 60 * 0.254, 6020);
+            near(q.CT, k[1], 0.009, fmt("thrust coefficient at J = %.3f", k[0])), near(q.CP, k[2], 0.005, fmt("power coefficient at J = %.3f", k[0]));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
-    const std::pair<const char*, void (*)()> groups[] = {{"core", core}, {"foil", foil}, {"viscous", viscous}, {"wing", wings}, {"surface", surface}, {"tunnel", tunnel}, {"aircraft", aircraft}, {"propeller", propeller}, {"files", files}};
+    const std::pair<const char*, void (*)()> groups[] = {{"core", core}, {"foil", foil}, {"viscous", viscous}, {"wing", wings}, {"surface", surface}, {"tunnel", tunnel}, {"aircraft", aircraft}, {"propeller", propeller}, {"files", files}, {"physics", physics}, {"joints", joints}, {"published", published}};
     for (auto& [name, run] : groups) {
         bool wanted = argc < 2;
         for (int i = 1; i < argc; i++) wanted |= !std::strcmp(argv[i], name);

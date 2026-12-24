@@ -14,6 +14,9 @@ inline double pressure(double gain, double mach) {
     return m2 > 1e-6 ? std::expm1(3.5 * std::log1p(std::max(0.2 * m2 * gain, -0.99))) / (0.7 * m2) : gain;
 }
 
+/// Span positions at which one half of a wing passes through another wing that does not lie along it.
+Vec wing_crossings(const Plane& plane, size_t wing, bool port);
+
 /// Factorised matrix. On an aircraft whose halves mirror each other it falls apart into a symmetric and an antisymmetric part
 /// of half the size, which take a quarter of the work.
 class Factor {

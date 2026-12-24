@@ -269,8 +269,9 @@ AeroModel::Loads AeroModel::lattice_loads(const State& st, const Influence& I, c
         auto flux = [&](size_t a, size_t c) { return (cross[a] * stations[a].area + cross[c] * stations[c].area) * 0.5; };
         const bool first = i == 0 || stations[i - 1].body != B.body, last = i + 1 == nb || stations[i + 1].body != B.body;
         const Vec3 f0 = first ? Vec3{} : flux(i - 1, i), f1 = last ? cross[i] * (pl.bodies[size_t(B.body)].frames.back().half_width > 0.02 * B.radius ? B.area : 0) : flux(i, i + 1);
-        const Vec3 f = (f1 - f0) * (rho * st.speed * wind(st).x) + cross[i] * (cross[i].norm() * 0.5 * rho * 0.7 * 1.2 * 2 * B.radius * B.length);
-        r.body_force += f, r.body_moment += (B.position - in.cog).cross(f);
+        const Vec3 separated = cross_flow_force(B, cross[i]);
+        const Vec3 f = (f1 - f0) * (rho * st.speed * wind(st).x) + separated;
+        r.cross_drag += separated.dot(wind(st)), r.body_force += f, r.body_moment += (B.position - in.cog).cross(f);
     }
     return r;
 }

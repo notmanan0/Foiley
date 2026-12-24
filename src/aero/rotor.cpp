@@ -27,13 +27,12 @@ double bisect(double lo, double hi, F f) {
 }  // namespace
 
 void RotorModel::prepare(const std::vector<Rotor::Station>& st, double speed, double lo, double hi, const Progress& prog) {
-    std::vector<SectionTables::Need> need;
-    const double tip = st.back().r;
+    std::vector<SectionTables::Need> needs;
     for (auto& s : st)
-        for (double rpm : {lo, hi}) need.push_back({s.foil, 0, std::hypot(speed, rpm * pi / 30 * s.r) * s.chord / air.nu, 0});
+        for (double rpm : {lo, hi}) needs.push_back(need(s, std::hypot(speed, rpm * pi / 30 * s.r)));
     FlowConditions f;
-    f.ncrit = ncrit, f.mach = std::min(std::hypot(speed, hi * pi / 30 * tip * 0.75) / air.a, 0.7);
-    tables.prepare(foils, need, f, prog);
+    f.ncrit = ncrit;
+    tables.prepare(foils, needs, f, prog);
 }
 
 Rotor RotorModel::design(const RotorDesign& d, const Progress& prog) {
@@ -57,7 +56,7 @@ Rotor RotorModel::design(const RotorDesign& d, const Progress& prog) {
                 const Helix h(d.blades, tip, s.r, d.speed, ut, phi);
                 const double x = s.r / tip, cl = d.cl_root + (d.cl_tip - d.cl_root) * x;
                 const double c = std::max(2 * h.circulation / (h.w * cl), 1e-4 * tip);
-                auto v = tables.view({s.foil, 0, h.w * s.chord / air.nu, 0});
+                auto v = tables.view(need(s, h.w));
                 const double al = bisect(-8, 14, [&](double a) { return v.at(a).cl - cl; });
                 const double L = air.rho * h.w * h.circulation, D = 0.5 * air.rho * h.w * h.w * c * v.at(al).cd;
                 const double a = i ? 0.5 * (r.stations[i - 1].r + s.r) : 0.5 * d.hub, b = i + 1 < r.stations.size() ? 0.5 * (s.r + r.stations[i + 1].r) : tip;
@@ -91,7 +90,7 @@ RotorPoint RotorModel::at(const Rotor& r, double speed, double rpm, const Progre
         auto excess = [&](double phi) {  // circulation of the wake minus that of the blade; rises with phi
             const Helix h(r.blades, tip, s.r, speed, ut, phi);
             w = std::max(h.w, 1e-6);
-            c = tables.view({s.foil, 0, w * s.chord / air.nu, 0}).at(s.pitch - phi / rad);
+            c = tables.view(need(s, w)).at(s.pitch - phi / rad);
             return h.circulation - 0.5 * w * s.chord * c.cl;
         };
         const double phi = excess(still) < 0 ? bisect(still, 0.5 * pi - 1e-3, excess) : bisect(std::min(1e-3, still), still, excess);
@@ -121,6 +120,39 @@ RotorPoint RotorModel::with_motor(const Rotor& r, const Motor& m, double speed, 
     p.current = current(rpm), p.electric_power = p.current * volts;
     p.total_efficiency = p.electric_power > 0 && p.thrust > 0 ? p.thrust * speed / p.electric_power : 0;
     return p;
+}
+
+double RotorCurve::thrust(double rho, double speed, double rpm, double d) const {
+    const double n = std::max(rpm / 60, 1e-6);
+    return rho * n * n * std::pow(d, 4) * interp(J, ct, speed / (n * d));
+}
+double RotorCurve::torque(double rho, double speed, double rpm, double d) const {
+    const double n = std::max(rpm / 60, 1e-6);
+    return rho * n * n * std::pow(d, 5) * interp(J, cp, speed / (n * d)) / (2 * pi);
+}
+
+std::shared_ptr<const RotorCurve> rotor_curve(const Rotor& r, const FoilMap& foils, const Air& air, double rpm, double ncrit) {
+    static std::mutex lock;
+    static std::map<std::string, std::shared_ptr<const RotorCurve>> known;
+    if (!(rpm > 0)) throw Error("propeller '" + r.name + "' needs its rpm");
+    FoilMap used;
+    std::string key = r.json().dump() + fmt("|%.6g|%.6g|%.6g|%.4g", rpm, air.rho, air.nu, ncrit);
+    for (auto& s : r.stations) {
+        if (used.contains(s.foil)) continue;
+        auto f = foils.find(s.foil);
+        used[s.foil] = f != foils.end() ? f->second : Foil::find(s.foil);
+        key += "|" + used[s.foil].dat();
+    }
+    std::lock_guard g(lock);
+    if (auto k = known.find(key); k != known.end()) return k->second;
+    RotorModel m(used, air, ncrit);
+    auto c = std::make_shared<RotorCurve>();
+    for (int i = 0; i <= 30; i++) {
+        const auto p = m.at(r, 0.05 * i * rpm / 60 * r.diameter, rpm);
+        c->J.push_back(0.05 * i), c->ct.push_back(p.CT), c->cp.push_back(p.CP);
+    }
+    if (known.size() > 100) known.clear();
+    return known[key] = c;
 }
 
 Json Rotor::json() const {

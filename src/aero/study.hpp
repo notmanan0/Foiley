@@ -1,6 +1,7 @@
 // Studies of an aircraft: sweeps, level flight, trim, stability, flight modes and time response; and the project file.
 #pragma once
 #include "aero/solver.hpp"
+#include <functional>
 
 namespace foiley {
 
@@ -14,6 +15,7 @@ struct Study {
     State state;           // everything that is not varied
     bool level = false;    // lift carries the weight: the speed follows, or the angle of attack where the speed is given
     std::string trim;      // control that brings the pitching moment to zero
+    bool power = false;    // the throttle makes the thrust equal to the drag
     bool stability = false;
     AeroSettings aero;
     double altitude = 0;
@@ -37,6 +39,7 @@ struct Stability {
     std::vector<Vec> longitudinal, lateral;                   // states (u w q theta) and (v p r phi), SI units
     std::map<std::string, std::pair<Vec, Vec>> inputs;        // per radian of a control: columns of both systems
     double speed = 0;
+    double z_wdot = 0, m_wdot = 0;                            // N and N m per m/s^2 of dw/dt: the delay of the downwash
     double derivative(std::string_view name) const;
 };
 Stability stability(const AeroModel& m, const State& s, double mass);
@@ -48,8 +51,51 @@ struct Response {
 /// Linear response to a control pulse of `degrees` that lasts `hold` seconds (0: a step).
 Response response(const Stability& s, const std::string& control, double degrees, double hold, double duration, int steps = 400);
 
+/// A load on a wing half, spread from one developed span position to another.
+struct Load {
+    double from, to;
+    Vec3 at, force, moment;
+};
+/// The shape to which loads bend a wing half whose present shape is wing.bend[port].
+Bend bend(const Wing& wing, bool port, const std::vector<Load>& loads);
+/// Air loads and weight of a wing half.
+std::vector<Load> wing_loads(const Plane& plane, size_t wing, bool port, const Point& p, double load_factor);
+struct Aeroelastic {
+    Plane plane;  // with its wings bent
+    Point point;
+    int iterations = 0;
+    double divergence = 0;  // speed at which the wings would diverge, m/s, estimated from this one; 0: they do not
+};
+/// Bends the wings until they balance the loads that `solve` finds for their shape; nothing when they diverge. With `hold`
+/// it is to leave the flight condition of `last` as it is. `weight` in N gives the load factor; 0 means 1 g.
+std::optional<Aeroelastic> aeroelastic(const Plane& plane, const std::function<std::optional<Point>(const Plane&, const Point* last, bool hold)>& solve, double weight);
+
+/// A step of a control, or of the "throttle", on top of its trimmed setting. hold 0: for good.
+struct ControlInput {
+    std::string control;
+    double amount = 0, start = 0, hold = 0;
+};
+struct Flight {
+    struct Moment {
+        double t = 0;
+        State state;    // rates in rad/s
+        Vec3 position;  // north, east, down, m
+        double pitch = 0, bank = 0, heading = 0, load_factor = 1;  // deg
+        bool stalled = false;
+    };
+    std::vector<Moment> path;
+    std::string note;
+    std::string csv() const;
+};
+/// Flies the aircraft from a trimmed state. The model's section polars must have been prepared.
+Flight fly(const AeroModel& m, const State& trim, double mass, const std::vector<ControlInput>& inputs, double duration, double output_step = 0.05, const Progress& prog = {});
+/// Trims as the study says at its first value, then flies.
+Flight run_flight(const Plane& plane, const FoilMap& foils, const Study& s, const std::vector<ControlInput>& inputs, double duration, const Progress& prog = {});
+
 struct StudyPoint : Point {
     std::optional<Stability> stability;
+    std::shared_ptr<const Plane> bent;  // the aircraft with its loaded wings, where they are flexible
+    double divergence = 0;              // speed at which flexible wings diverge, m/s; 0: none
 };
 struct StudyResult {
     Study study;

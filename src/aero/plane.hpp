@@ -1,15 +1,21 @@
 // Aircraft geometry: wings from sections, bodies from frames, control surfaces, propellers and masses.
 // Axes: x aft, y to starboard, z up. Lengths in metres, angles in degrees.
 #pragma once
+#include "aero/rotor.hpp"
 #include "core/json.hpp"
 #include "foil/polar.hpp"
 
 namespace foiley {
 
+/// The kinds of flap as files and the command line name them.
+std::string flap_name(FlapKind k);
+FlapKind flap_kind(const std::string& name);
+
 struct Section {
     double y = 0, chord = 0.2, offset = 0;  // y along the developed span; offset of the leading edge
     double dihedral = 0, twist = 0;         // dihedral outboard of the section; twist about its quarter chord
     std::string foil, foil_left;            // foil_left empty: the same on both sides
+    double ei = 0, gj = 0;                  // stiffness in bending (up and down) and in twist, N m^2; 0: rigid
 };
 
 struct PointMass {
@@ -24,9 +30,16 @@ struct Flap {
     double from = 0, to = 1e9, hinge = 0.75;
     double gain = 1;           // deflection per degree of the control, positive trailing edge down
     bool differential = false;  // opposite on the port side (ailerons)
+    FlapKind kind = FlapKind::Plain;
 };
 
 enum class WingKind { Main, Elevator, Fin, Other };
+
+/// How a loaded wing half has moved from its unloaded shape: its elastic axis, and the rotation (vector) of its sections.
+struct Bend {
+    Vec y;
+    std::vector<Vec3> move, turn;
+};
 
 /// A section placed in the aircraft: chord vector (leading to trailing edge) and the direction of its upper side.
 struct Frame {
@@ -44,8 +57,11 @@ struct Wing {
     bool two_sided = true, left_half = false;
     double mass = 0;
     std::vector<PointMass> point_masses;  // relative to `position`
+    double elastic_axis = 0.35;           // share of the chord about which the wing twists
+    Bend bend[2];                         // starboard, port; set by the aeroelastic solution and not saved
 
     std::vector<bool> sides() const;  // true: port
+    bool flexible() const;
     /// The frame at developed span position y.
     Frame frame(double y, bool port) const;
     Vec3 to_plane(Vec3 p) const;
@@ -85,6 +101,9 @@ struct Propeller {
     double diameter = 0.25, thrust = 0, rpm = 0;  // thrust in N at the condition analysed
     double efficiency = 0.75;                     // of the disc, for the torque
     bool clockwise = true;                        // seen from behind
+    double pitch = 0, yaw = 0;                    // of the thrust line, deg: up and to starboard
+    std::optional<Rotor> rotor;                   // the blades: then thrust and torque follow from the speed and the rpm
+    Vec3 forward() const;
 };
 
 struct Inertia {

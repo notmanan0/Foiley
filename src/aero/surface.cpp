@@ -17,6 +17,43 @@ static bool inside(const Body& b, Vec3 p) {
     return std::pow(std::abs(p.y) / f.half_width, b.exponent) + std::pow(std::abs(p.z - f.z) / f.half_height, b.exponent) < 1;
 }
 
+Vec wing_crossings(const Plane& plane, size_t wing, bool port) {
+    Vec out;
+    const Wing& W = plane.wings[wing];
+    const double y0 = W.sections.front().y, L = W.sections.back().y - y0;
+    constexpr int steps = 200;
+    for (size_t o = 0; o < plane.wings.size(); o++) {
+        const Wing& O = plane.wings[o];
+        if (o == wing) continue;
+        for (bool other : O.sides())
+            for (size_t s = 0; s + 1 < O.sections.size(); s++) {
+                const Frame a = O.frame(O.sections[s].y, other), b = O.frame(O.sections[s + 1].y, other);
+                const Vec3 across = b.le + b.chord * 0.5 - (a.le + a.chord * 0.5), n = (a.chord + b.chord).cross(across).unit();
+                // where the middle of the chord lies: along the other wing's span and chord, and above it
+                auto at = [&](double y) {
+                    const Frame f = W.frame(y, port);
+                    const Vec3 p = f.le + f.chord * 0.5, side = n.cross(a.chord + b.chord).unit();
+                    const double t = (p - a.le).dot(side) / (b.le - a.le).dot(side);
+                    const Vec3 c = lerp(a.chord, b.chord, t), r = p - lerp(a.le, b.le, t);
+                    return std::array<double, 4>{t, r.dot(c) / c.dot(c), r.dot(n), std::abs(f.up.dot(n))};
+                };
+                const double loose = 0.1 * W.frame(y0, port).chord.norm() / across.norm();
+                auto last = at(y0);
+                for (int i = 1; i <= steps; i++) {
+                    const double y = y0 + L * i / steps;
+                    const auto now = at(y);
+                    const double f = last[2] / (last[2] - now[2]), t = last[0] + f * (now[0] - last[0]), u = last[1] + f * (now[1] - last[1]);
+                    if ((last[2] > 0) != (now[2] > 0) && t > -loose && t < 1 + loose && u > -0.5 && u < 1.5 && now[3] < 0.94) out.push_back(y - L / steps * (1 - f));
+                    last = now;
+                }
+            }
+    }
+    std::ranges::sort(out);
+    out.erase(std::unique(out.begin(), out.end(), [&](double a, double b) { return b - a < 1e-3 * L; }), out.end());
+    std::erase_if(out, [&](double y) { return y < y0 + 1e-3 * L || y > y0 + L * (1 - 1e-3); });
+    return out;
+}
+
 void AeroModel::add_skin() {
     const size_t half = size_t(2 * cfg.chordwise), m = around = 2 * half;
     const Vec xs = distribution(Spacing::Cosine, int(half));
@@ -40,9 +77,11 @@ void AeroModel::add_skin() {
         std::vector<Vec3> a, b;
         Vec x, z;  // the section halfway
         size_t strip;
-        bool cut = false, meets = false;  // a body; the other half of the wing
-        std::vector<char> sunk;           // points of the inner edge that were inside a body
-        Vec3 root;  // middle of the inner section before the cut
+        bool cut = false, trimmed = false;  // by a body; by another wing
+        std::vector<char> sunk_a, sunk_b;   // points of the edges that were inside one of them
+        Vec3 root;                          // middle of the inner section before the cut
+        std::vector<Vec3>& edge(bool second) { return second ? b : a; }
+        std::vector<char>& sunk(bool second) { return second ? sunk_b : sunk_a; }
     };
     std::vector<Outline> all;
     for (size_t k = 0; k < strips.size(); k++) {
@@ -55,20 +94,283 @@ void AeroModel::add_skin() {
             section(S, second ? S.mix_b : S.mix_a, x, z);
             for (size_t i = 0; i <= m; i++) (second ? o.b : o.a).push_back(f.le + f.chord * x[i] + f.up * (f.chord.norm() * z[i]));
         }
-        section(S, S.mix, o.x, o.z), o.sunk.assign(m + 1, 0), all.push_back(std::move(o));
+        section(S, S.mix, o.x, o.z), o.sunk_a.assign(m + 1, 0), o.sunk_b.assign(m + 1, 0), all.push_back(std::move(o));
+    }
+    // Strips that mirror each other in y = 0 are cut alike, whatever rounding makes of points right on a surface: what
+    // happens to the first of a pair is repeated on the second
+    struct Pair {
+        size_t from, to;
+        bool turned;  // the upper side of the one mirrors the lower side of the other
+        bool swapped;  // edge a mirrors edge b
+    };
+    std::vector<Pair> pairs;
+    auto mirrored = [](Vec3 p) { return Vec3{p.x, -p.y, p.z}; };
+    for (size_t k = 0; k < all.size(); k++)
+        for (size_t q = 0; q < all.size(); q++) {
+            if (q == k || strips[k].quarter.y <= 1e-6 * mac || (mirrored(strips[k].quarter) - strips[q].quarter).norm() > 1e-6 * mac) continue;
+            for (int way = 0; way < 4; way++) {
+                const Pair t{k, q, way % 2 == 1, way < 2};
+                double off = 0;
+                for (size_t i = 0; i <= m; i++)
+                    for (bool second : {false, true}) off = std::max(off, (mirrored(all[k].edge(second)[i]) - all[q].edge(second != t.swapped)[t.turned ? m - i : i]).norm());
+                if (off < 1e-6 * mac) {
+                    pairs.push_back(t);
+                    break;
+                }
+            }
+        }
+    auto repeat = [&](const Outline& from, const Strip& S, Outline& to, Strip& T, const Pair& t) {
+        Outline f = from;
+        for (bool second : {false, true})
+            for (size_t i = 0; i <= m; i++) {
+                const size_t j = t.turned ? m - i : i;
+                to.edge(second != t.swapped)[j] = mirrored(f.edge(second)[i]), to.sunk(second != t.swapped)[j] = f.sunk(second)[i];
+            }
+        to.trimmed = f.trimmed, T.width = S.width, T.centre = t.swapped ? 1 - S.centre : S.centre;
+        (t.swapped ? T.b : T.a).le = mirrored(S.a.le), (t.swapped ? T.a : T.b).le = mirrored(S.b.le);
+    };
+    std::vector<Outline> uncut = all;  // with small gaps closed, see below
+    std::vector<Strip> uncut_strips = strips;
+    auto in_body = [&](Vec3 p) { return std::ranges::any_of(pl.bodies, [&](const Body& b) { return inside(b, p); }); };
+    // the wing that holds a point, but for one wing, and for those along `up` if it is given; -1: none
+    auto in_wing = [&](Vec3 p, int but, const Vec3* up) {
+        for (size_t k = 0; k < uncut.size(); k++) {
+            const Strip& S = uncut_strips[k];
+            if (S.wing == but || (up && std::abs(S.up.dot(*up)) > 0.94)) continue;
+            const Vec3 r = p - S.a.le, across = S.b.le - S.a.le;
+            const double t = r.dot(S.span) / across.dot(S.span);
+            if (!(t >= 0 && t <= 1)) continue;
+            const Vec3 d = p - lerp(S.a.le, S.b.le, t);
+            const double c = lerp(S.a.chord, S.b.chord, t).norm(), u = d.dot(S.back) / c, h = d.dot(S.up) / c;
+            // the edges have no thickness, yet what meets them must end there
+            if (u <= -0.01 || u >= 1.01) continue;
+            const Outline& o = uncut[k];
+            const Vec lx(o.x.begin() + long(half), o.x.end()), hi(o.z.begin() + long(half), o.z.end()), lo(o.z.rend() - long(half) - 1, o.z.rend());
+            const double top = interp(lx, hi, u), low = interp(lx, lo, u), middle = 0.5 * (top + low), room = std::max(0.5 * (top - low), 0.002);
+            if (std::abs(h - middle) < room) return S.wing;
+        }
+        return -1;
+    };
+    // whether both halves of a wing meet in the middle
+    auto run_end = [](const std::vector<Strip>& s, size_t k) {
+        size_t e = k;
+        while (e < s.size() && s[e].wing == s[k].wing && s[e].port == s[k].port) e++;
+        return e;
+    };
+    std::vector<char> closed(pl.wings.size(), 0);
+    for (size_t k = 0; k < all.size(); k = run_end(strips, k))
+        for (size_t q = 0; q < k; q = run_end(strips, q)) {
+            if (strips[q].wing != strips[k].wing) continue;
+            const auto &u = strips[k].port ? all[k].b : all[k].a, &v = strips[q].port ? all[q].b : all[q].a;
+            double gap = 0;
+            for (size_t i = 0; i <= m; i++) gap = std::max(gap, (u[i] - v[i]).norm());
+            closed[size_t(strips[k].wing)] = gap <= 1e-3 * strips[k].chord;
+        }
+
+    // a small gap at either end of a wing is closed: that end goes on until it is in the body or the other wing, to be cut there
+    parallel_for(all.size(), [&](size_t k) {
+        if (k && strips[k - 1].wing == strips[k].wing && strips[k - 1].port == strips[k].port) return;
+        const size_t e = run_end(strips, k);
+        const bool port = strips[k].port;
+        for (bool tip : {false, true}) {
+            if (!tip && closed[size_t(strips[k].wing)]) continue;
+            Strip& S = strips[tip ? e - 1 : k];
+            Outline& o = all[tip ? e - 1 : k];
+            std::vector<Vec3>& edge = o.edge(tip != port);
+            const std::vector<Vec3>& from = o.edge(tip == port);
+            const Vec3 way = (lerp(edge[0], edge[half], 0.5) - lerp(from[0], from[half], 0.5)).unit() * S.chord;
+            // how far each point is from being inside, in chords; -1: too far, or beyond the edges of the other wing
+            Vec far(m + 1, -1);
+            double least = 1;
+            for (size_t i = 0; i <= m; i++) {
+                auto in = [&](double d) { return in_wing(edge[i] + way * d, S.wing, &S.up) >= 0 || in_body(edge[i] + way * d); };
+                constexpr double step = 0.001;
+                double d = 0;
+                while (d < cfg.seal + 0.1 && !in(d)) d += step;
+                if (d < cfg.seal + 0.1) far[i] = d, least = std::min(least, std::max(d - step, 0.0));
+            }
+            if (least > cfg.seal || (least > 0 && cfg.seal <= 0)) continue;
+            for (size_t i = 0; i <= m; i++) {  // those beyond go as far as the nearest that meets it
+                size_t best = m + 1;
+                for (size_t j = 0; j <= m; j++)
+                    if (far[j] >= 0 && (best > m || (edge[j] - edge[i]).norm() < (edge[best] - edge[i]).norm())) best = j;
+                if (far[i] < 0) far[i] = -2 - far[best];
+            }
+            double most = 0;
+            for (size_t i = 0; i <= m; i++) {
+                const double d = far[i] < 0 ? -2 - far[i] : far[i];
+                edge[i] += way * d, most = std::max(most, d);
+            }
+            ((tip != port) ? S.b : S.a).le += way * most;
+        }
+    });
+    for (auto& t : pairs) repeat(all[t.from], strips[t.from], all[t.to], strips[t.to], t);
+    uncut = all, uncut_strips = strips;
+
+    // A wing that enters another one, or passes through a body, ends at its surface: at the root, at the tip, or on both sides.
+    // Every line of corners along the span is cut where it leaves the other part
+    crossings.clear(), joints.clear();
+    std::vector<char> dropped(all.size(), 0);
+    struct Half {  // the inner part of a strip that has something in its middle
+        size_t before;
+        Outline outline;
+        Strip strip;
+    };
+    std::vector<Half> halves;
+    std::mutex guard;
+    parallel_for(all.size(), [&](size_t k) {
+        if (k && strips[k - 1].wing == strips[k].wing && strips[k - 1].port == strips[k].port) return;
+        const size_t count = run_end(strips, k) - k;
+        const bool port = strips[k].port;
+        const std::vector<Outline> run(all.begin() + long(k), all.begin() + long(k + count));
+        const std::vector<Strip> plain(strips.begin() + long(k), strips.begin() + long(k + count));
+        const auto edge = [&](size_t q, bool outer) -> const std::vector<Vec3>& { return outer != port ? run[q].b : run[q].a; };
+        // positions along the span: strip q reaches from q to q + 1
+        auto point = [&](size_t i, double at) {
+            const size_t q = std::min(size_t(std::max(at, 0.0)), count - 1);
+            return lerp(edge(q, false)[i], edge(q, true)[i], at - double(q));
+        };
+        // a body that the root lies in is cut below
+        const bool rooted = std::ranges::any_of(edge(0, false), in_body);
+        auto held = [&](size_t i, double at) {
+            const Strip& S = strips[k + std::min(size_t(std::max(at, 0.0)), count - 1)];
+            const Vec3 p = point(i, at);
+            const int w = in_wing(p, S.wing, &S.up);
+            if (w >= 0 || rooted) return w;
+            for (size_t b = 0; b < pl.bodies.size(); b++)
+                if (inside(pl.bodies[b], p)) return int(pl.wings.size() + b);
+            return -1;
+        };
+        constexpr size_t fine = 6;  // samples to a strip
+        const size_t samples = count * fine + 1;
+        std::vector<int> found((m + 1) * samples, -1);
+        std::vector<char> any(samples, 0);
+        for (size_t j = 0; j < samples; j++)
+            for (size_t i = 0; i <= m; i++) {
+                const int w = found[j * (m + 1) + i] = held(i, double(j) / fine);
+                any[j] |= w >= 0 && !(rooted && in_body(point(i, double(j) / fine)));
+            }
+        auto distance = [&](double u, double v) { return (lerp(point(0, u), point(half, u), 0.5) - lerp(point(0, v), point(half, v), 0.5)).norm() / strips[k + std::min(size_t(u), count - 1)].chord; };
+        constexpr double near = 0.1;  // chords: what is left between two parts, or beyond the last, goes too
+        for (size_t j = 0; j < samples; j++) {
+            if (!any[j]) continue;
+            size_t last = j;
+            for (size_t next = j; next < samples && distance(double(last) / fine, double(next) / fine) < near; next++)
+                if (any[next]) last = next;
+            // where every line enters and leaves; near the edges of the other wing that takes small steps
+            Vec from(m + 1, -1), to(m + 1, -1);
+            std::vector<int> others;
+            for (size_t i = 0; i <= m; i++)
+                for (size_t q = j; q <= last; q++)
+                    if (const int w = found[q * (m + 1) + i]; w >= 0 && std::ranges::find(others, w) == others.end()) others.push_back(w);
+            size_t stop = std::min(last + 1, samples - 1);  // the lines need not start side by side: some may enter later
+            while (stop + 1 < samples && distance(double(last) / fine, double(stop) / fine) < near) stop++;
+            const double begins = std::max(double(j) - 1, 0.0) / fine, ends = double(stop) / fine;
+            const double step = (ends - begins) / std::ceil(distance(begins, ends) / 0.001);  // finds a trailing edge too
+            auto refine = [&](size_t i, double in, double out) {
+                if (out < 0 || out > double(count)) return in;
+                for (int it = 0; it < 40; it++) (held(i, 0.5 * (in + out)) >= 0 ? in : out) = 0.5 * (in + out);
+                return out;
+            };
+            double low = double(count), high = 0;
+            for (size_t i = 0; i <= m; i++)
+                for (double x = begins; x < ends + 0.5 * step; x += step) {
+                    if (held(i, std::min(x, ends)) < 0) continue;
+                    double y = ends;
+                    while (y > x && held(i, y) < 0) y -= step;
+                    y = std::max(x, y);
+                    from[i] = refine(i, x, x - step), to[i] = refine(i, y, y + step);
+                    low = std::min(low, from[i]), high = std::max(high, to[i]);
+                    break;
+                }
+            // The trailing edge is so thin that it can just miss the other part. It ends where the lines beside it do, or the wake
+            // would leave on both sides
+            for (size_t i = 0, best = m + 1; i <= half && xs[half - i] > 0.95; i++)
+                for (size_t j : {i, m - i})
+                    if (best > m && from[j] >= 0) {
+                        best = j;
+                        for (size_t q = 0; q <= half && xs[half - q] > 0.95; q++)
+                            for (size_t o : {q, m - q})
+                                if (from[o] < 0) from[o] = from[best], to[o] = to[best];
+                    }
+            {
+                std::lock_guard g(guard);
+                for (int w : others) w < int(pl.wings.size()) ? crossings.push_back({strips[k].wing, w}) : joints.push_back({strips[k].wing, w - int(pl.wings.size())});
+            }
+            const bool root = distance(0, low) < near, tip = distance(high, double(count)) < near;
+            const double middle = root ? 0 : tip ? double(count) : 0.5 * (low + high);  // where the lines that miss the other part are divided
+            double below = 0, above = double(count);
+            std::vector<char> gone(count, 0), kept(count, 0);
+            for (bool outward : {true, false}) {
+                if (outward ? tip && !root : root) continue;
+                const bool facing = outward == port;  // the edge towards the other part
+                Vec start(m + 1);
+                std::vector<char> sunk(m + 1);
+                for (size_t i = 0; i <= m; i++) sunk[i] = from[i] >= 0, start[i] = !sunk[i] ? middle : outward ? to[i] : from[i];
+                const auto [least, most] = std::ranges::minmax(start);
+                const double first = outward ? least : most, end = outward ? most : least, sign = outward ? 1 : -1;
+                double carried = 0;
+                bool open = true;  // whether the strip before is gone
+                const bool slanted = distance(std::min(first, end), std::max(first, end)) < 0.5;  // one strip can end in the whole cut
+                for (long q = outward ? long(first) : long(std::ceil(first)) - 1; q >= 0 && q < long(count); q += outward ? 1 : -1) {
+                    const double begin = double(outward ? q : q + 1), stop = double(outward ? q + 1 : q);
+                    if (sign * (end - begin) <= 0 && !open) break;
+                    double left = 0;
+                    for (double x : start) left += std::clamp(sign * (stop - x), 0.0, 1.0) / double(m + 1);
+                    const bool twice = !outward && kept[size_t(q)];  // the outer side of the same part cut it already
+                    Half half{k + size_t(q), run[size_t(q)], plain[size_t(q)]};
+                    Outline& o = twice ? half.outline : all[k + size_t(q)];
+                    Strip& S = twice ? half.strip : strips[k + size_t(q)];
+                    const bool next = outward ? q + 1 < long(count) : q > 0;
+                    if ((left < 0.5 || (slanted && open && next && sign * (stop - end) < 0.3)) && (next || (outward ? low > 0.5 : high < double(count) - 0.5))) {  // too narrow to stand alone
+                        gone[size_t(q)] = 1, carried += left * S.width, open = true;
+                        continue;
+                    }
+                    for (size_t i = 0; i <= m; i++) {
+                        const double x = open ? start[i] : outward ? std::max(begin, start[i]) : std::min(begin, start[i]);
+                        o.edge(facing)[i] = point(i, x);
+                        if (sign * (start[i] - stop) > 0) o.edge(!facing)[i] = point(i, start[i]);
+                    }
+                    if (open || left < 1) o.sunk(facing) = sunk, o.trimmed = true, S.width = left * S.width + carried, S.centre = 0.5;
+                    if (twice) {
+                        std::lock_guard g(guard);
+                        halves.push_back(std::move(half));
+                    }
+                    kept[size_t(q)] = 1;
+                    carried = 0, open = false;
+                }
+                (outward ? above : below) = first;
+            }
+            for (size_t q = 0; q < count; q++)  // between the two ends
+                if ((gone[q] && !kept[q]) || (double(q) >= below - 1e-9 && double(q + 1) <= above + 1e-9)) dropped[k + q] = 1;
+            j = std::max(last, std::min(size_t(high * fine), samples - 1));
+        }
+    });
+    for (auto& t : pairs) {
+        std::erase_if(halves, [&](const Half& h) { return h.before == t.to; });
+        for (size_t i = 0, n = halves.size(); i < n; i++)
+            if (halves[i].before == t.from) {
+                Half h{t.to, uncut[t.to], uncut_strips[t.to]};
+                repeat(halves[i].outline, halves[i].strip, h.outline, h.strip, t), halves.push_back(std::move(h));
+            }
+        repeat(all[t.from], strips[t.from], all[t.to], strips[t.to], t), dropped[t.to] = dropped[t.from];
+    }
+    for (size_t k = all.size(); k-- > 0;) {
+        if (dropped[k]) all.erase(all.begin() + long(k)), strips.erase(strips.begin() + long(k));
+        for (Half& h : halves)
+            if (h.before == k) all.insert(all.begin() + long(k), std::move(h.outline)), strips.insert(strips.begin() + long(k), std::move(h.strip));
     }
     const std::vector<Outline> whole = all;
     const std::vector<Strip> before = strips;
 
     // a wing that starts inside a body is cut along the body's surface. The wake of one that goes through still starts
     // inside, so that the lift carries over; that of a fin starts at the surface, and the flow evens out around the body
-    wakes.clear(), joints.clear();
+    wakes.clear();
     std::vector<Strip> kept;
     std::vector<Outline> outlines;
     for (size_t k = 0; k < all.size();) {
         size_t e = k;
         while (e < all.size() && strips[e].wing == strips[k].wing && strips[e].port == strips[k].port) e++;
-        auto in_body = [&](Vec3 p) { return std::ranges::any_of(pl.bodies, [&](const Body& b) { return inside(b, p); }); };
         const std::vector<Vec3> root = strips[k].port ? all[k].b : all[k].a;
         std::vector<Vec3> middle;  // between the two halves of a wing
         for (size_t q = 0; q < all.size(); q++)
@@ -95,18 +397,20 @@ void AeroModel::add_skin() {
         for (size_t q = k; q < first; q++) through(all[q].a, all[q].b, strips[q].centre, carrier);
         for (size_t q = first; q < e; q++) {
             Outline& o = all[q];
-            o.meets = !middle.empty() && !gap;
             Strip& S = strips[q];
             auto &in = S.port ? o.b : o.a, &out = S.port ? o.a : o.b;
             const bool merged = o.cut;  // its inner edge is already that of the strip before, mostly on the body
             if (!merged) o.root = lerp(in[0], in[half], 0.5);
             const std::vector<Vec3> start = in;
             double left = 0;
+            const bool enters = std::ranges::any_of(in, in_body);
             for (size_t i = 0; i <= m; i++) {
-                double lo = 0, hi = 0;
-                if (in_body(in[i])) {
-                    hi = 1, o.cut = true, o.sunk[i] = 1;
-                    for (int it = 0; it < 40 && !in_body(out[i]); it++) (in_body(lerp(in[i], out[i], 0.5 * (lo + hi))) ? lo : hi) = 0.5 * (lo + hi);
+                double lo = -1, hi = 0;
+                for (int j = 0; j <= 8 && enters; j++)
+                    if (in_body(lerp(in[i], out[i], j / 8.0))) lo = j / 8.0;
+                if (lo >= 0) {
+                    hi = std::min(lo + 1 / 8.0, 1.0), o.cut = true, o.sunk(S.port)[i] = 1;
+                    for (int it = 0; it < 40 && lo < 1; it++) (in_body(lerp(in[i], out[i], 0.5 * (lo + hi))) ? lo : hi) = 0.5 * (lo + hi);
                     in[i] = lerp(in[i], out[i], hi);
                 }
                 left += (1 - hi) / double(m + 1);
@@ -114,10 +418,12 @@ void AeroModel::add_skin() {
             double moved = 0;
             for (size_t i = 0; i <= m; i++) moved = std::max(moved, (in[i] - start[i]).norm());
             if (moved > 1e-6 * S.chord) S.port ? through(in, start, 0.5, kept.size()) : through(start, in, 0.5, kept.size());
+            const auto& beyond = o.sunk(!S.port);
+            if (moved > 1e-6 * S.chord && left < 0.5 && q + 1 < e && std::ranges::find(beyond, char(1)) != beyond.end()) continue;  // between a body and a wing
             if (moved > 1e-6 * S.chord && left < 0.5 && q + 1 < e) {  // too narrow to stand alone: the next strip starts at the body instead
                 (S.port ? all[q + 1].b : all[q + 1].a) = in;
                 strips[q + 1].width += left * S.width, strips[q + 1].centre = 0.5;
-                all[q + 1].cut = true, all[q + 1].root = o.root, all[q + 1].sunk = o.sunk;
+                all[q + 1].cut = true, all[q + 1].root = o.root, all[q + 1].sunk(S.port) = o.sunk(S.port);
                 continue;
             }
             wakes.push_back({o.a[0], o.b[0], o.cut ? 0.5 : S.centre, kept.size(), kept.size(), false, {}});
@@ -159,7 +465,7 @@ void AeroModel::add_skin() {
         const Outline& o = outlines[k];
         for (size_t i = 0; i < m; i++) {
             const int p = put(o.a[i], o.a[i + 1], o.b[i + 1], o.b[i], int(k), -1);
-            if (!o.cut) panels[size_t(p)].centre = lerp(lerp(o.a[i], o.a[i + 1], 0.5), lerp(o.b[i], o.b[i + 1], 0.5), strips[k].centre);
+            if (!o.cut && !o.trimmed) panels[size_t(p)].centre = lerp(lerp(o.a[i], o.a[i + 1], 0.5), lerp(o.b[i], o.b[i + 1], 0.5), strips[k].centre);
             if (i) connect(p - 1, p, 0);
             const size_t j = i < half ? half - 1 - i : i - half;
             if (!strips[k].flap.empty()) skin_flap[k * m + i] = strips[k].all_moving ? 1 : std::clamp((xs[j + 1] - strips[k].hinge) / (xs[j + 1] - xs[j]), 0.0, 1.0);
@@ -179,30 +485,25 @@ void AeroModel::add_skin() {
             last = p;
         }
     };
-    auto join = [&](size_t a, size_t b) {
-        for (size_t i = 0; i < m; i++) connect(int(a * m + i), int(b * m + i), 2);
+    auto join = [&](size_t p, size_t q) {  // edge b of the one and a of the other, but for what a body or another wing parts
+        const auto &u = outlines[p].b, &v = outlines[q].a;
+        for (size_t i = 0; i < m; i++)
+            if ((u[i] - v[i]).norm() + (u[i + 1] - v[i + 1]).norm() < 4e-3 * strips[p].chord) connect(int(p * m + i), int(q * m + i), 2);
     };
     for (size_t k = 0; k < ns; k++) {
         const Strip& S = strips[k];
         const bool last = k + 1 == ns || strips[k + 1].wing != S.wing || strips[k + 1].port != S.port;
         const bool first = k == 0 || strips[k - 1].wing != S.wing || strips[k - 1].port != S.port;
         if (!last) S.port ? join(k + 1, k) : join(k, k + 1);
-        if (last) cap(k, S.port ? outlines[k].a : outlines[k].b, S.port, {});
-        const auto& root = S.port ? outlines[k].b : outlines[k].a;
-        if (outlines[k].cut && !outlines[k].meets) cap(k, root, !S.port, outlines[k].sunk);  // where the root is not in the body
-        if (!first || outlines[k].cut) continue;
-        // the two halves of a wing meet in the middle
-        bool closed = false;
-        for (size_t q = 0; q < ns; q++) {
-            if (q == k || strips[q].wing != S.wing || strips[q].port == S.port) continue;
-            const auto& other = strips[q].port ? outlines[q].b : outlines[q].a;
-            double gap = 0;
-            for (size_t i = 0; i <= m; i++) gap = std::max(gap, (root[i] - other[i]).norm());
-            if (gap > 1e-3 * S.chord) continue;
-            closed = true;
-            if (S.port) join(k, q);
-        }
-        if (!closed) cap(k, root, !S.port, {});
+        if (last) cap(k, outlines[k].edge(!S.port), S.port, outlines[k].sunk(!S.port));
+        if (!first) continue;
+        if (!closed[size_t(S.wing)]) cap(k, outlines[k].edge(S.port), !S.port, outlines[k].sunk(S.port));
+        else if (S.port)
+            for (size_t q = 0; q < ns; q++)
+                if (strips[q].wing == S.wing && !strips[q].port) {
+                    join(k, q);
+                    break;
+                }
     }
 
     // bodies: rings of panels, closer together at the wings
@@ -254,19 +555,7 @@ void AeroModel::add_skin() {
         SkinPanel& p = panels[i];
         const int wing = p.strip < 0 ? -1 : strips[size_t(p.strip)].wing;
         for (size_t b = 0; b < pl.bodies.size() && !p.hidden; b++) p.hidden = int(b) != p.body && (p.strip < 0 || !outlines[size_t(p.strip)].cut) && inside(pl.bodies[b], p.centre + p.normal * (1e-4 * mac));
-        for (size_t k = 0; k < whole.size() && !p.hidden; k++) {
-            const Strip& S = before[k];
-            if (S.wing == wing) continue;
-            const Vec3 r = p.centre - S.a.le, across = S.b.le - S.a.le;
-            const double t = r.dot(S.span) / across.dot(S.span);
-            if (!(t >= 0 && t <= 1)) continue;
-            const Vec3 d = p.centre - lerp(S.a.le, S.b.le, t);
-            const double c = lerp(S.a.chord, S.b.chord, t).norm(), u = d.dot(S.back) / c, h = d.dot(S.up) / c;
-            if (u <= 0 || u >= 1) continue;
-            const Vec lx(whole[k].x.begin() + long(half), whole[k].x.end()), hi(whole[k].z.begin() + long(half), whole[k].z.end());
-            const Vec lo(whole[k].z.rend() - long(half) - 1, whole[k].z.rend());
-            p.hidden = h < interp(lx, hi, u) && h > interp(lx, lo, u);
-        }
+        if (!p.hidden && (p.strip < 0 || !outlines[size_t(p.strip)].trimmed)) p.hidden = in_wing(p.centre, wing, nullptr) >= 0;
     }, 16);
     for (Link& l : links)
         for (int& q : l.to)
@@ -466,6 +755,15 @@ std::shared_ptr<const AeroModel::Base> AeroModel::skin_base(double stretch, doub
         }
         symmetric = mirror.partner[i] >= 0;
     }
+    // a panel right in the plane of a wake can see it from either side, and then the halves of the matrix differ
+    std::atomic<bool> even = symmetric;
+    if (symmetric)
+        parallel_for(n, [&](size_t i) {
+            const double *u = &a[i * n], *v = &a[size_t(mirror.partner[i]) * n];
+            for (size_t j = 0; j < n; j++)
+                if (std::abs(u[j] - v[size_t(mirror.partner[j])]) > 1e-7) return void(even = false);
+        }, 64);
+    symmetric = even;
     std::vector<std::vector<std::pair<size_t, double>>> edge;  // the jump of the potential at the trailing edge
     for (size_t k = 0; k < ns; k++) edge.push_back({{k * m + m - 1, 1}, {k * m, -1}});
     out->matrix = Factor(std::move(a), n, symmetric ? mirror : Factor::Mirror{}, edge);
@@ -513,21 +811,61 @@ void AeroModel::skin_wake(Influence& out, double alpha) const {
         for (int& g : joined_parts)
             if (g == from) g = to;
     }
+    std::vector<int> body_parts = joined_parts;
+    for (auto [u, v] : crossings) {
+        const int from = joined_parts[size_t(u)], to = joined_parts[size_t(v)];
+        for (int& g : joined_parts)
+            if (g == from) g = to;
+    }
     for (size_t source = 0; source < pl.wings.size(); source++) {
         const bool carried = std::ranges::any_of(wakes, [&](const WakeStrip& k) { return k.inside && size_t(strips[k.strip].wing) == source; });
         const bool fin = !carried && std::ranges::any_of(joints, [&](auto& j) { return size_t(j[0]) == source; });
         std::vector<int> group = joined_parts;
         if (fin)  // its wake does not divide the inside of the body
             for (size_t g = 0; g < group.size(); g++) group[g] = g >= pl.wings.size() && joined_parts[g] == joined_parts[source] ? -1 : int(g);
+        // nor does a wake that passes beside a body, or one with an end inside it, which the flow can pass there
+        for (size_t b = 0; b < pl.bodies.size() && !carried; b++) {
+            const Body& B = pl.bodies[b];
+            auto enters = [&](Vec3 p) {
+                const double reach = std::max(0.0, B.position.x + B.frames.back().x - p.x);
+                for (int j = 0; j <= 40; j++)
+                    if (inside(B, p + w * (reach * j / 40))) return true;
+                return false;
+            };
+            bool through = false, ends = false;
+            for (const WakeStrip& k : wakes) {
+                if (size_t(strips[k.strip].wing) != source) continue;
+                for (int j = 0; j <= 4 && !through; j++) through = enters(lerp(k.a, k.b, j / 4.0));
+                for (Vec3 end : {k.a, k.b})
+                    if (std::ranges::none_of(wakes, [&](const WakeStrip& o) { return &o != &k && size_t(strips[o.strip].wing) == source && std::min((o.a - end).norm(), (o.b - end).norm()) < 1e-6 * mac; })) ends |= enters(end);
+            }
+            if (!through || ends) group[pl.wings.size() + b] = -1;
+        }
+        for (auto [u, v] : crossings)  // nor does the wake of a wing divide one that crosses it
+            for (auto [w, o] : {std::pair{u, v}, {v, u}})
+                if (size_t(w) == source && !(carried && body_parts[size_t(o)] == body_parts[source])) group[size_t(o)] = -1;
         Influence::Sheet sheet;
         sheet.value.assign(n, {{{-1, 0}, {-1, 0}}}), sheet.above.assign(n, 0), sheet.shared.assign(n, 0);
         std::vector<char> found(n, 0);  // 1 below the sheet, 2 above it
         parallel_for(n, [&](size_t i) {
             const SkinPanel& p = panels[i];
             if (p.hidden || (p.body < 0 && size_t(strips[size_t(p.strip)].wing) == source)) return;
+            // All panels around a wing or fin at one station must agree on the strip, or the potential jumps inside: the middle
+            // of the chord decides
+            Vec3 middle = p.centre;
+            if (p.body < 0) {
+                const Strip& P = strips[size_t(p.strip)];
+                middle = P.quarter + P.back * (0.25 * P.chord);
+            }
             // the strip of the sheet nearest to the panel: they do not lie in one plane, so there are gaps between them
-            double miss = std::numeric_limits<double>::max(), t = 0, share = 1, height = 0;
-            size_t k = wakes.size();
+            struct Nearest {
+                double miss = std::numeric_limits<double>::max(), t = 0, share = 1, height = 0;
+                size_t k, twin;
+            };
+            auto nearest = [&](Vec3 beside) {  // for a point as far along the span as `beside`
+                Nearest N;
+            auto& [miss, t, share, height, k, twin] = N;
+            k = twin = wakes.size();
             for (size_t q = 0; q < wakes.size(); q++) {
                 const WakeStrip& W = wakes[q];
                 const Strip& S = strips[W.strip];
@@ -537,11 +875,14 @@ void AeroModel::skin_wake(Influence& out, double alpha) const {
                 struct Edge { double at, off, down, height; };  // where the panel lies from the edge a-b, for a sheet along s
                 auto from = [&](Vec3 a, Vec3 b, Vec3 s) {
                     const Vec3 side = (across - s * s.dot(across)).unit(), l = b - a, r = p.centre - a;
-                    const double wide = l.dot(side), x = r.dot(side), y = std::clamp(x, 0.0, std::max(wide, 0.0)), at = wide > 1e-9 * mac ? y / wide : 0.5;
+                    const double wide = l.dot(side), x = (beside - a).dot(side), y = std::clamp(x, 0.0, std::max(wide, 0.0)), at = wide > 1e-9 * mac ? y / wide : 0.5;
                     return Edge{at, std::abs(x - y), (r - l * at).dot(s), (r - l * at).dot(s.cross(side))};
                 };
                 auto take = [&](Edge e, double f) {
-                    if (e.off < std::min(miss, 0.5 * across.norm())) miss = e.off, t = e.at, k = q, share = f, height = e.height;
+                    const double tiny = 1e-9 * mac;
+                    if (e.off < std::min(miss - tiny, 0.5 * across.norm())) miss = e.off, t = e.at, k = q, share = f, height = e.height, twin = wakes.size();
+                    // in the plane of symmetry both halves of the wing are equally near
+                    else if (std::abs(e.off - miss) < tiny && std::abs(e.height - height) < tiny && strips[wakes[k].strip].port != S.port) twin = q;
                 };
                 if (from(W.a, W.b, back).down > 0) {
                     take(from(W.a, W.b, w), 1);
@@ -559,6 +900,12 @@ void AeroModel::skin_wake(Influence& out, double alpha) const {
                     e = o;
                 }
             }
+            return N;
+            };
+            const Nearest own = nearest(p.centre), at = p.body < 0 ? nearest(middle) : own;
+            const Nearest& pick = at.k < wakes.size() ? at : own;
+            const double t = pick.t, share = own.share, height = own.height;
+            const size_t k = own.k < wakes.size() ? pick.k : own.k, twin = pick.twin;
             if (k == wakes.size()) return;
             const WakeStrip& W = wakes[k];
             const Strip& S = strips[W.strip];
@@ -566,12 +913,20 @@ void AeroModel::skin_wake(Influence& out, double alpha) const {
             found[i] = height > 0 ? 2 : 1, sheet.above[i] = height > 0 ? float(share) : 0;
             // between the middles of two strips; at the tip the circulation ends
             const bool outward = (t > 0.5) != S.port;
-            const size_t q = outward ? k + 1 : k - 1;
-            const bool next = q < wakes.size() && strips[wakes[q].strip].wing == S.wing && strips[wakes[q].strip].port == S.port;
+            size_t q = outward ? k + 1 : k - 1;
+            bool next = q < wakes.size() && strips[wakes[q].strip].wing == S.wing && strips[wakes[q].strip].port == S.port;
+            if (!next && !outward) {  // the other half
+                const Vec3 edge = S.port ? W.b : W.a;
+                for (q = 0; q < wakes.size() && !next; q += !next) {
+                    const Strip& O = strips[wakes[q].strip];
+                    next = O.wing == S.wing && O.port != S.port && ((O.port ? wakes[q].b : wakes[q].a) - edge).norm() < 1e-6 * mac;
+                }
+            }
             const double here = l.norm(), there = next ? (wakes[q].b - wakes[q].a).norm() : 0;
             const double mix = next || outward ? std::abs(t - 0.5) * here / std::max(0.5 * (here + there), 1e-12) : 0;
             if (W.twin != W.strip) sheet.value[i] = {{{int(W.strip), 0.5}, {int(W.twin), 0.5}}}, sheet.shared[i] = 1;
             else sheet.value[i] = {{{int(W.strip), 1 - mix}, {next ? int(wakes[q].strip) : -1, mix}}};
+            if (twin < wakes.size() && !sheet.shared[i]) sheet.value[i] = {{{int(W.strip), 0.5}, {int(wakes[twin].strip), 0.5}}}, sheet.shared[i] = 1;
         }, 64);
         bool any = false;
         for (size_t i = 0; i < n; i++)
